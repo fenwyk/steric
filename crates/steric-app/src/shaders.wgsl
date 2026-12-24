@@ -15,7 +15,11 @@ struct RodGpuState {
     q: f32,
     steric_force: f32,
     diss_rate: f32,
-    _pad: f32,
+    angle_start: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    pivot_z: f32,
+    angle_sweep: f32,
 }
 
 @group(0) @binding(0)
@@ -69,21 +73,41 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var q = 0.0;
     var stress = inst.extra;
     var heat = 0.0;
+
+    let p0 = inst.base_center + v.pos * inst.size;
+    let inv_size = 1.0 / max(inst.size, vec3<f32>(0.001));
+    let n0 = normalize(v.normal * inv_size);
+
+    var world_pos = p0;
+    var world_normal = n0;
+
     if inst.rod_id != 0xffffffffu {
         let st = rod_states[inst.rod_id];
         q = st.q;
         stress = st.steric_force;
         heat = st.diss_rate;
-    }
 
-    var disp = vec3<f32>(0.0);
-    if kind_bits <= 1u {
-        disp = axis_vec(axis_bits) * q;
+        if kind_bits <= 1u {
+            if abs(st.angle_sweep) > 1.0e-5 {
+                let theta = st.angle_start + q * st.angle_sweep;
+                let c = cos(theta);
+                let s = sin(theta);
+                let rel = p0 - vec3<f32>(st.pivot_x, st.pivot_y, st.pivot_z);
+                world_pos = vec3<f32>(
+                    st.pivot_x + c * rel.x - s * rel.y,
+                    st.pivot_y + s * rel.x + c * rel.y,
+                    p0.z
+                );
+                world_normal = normalize(vec3<f32>(
+                    c * n0.x - s * n0.y,
+                    s * n0.x + c * n0.y,
+                    n0.z
+                ));
+            } else {
+                world_pos = p0 + axis_vec(axis_bits) * q;
+            }
+        }
     }
-
-    let world_pos = inst.base_center + disp + v.pos * inst.size;
-    let inv_size = 1.0 / max(inst.size, vec3<f32>(0.001));
-    let world_normal = normalize(v.normal * inv_size);
 
     var out: VsOut;
     out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
@@ -138,6 +162,10 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
         return heat_ramp(heat * 8.0);
     }
 
+    if kind_bits == 4u {
+        // Rotary pivot pin: machined dark titanium/steel
+        return vec3<f32>(0.36, 0.40, 0.46);
+    }
     if role_bits == 3u {
         return vec3<f32>(0.46, 0.54, 0.64);
     }

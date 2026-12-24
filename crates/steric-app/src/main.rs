@@ -25,26 +25,28 @@ use lumina_ui::widgets::{
 use steric_eda::{DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_full_adder};
 use steric_sim::{
     AdiabaticPoint, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
-    SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, build_preset_circuit,
-    format_energy_si, format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep,
-    run_thermal_sweep, thermal_sweep_to_csv,
+    SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, build_merkle_rotary_shift_register,
+    build_preset_circuit, format_energy_si, format_force_si, format_freq_si, format_length_si,
+    run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
 };
 
 use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
-/// Workbench circuit choices (M1 hand-crafted presets + M2 EDA-synthesized Full Adder).
+/// Workbench circuit choices (M1 PDK-0 presets, M2 EDA Full Adder, and PDK-1 Merkle rotary links).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkbenchCircuit {
     ShiftRegister4Bit,
+    RotaryShiftRegisterPdk1,
     SynthesizedFullAdder,
     NorGate,
     AdiabaticInverter,
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::ShiftRegister4Bit,
+        Self::RotaryShiftRegisterPdk1,
         Self::SynthesizedFullAdder,
         Self::NorGate,
         Self::AdiabaticInverter,
@@ -53,6 +55,7 @@ impl WorkbenchCircuit {
     const fn label(self) -> &'static str {
         match self {
             Self::ShiftRegister4Bit => "4-Phase 4-Bit Shift Register",
+            Self::RotaryShiftRegisterPdk1 => "Merkle Rotary Links (PDK-1)",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
             Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
@@ -63,6 +66,9 @@ impl WorkbenchCircuit {
         match self {
             Self::ShiftRegister4Bit => {
                 build_preset_circuit(PresetCircuit::ShiftRegister4Bit, material)
+            }
+            Self::RotaryShiftRegisterPdk1 => {
+                build_merkle_rotary_shift_register(material, [true, false], 200.0)
             }
             Self::SynthesizedFullAdder => synthesize_full_adder(material, 160.0)
                 .map(|l| l.spec)
@@ -187,7 +193,7 @@ impl WorkbenchState {
                 apply_input(&mut spec, 1, self.input_b);
                 apply_input(&mut spec, 2, self.input_cin);
             }
-            WorkbenchCircuit::ShiftRegister4Bit => {}
+            WorkbenchCircuit::ShiftRegister4Bit | WorkbenchCircuit::RotaryShiftRegisterPdk1 => {}
         }
 
         let drc = run_basic_drc(&spec);
@@ -658,7 +664,7 @@ fn main() {
                 hstack([
                     label("steric").subheading().build(),
                     segmented_control(
-                        &["4-Bit Shift", "Full Adder", "NOR Gate", "Inverter"],
+                        &["4-Bit Shift", "Rotary PDK-1", "Full Adder", "NOR", "NOT"],
                         &preset_idx,
                     )
                     .size(ControlSize::Small)

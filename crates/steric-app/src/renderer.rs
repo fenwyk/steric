@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use steric_sim::{Axis, CircuitSpec, RodRole, SimWorld, TraceFrame};
+use steric_sim::{Axis, CircuitSpec, MotionKind, RodRole, SimWorld, TraceFrame};
 
 use crate::camera::{OrbitCamera, circuit_bounds};
-use crate::mesh::{MeshData, MeshVertex, build_chamfered_box, build_octahedron};
+use crate::mesh::{MeshData, MeshVertex, build_chamfered_box, build_cylinder, build_octahedron};
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
 
@@ -91,7 +91,11 @@ struct RodGpuState {
     q: f32,
     steric_force: f32,
     diss_rate: f32,
-    _pad: f32,
+    angle_start: f32,
+    pivot_x: f32,
+    pivot_y: f32,
+    pivot_z: f32,
+    angle_sweep: f32,
 }
 
 #[repr(C)]
@@ -167,10 +171,13 @@ pub struct StericRenderer {
     rod_state_cap: usize,
 
     box_mesh: GpuMesh,
+    cyl_mesh: GpuMesh,
     octa_mesh: GpuMesh,
 
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
+    pin_instances: wgpu::Buffer,
+    pin_count: u32,
     guide_instances: wgpu::Buffer,
     guide_count: u32,
     contact_instances: wgpu::Buffer,
@@ -436,6 +443,7 @@ impl StericRenderer {
 
         let box_mesh =
             GpuMesh::upload(&device, &queue, "chamfered_box", &build_chamfered_box(0.08));
+        let cyl_mesh = GpuMesh::upload(&device, &queue, "pivot_cyl", &build_cylinder(18));
         let octa_mesh = GpuMesh::upload(&device, &queue, "contact_octa", &build_octahedron());
 
         let contact_cap = 128;
@@ -454,6 +462,12 @@ impl StericRenderer {
         });
         let dummy_guide = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_dummy_guide"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_pin = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_pin"),
             size: std::mem::size_of::<BoxInstance>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -482,9 +496,12 @@ impl StericRenderer {
             rod_state_buf,
             rod_state_cap,
             box_mesh,
+            cyl_mesh,
             octa_mesh,
             opaque_instances: dummy_buf,
             opaque_count: 0,
+            pin_instances: dummy_pin,
+            pin_count: 0,
             guide_instances: dummy_guide,
             guide_count: 0,
             contact_instances,
@@ -630,6 +647,19 @@ impl StericRenderer {
             });
         }
 
+        let mut pins = Vec::new();
+        for (rod_idx, rod) in spec.rods.iter().enumerate() {
+            if let MotionKind::Rotary { pivot, .. } = rod.motion {
+                pins.push(BoxInstance {
+                    base_center: [pivot[0], pivot[1], 0.24],
+                    size: [0.34, 0.34, 1.18],
+                    meta: 3 | (4 << 4), // axis=Static, kind=PivotPin
+                    rod_id: rod_idx as u32,
+                    extra: 0.0,
+                });
+            }
+        }
+
         let mut guides = Vec::with_capacity(spec.guides.len());
         for g in &spec.guides {
             guides.push(BoxInstance {
@@ -644,6 +674,8 @@ impl StericRenderer {
         self.opaque_count = opaque.len() as u32;
         self.opaque_instances =
             upload_instances(&self.device, &self.queue, "steric_opaque", &opaque);
+        self.pin_count = pins.len() as u32;
+        self.pin_instances = upload_instances(&self.device, &self.queue, "steric_pins", &pins);
         self.guide_count = guides.len() as u32;
         self.guide_instances =
             upload_instances(&self.device, &self.queue, "steric_guides", &guides);
@@ -657,26 +689,41 @@ impl StericRenderer {
     ) {
         let rod_count = world.spec().rods.len();
         let mut states = Vec::with_capacity(rod_count);
-        if let Some(tf) = scrub_frame {
-            for i in 0..rod_count {
-                states.push(RodGpuState {
-                    q: tf.rod_q.get(i).copied().unwrap_or(0.0),
-                    steric_force: tf.rod_steric_force.get(i).copied().unwrap_or(0.0),
-                    diss_rate: tf.rod_diss_rate.get(i).copied().unwrap_or(0.0).abs(),
-                    _pad: 0.0,
-                });
-            }
-        } else {
-            for i in 0..rod_count {
-                if let Some(snap) = world.rod_snapshot(i) {
-                    states.push(RodGpuState {
-                        q: snap.q as f32,
-                        steric_force: snap.steric_force as f32,
-                        diss_rate: snap.dissipation_rate.abs() as f32,
-                        _pad: 0.0,
-                    });
-                }
-            }
+        for (i, rod) in world.spec().rods.iter().enumerate() {
+            let (angle_start, pivot, angle_sweep) = match rod.motion {
+                MotionKind::Linear(_) => (0.0, [0.0; 3], 0.0),
+                MotionKind::Rotary {
+                    pivot,
+                    angle_start_rad,
+                    angle_sweep_rad,
+                    ..
+                } => (angle_start_rad, pivot, angle_sweep_rad),
+            };
+            let (q, steric_force, diss_rate) = if let Some(tf) = scrub_frame {
+                (
+                    tf.rod_q.get(i).copied().unwrap_or(0.0),
+                    tf.rod_steric_force.get(i).copied().unwrap_or(0.0),
+                    tf.rod_diss_rate.get(i).copied().unwrap_or(0.0).abs(),
+                )
+            } else if let Some(snap) = world.rod_snapshot(i) {
+                (
+                    snap.q as f32,
+                    snap.steric_force as f32,
+                    snap.dissipation_rate.abs() as f32,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            states.push(RodGpuState {
+                q,
+                steric_force,
+                diss_rate,
+                angle_start,
+                pivot_x: pivot[0],
+                pivot_y: pivot[1],
+                pivot_z: pivot[2],
+                angle_sweep,
+            });
         }
         if !states.is_empty() {
             self.queue
@@ -809,6 +856,14 @@ impl StericRenderer {
                 pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
                 pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.opaque_count);
+            }
+
+            if self.pin_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.pin_instances.slice(..));
+                pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
             }
 
             if self.guide_count > 0 && settings.guide_alpha > 0.01 {

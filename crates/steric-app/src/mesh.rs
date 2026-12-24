@@ -207,3 +207,46 @@ pub fn build_octahedron() -> MeshData {
     }
     MeshData { vertices, indices }
 }
+
+/// Builds a faceted unit cylinder aligned along Z (`radius = 0.5`, `z in [-0.5, +0.5]`)
+/// for `PDK-1` rotary pivot pins.
+#[must_use]
+pub fn build_cylinder(sides: usize) -> MeshData {
+    let n = sides.max(8);
+    let mut vertices = Vec::with_capacity(n * 12);
+    let mut indices = Vec::with_capacity(n * 12);
+
+    let mut push_tri = |a: Vec3, b: Vec3, c: Vec3, normal: Vec3| {
+        let base = vertices.len() as u16;
+        for p in [a, b, c] {
+            vertices.push(MeshVertex {
+                pos: p.to_array(),
+                normal: normal.to_array(),
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    };
+
+    let top_c = Vec3::new(0.0, 0.0, 0.5);
+    let bot_c = Vec3::new(0.0, 0.0, -0.5);
+
+    for i in 0..n {
+        let a0 = (i as f32) * std::f32::consts::TAU / (n as f32);
+        let a1 = ((i + 1) as f32) * std::f32::consts::TAU / (n as f32);
+        let (c0, s0) = (a0.cos(), a0.sin());
+        let (c1, s1) = (a1.cos(), a1.sin());
+
+        let t0 = Vec3::new(0.5 * c0, 0.5 * s0, 0.5);
+        let t1 = Vec3::new(0.5 * c1, 0.5 * s1, 0.5);
+        let b0 = Vec3::new(0.5 * c0, 0.5 * s0, -0.5);
+        let b1 = Vec3::new(0.5 * c1, 0.5 * s1, -0.5);
+
+        let side_n = Vec3::new(c0 + c1, s0 + s1, 0.0).normalize_or_zero();
+        push_tri(b0, b1, t1, side_n);
+        push_tri(b0, t1, t0, side_n);
+        push_tri(top_c, t0, t1, Vec3::Z);
+        push_tri(bot_c, b1, b0, Vec3::NEG_Z);
+    }
+
+    MeshData { vertices, indices }
+}

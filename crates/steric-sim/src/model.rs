@@ -28,6 +28,30 @@ impl Axis {
     }
 }
 
+/// Kinematic motion mode for a mechanical element (`PDK-0` sliding rods vs. `PDK-1` rotary links).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum MotionKind {
+    /// Rectilinear translation along `axis` by `q * L0` (`PDK-0`).
+    Linear(Axis),
+    /// Rigid-body rotation around `pivot` about `axis` by `angle_start_rad + q * angle_sweep_rad` (`PDK-1`).
+    Rotary {
+        /// World-space rotary pivot pin `[x, y, z]` in stroke-grid units.
+        pivot: [f32; 3],
+        /// Rotation axis (typically [`Axis::Z`] for planar rotary linkages).
+        axis: Axis,
+        /// Angle in radians when `q = 0`.
+        angle_start_rad: f32,
+        /// Angular sweep in radians as `q` moves from `0` to `1`.
+        angle_sweep_rad: f32,
+    },
+}
+
+impl Default for MotionKind {
+    fn default() -> Self {
+        Self::Linear(Axis::X)
+    }
+}
+
 /// Physical dissipation & environmental regime.
 ///
 /// Conservative mechanics (inertia, axial stiffness, detents, steric contact, clock drive) are
@@ -119,8 +143,11 @@ pub struct RodSpec {
     pub name: String,
     /// Functional role.
     pub role: RodRole,
-    /// Sliding axis.
+    /// Sliding axis (for linear rods) or local reference axis (for rotary links).
     pub axis: Axis,
+    /// Kinematic motion law (`Linear` for `PDK-0` sliding rods; `Rotary` for `PDK-1` pivoted links).
+    #[serde(default)]
+    pub motion: MotionKind,
     /// Clock phase index (`0..num_phases`).
     pub phase: usize,
     /// Base origin `[x, y, z]` in stroke-grid units when `q = 0`.
@@ -163,6 +190,7 @@ impl RodSpec {
             name: name.into(),
             role,
             axis,
+            motion: MotionKind::Linear(axis),
             phase,
             origin,
             length,

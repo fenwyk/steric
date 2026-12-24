@@ -1,21 +1,27 @@
 # steric
 
-A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline, and interactive 3D CAD workbench for nanomechanical rod logic and rotary linkage computing.
+A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline, ground-truth MD calibration harness, and interactive 3D CAD workbench for nanomechanical rod logic (`PDK-0`) and Merkle rotary linkages (`PDK-1`).
 
 ## Crates
 
-- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin & Velocity Verlet solver, smooth 2D steric interlock SDF potentials, compliant multi-phase power-clocks, exact First-Law energy accounting, `diamond-nm` and `polymer-mm` regimes, and `PDK-0` standard circuits.
-- **`steric-eda`** — Circuit IR, mechanical Design Rule Checking (DRC), and (M2–M3) Yosys netlist ingestion, phase-aware synthesis, 3D Manhattan mechanical Place & Route, and STL/MD export.
-- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`).
+- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin & Velocity-Verlet solver, smooth 2D steric interlock SDF potentials, compliant multi-phase power-clocks (`Retractile` & `FourPhasePipelined`), exact First-Law energy accounting, `diamond-nm` and `polymer-mm` regimes, `PDK-0` sliding-rod & `PDK-1` Merkle rotary circuits, adiabatic/thermal sweeps, and LAMMPS AIREBO / macro-friction calibration (`steric-calibrate`).
+- **`steric-eda`** — Yosys `write_json` ingestion, steric primitive lowering & phase balancing, 3D staircase-crossbar Place & Route, swept-AABB 3D mechanical DRC (linear & rotary), layout footprint/mass stats, and watertight ASCII STL export (`steric-eda`).
+- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`), with GPU ID picking, 3D slice cutaways, collapsible timeline scrubber, and live adiabatic/thermal sweep charts.
 
 ## Quick Start
 
 ```bash
-# Run physics invariants & benchmark tests
-cargo test -p steric-sim
+# Run all physics, calibration, and EDA verification tests
+cargo test
 
-# Run a headless adiabatic dissipation / BER sweep
+# Run headless adiabatic dissipation & shift-register benchmarks
 cargo run --release -p steric-sim --bin steric-bench
+
+# Export a runnable LAMMPS AIREBO diamond(100) calibration deck & fit compact parameters
+cargo run --release -p steric-sim --bin steric-calibrate -- --export-lammps ./md_deck --out calibrated.json
+
+# Synthesize a Yosys JSON netlist (or built-in 1-bit Full Adder) to JSON + 3D-printable STL
+cargo run --release -p steric-eda --bin steric-eda -- --stl full_adder.stl
 
 # Launch the interactive 3D CAD workbench
 cargo run --release -p steric-app

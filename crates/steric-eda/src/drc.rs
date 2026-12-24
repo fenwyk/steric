@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use steric_sim::{Axis, CircuitSpec, ClockTopology, RodRole};
+use steric_sim::{Axis, CircuitSpec, ClockTopology, MotionKind, RodRole};
 
 use crate::pdk::Pdk0Rules;
 
@@ -258,31 +258,67 @@ type Aabb = ([f32; 3], [f32; 3]);
 fn swept_rod_aabb(r: &steric_sim::RodSpec) -> Aabb {
     let hw = 0.5 * r.cross_section[0];
     let hh = 0.5 * r.cross_section[1];
-    match r.axis {
-        Axis::X => (
-            [r.origin[0], r.origin[1] - hw, r.origin[2] - hh],
-            [
-                r.origin[0] + r.length + 1.0,
-                r.origin[1] + hw,
-                r.origin[2] + hh,
-            ],
-        ),
-        Axis::Y => (
-            [r.origin[0] - hw, r.origin[1], r.origin[2] - hh],
-            [
-                r.origin[0] + hw,
-                r.origin[1] + r.length + 1.0,
-                r.origin[2] + hh,
-            ],
-        ),
-        Axis::Z => (
-            [r.origin[0] - hw, r.origin[1] - hh, r.origin[2]],
-            [
-                r.origin[0] + hw,
-                r.origin[1] + hh,
-                r.origin[2] + r.length + 1.0,
-            ],
-        ),
+    match r.motion {
+        MotionKind::Linear(axis) => match axis {
+            Axis::X => (
+                [r.origin[0], r.origin[1] - hw, r.origin[2] - hh],
+                [
+                    r.origin[0] + r.length + 1.0,
+                    r.origin[1] + hw,
+                    r.origin[2] + hh,
+                ],
+            ),
+            Axis::Y => (
+                [r.origin[0] - hw, r.origin[1], r.origin[2] - hh],
+                [
+                    r.origin[0] + hw,
+                    r.origin[1] + r.length + 1.0,
+                    r.origin[2] + hh,
+                ],
+            ),
+            Axis::Z => (
+                [r.origin[0] - hw, r.origin[1] - hh, r.origin[2]],
+                [
+                    r.origin[0] + hw,
+                    r.origin[1] + hh,
+                    r.origin[2] + r.length + 1.0,
+                ],
+            ),
+        },
+        MotionKind::Rotary {
+            pivot,
+            angle_start_rad,
+            angle_sweep_rad,
+            ..
+        } => {
+            let x0 = r.origin[0];
+            let x1 = r.origin[0] + r.length;
+            let y0 = r.origin[1] - hw;
+            let y1 = r.origin[1] + hw;
+            let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for q in [0.0_f32, 0.5, 1.0] {
+                let theta = angle_start_rad + q * angle_sweep_rad;
+                let (s, c) = theta.sin_cos();
+                for [cx, cy] in corners {
+                    let rx = cx - pivot[0];
+                    let ry = cy - pivot[1];
+                    let wx = pivot[0] + c * rx - s * ry;
+                    let wy = pivot[1] + s * rx + c * ry;
+                    min_x = min_x.min(wx);
+                    max_x = max_x.max(wx);
+                    min_y = min_y.min(wy);
+                    max_y = max_y.max(wy);
+                }
+            }
+            (
+                [min_x, min_y, r.origin[2] - hh],
+                [max_x, max_y, r.origin[2] + hh],
+            )
+        }
     }
 }
 
@@ -297,16 +333,43 @@ fn swept_knob_aabb(
     let hx = 0.5 * size[0];
     let hy = 0.5 * size[1];
     let hz = 0.5 * size[2];
-    let mut lo = [cx - hx, cy - hy, cz - hz];
-    let mut hi = [cx + hx, cy + hy, cz + hz];
-    match r.axis {
-        Axis::X => hi[0] += 1.0,
-        Axis::Y => hi[1] += 1.0,
-        Axis::Z => hi[2] += 1.0,
+
+    match r.motion {
+        MotionKind::Linear(axis) => {
+            let lo = [cx - hx, cy - hy, cz - hz];
+            let mut hi = [cx + hx, cy + hy, cz + hz];
+            match axis {
+                Axis::X => hi[0] += 1.0,
+                Axis::Y => hi[1] += 1.0,
+                Axis::Z => hi[2] += 1.0,
+            }
+            (lo, hi)
+        }
+        MotionKind::Rotary {
+            pivot,
+            angle_start_rad,
+            angle_sweep_rad,
+            ..
+        } => {
+            let mut min_x = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let rx = cx - pivot[0];
+            let ry = cy - pivot[1];
+            for q in [0.0_f32, 0.5, 1.0] {
+                let theta = angle_start_rad + q * angle_sweep_rad;
+                let (s, c) = theta.sin_cos();
+                let wx = pivot[0] + c * rx - s * ry;
+                let wy = pivot[1] + s * rx + c * ry;
+                min_x = min_x.min(wx - hx);
+                max_x = max_x.max(wx + hx);
+                min_y = min_y.min(wy - hy);
+                max_y = max_y.max(wy + hy);
+            }
+            ([min_x, min_y, cz - hz], [max_x, max_y, cz + hz])
+        }
     }
-    // Keep clippy happy on lo mutation neutrality.
-    let _ = &mut lo;
-    (lo, hi)
 }
 
 fn aabb_violates_clearance(

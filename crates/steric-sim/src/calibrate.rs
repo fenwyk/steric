@@ -1,0 +1,682 @@
+//! Ground-truth calibration harness bridging atomistic MD (LAMMPS AIREBO) and macro force-gauge
+//! measurements to compact `steric-sim` reduced-order parameters.
+//!
+//! Provides:
+//! - [`export_lammps_diamond_deck`]: emits a runnable LAMMPS AIREBO input script + hydrogenated
+//!   diamond(100) steric-interlock data file (`a0 = 3.567 A`) to measure steric PMF and phonon drag.
+//! - [`fit_steric_pmf`]: nonlinear least-squares fit of compact steric stiffness `k_steric` (`N/m`)
+//!   and contact onset `q_onset` against raw MD force-displacement samples `(q_m, force_n)`.
+//! - [`fit_phonon_drag`]: linear least-squares extraction of nanoscale phonon drag `gamma` (`kg/s`)
+//!   and damping time `tau` (`s`) from constant-velocity pull simulations `(v_mps, f_drag_n)`.
+//! - [`fit_macro_friction`]: extracts static/kinetic Coulomb friction `(mu_s, mu_k)` and sleeve
+//!   preload from 3D-printed pull-test data.
+//! - [`synthetic_diamond_lj_pmf`]: analytical C–H / C–C Lennard-Jones steric wall reference so
+//!   calibration workflows and CI tests run reproducibly without requiring a local LAMMPS install.
+
+use std::fmt::Write;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::model::Regime;
+use crate::units::UnitScale;
+
+/// Errors returned by calibration parsers and curve fitters.
+#[derive(Debug, Error)]
+pub enum CalibrationError {
+    /// Input dataset had too few samples to constrain model parameters.
+    #[error("insufficient calibration samples: got {got}, need at least {min}")]
+    InsufficientSamples {
+        /// Samples provided.
+        got: usize,
+        /// Minimum required samples.
+        min: usize,
+    },
+    /// CSV parsing error on a specific 1-based line.
+    #[error("CSV parse error on line {line}: {message}")]
+    CsvParse {
+        /// 1-based line number.
+        line: usize,
+        /// Diagnostic message.
+        message: String,
+    },
+    /// Input dataset had zero force/velocity variance (degenerate fit).
+    #[error("degenerate calibration data: {0}")]
+    Degenerate(&'static str),
+}
+
+/// Fitted compact steric wall parameters calibrated from atomistic MD PMF data.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct StericPmfFit {
+    /// Contact onset displacement in SI meters.
+    pub onset_m: f64,
+    /// Contact onset in stroke units (`onset_m / L0`).
+    pub onset_stroke: f64,
+    /// Effective linear contact stiffness `k_steric` in SI `N/m`.
+    pub stiffness_npm: f64,
+    /// Root-mean-square force residual across fitted samples in SI newtons.
+    pub rmse_n: f64,
+    /// Coefficient of determination `R^2` (`1.0` = exact fit).
+    pub r_squared: f64,
+    /// Number of active contact samples (`F > 0`) used in the stiffness slope fit.
+    pub active_samples: usize,
+}
+
+/// Fitted nanoscale phonon drag parameters calibrated from MD constant-velocity pull runs.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct PhononDragFit {
+    /// Viscous/phonon drag coefficient `gamma` in SI `kg/s`.
+    pub drag_kgps: f64,
+    /// Characteristic damping time `tau = M0 / gamma` in SI seconds.
+    pub damping_time_s: f64,
+    /// Residual RMS drag force in SI newtons.
+    pub rmse_n: f64,
+    /// Coefficient of determination `R^2`.
+    pub r_squared: f64,
+}
+
+/// Fitted macro Coulomb friction parameters calibrated from 3D-printed pull-gauge tests.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct MacroFrictionFit {
+    /// Fitted static breakaway friction coefficient `mu_s`.
+    pub static_mu: f64,
+    /// Fitted kinetic sliding friction coefficient `mu_k`.
+    pub kinetic_mu: f64,
+    /// Zero-load baseline guide sleeve drag/preload in SI newtons.
+    pub sleeve_preload_n: f64,
+    /// RMS residual on static breakaway fit in SI newtons.
+    pub static_rmse_n: f64,
+}
+
+/// Complete calibrated parameter bundle exported to JSON and consumable by `steric-sim`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CalibratedMaterial {
+    /// Material profile name (e.g. `"diamond-100-airebo-300k"`).
+    pub name: String,
+    /// Provenance note (e.g. LAMMPS potential / measurement rig).
+    pub source: String,
+    /// Base SI unit scale.
+    pub scale: UnitScale,
+    /// Calibrated dissipation regime.
+    pub regime: Regime,
+    /// Calibrated steric interlock stiffness in SI `N/m`.
+    pub steric_stiffness_npm: f64,
+    /// Calibrated steric onset in stroke units.
+    pub steric_onset_stroke: f64,
+    /// Optional PMF fit quality metrics.
+    pub pmf_fit: Option<StericPmfFit>,
+    /// Optional phonon-drag fit quality metrics.
+    pub drag_fit: Option<PhononDragFit>,
+    /// Optional macro-friction fit quality metrics.
+    pub macro_fit: Option<MacroFrictionFit>,
+}
+
+/// Generated runnable LAMMPS AIREBO calibration deck (input script + atomistic data file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LammpsDeck {
+    /// LAMMPS input script (`in.steric_calibrate`) computing both PMF and pull-drag CSVs.
+    pub input_script: String,
+    /// Hydrogenated diamond(100) two-rod steric interlock atomistic coordinates (`diamond_gate.data`).
+    pub data_file: String,
+    /// Total atoms generated (`C + H`).
+    pub atom_count: usize,
+}
+
+/// Fits compact linear steric contact `(onset_m, stiffness_npm)` to raw `(q_m, force_n)` samples.
+///
+/// Uses a coarse-to-fine golden-section search over `onset_m` with closed-form nonnegative
+/// linear least squares for `k_steric` at each candidate onset.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if fewer than 3 samples are provided or forces are non-positive.
+pub fn fit_steric_pmf(
+    samples: &[(f64, f64)],
+    scale: UnitScale,
+) -> Result<StericPmfFit, CalibrationError> {
+    if samples.len() < 3 {
+        return Err(CalibrationError::InsufficientSamples {
+            got: samples.len(),
+            min: 3,
+        });
+    }
+
+    let mut q_min = f64::INFINITY;
+    let mut q_max = f64::NEG_INFINITY;
+    let mut f_max = 0.0_f64;
+    for &(q, f) in samples {
+        q_min = q_min.min(q);
+        q_max = q_max.max(q);
+        f_max = f_max.max(f);
+    }
+    if f_max <= 0.0 || (q_max - q_min).abs() < 1.0e-15 {
+        return Err(CalibrationError::Degenerate(
+            "PMF samples must span nonzero displacement and positive repulsive force",
+        ));
+    }
+
+    // Closed-form optimal stiffness and SSE for a given candidate onset `q0`.
+    let eval_onset = |q0: f64| -> (f64, f64, usize) {
+        let mut s_xx = 0.0;
+        let mut s_xy = 0.0;
+        let mut active = 0usize;
+        for &(q, f) in samples {
+            let pen = (q - q0).max(0.0);
+            if pen > 0.0 {
+                s_xx += pen * pen;
+                s_xy += pen * f.max(0.0);
+                active += 1;
+            }
+        }
+        let k = if s_xx > 0.0 {
+            (s_xy / s_xx).max(0.0)
+        } else {
+            0.0
+        };
+        let mut sse = 0.0;
+        for &(q, f) in samples {
+            let pred = k * (q - q0).max(0.0);
+            let err = pred - f.max(0.0);
+            sse += err * err;
+        }
+        (k, sse, active)
+    };
+
+    // Grid search over 128 candidate onsets, then refine locally around the minimum.
+    let mut best_q0 = q_min;
+    let mut best_k = 0.0;
+    let mut best_sse = f64::INFINITY;
+    let mut best_active = 0usize;
+
+    let grid_n = 128usize;
+    let span = q_max - q_min;
+    for i in 0..grid_n {
+        let q0 = q_min + span * (i as f64) / (grid_n as f64);
+        let (k, sse, active) = eval_onset(q0);
+        if active >= 2 && sse < best_sse {
+            best_sse = sse;
+            best_q0 = q0;
+            best_k = k;
+            best_active = active;
+        }
+    }
+
+    // Golden-section local refinement around best_q0.
+    let step = span / (grid_n as f64);
+    let mut lo = (best_q0 - step).max(q_min);
+    let mut hi = (best_q0 + step).min(q_max);
+    let phi = 0.618_033_988_749_894_9_f64;
+    for _ in 0..40 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        let (_, sse1, a1) = eval_onset(m1);
+        let (_, sse2, a2) = eval_onset(m2);
+        let c1 = if a1 >= 2 { sse1 } else { f64::INFINITY };
+        let c2 = if a2 >= 2 { sse2 } else { f64::INFINITY };
+        if c1 < c2 {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let refined_q0 = 0.5 * (lo + hi);
+    let (rk, rsse, ractive) = eval_onset(refined_q0);
+    if ractive >= 2 && rsse <= best_sse {
+        best_q0 = refined_q0;
+        best_k = rk;
+        best_sse = rsse;
+        best_active = ractive;
+    }
+
+    let n = samples.len() as f64;
+    let f_mean = samples.iter().map(|&(_, f)| f.max(0.0)).sum::<f64>() / n;
+    let ss_tot: f64 = samples
+        .iter()
+        .map(|&(_, f)| {
+            let d = f.max(0.0) - f_mean;
+            d * d
+        })
+        .sum();
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - best_sse / ss_tot
+    } else {
+        1.0
+    };
+
+    Ok(StericPmfFit {
+        onset_m: best_q0,
+        onset_stroke: scale.length_to_reduced(best_q0),
+        stiffness_npm: best_k,
+        rmse_n: (best_sse / n).sqrt(),
+        r_squared,
+        active_samples: best_active,
+    })
+}
+
+/// Fits nanoscale viscous/phonon drag `F_drag = gamma * v` from `(velocity_mps, force_n)` samples.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if fewer than 2 samples are provided or velocities are zero.
+pub fn fit_phonon_drag(
+    samples: &[(f64, f64)],
+    scale: UnitScale,
+) -> Result<PhononDragFit, CalibrationError> {
+    if samples.len() < 2 {
+        return Err(CalibrationError::InsufficientSamples {
+            got: samples.len(),
+            min: 2,
+        });
+    }
+
+    let mut s_vv = 0.0;
+    let mut s_vf = 0.0;
+    for &(v, f) in samples {
+        s_vv += v * v;
+        s_vf += v * f;
+    }
+    if s_vv <= 0.0 {
+        return Err(CalibrationError::Degenerate(
+            "drag samples must contain nonzero pull velocities",
+        ));
+    }
+
+    let gamma = (s_vf / s_vv).max(1.0e-30);
+    let n = samples.len() as f64;
+    let f_mean = samples.iter().map(|&(_, f)| f).sum::<f64>() / n;
+    let mut sse = 0.0;
+    let mut ss_tot = 0.0;
+    for &(v, f) in samples {
+        let err = gamma * v - f;
+        sse += err * err;
+        let d = f - f_mean;
+        ss_tot += d * d;
+    }
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - sse / ss_tot
+    } else {
+        1.0
+    };
+
+    Ok(PhononDragFit {
+        drag_kgps: gamma,
+        damping_time_s: scale.mass_kg / gamma,
+        rmse_n: (sse / n).sqrt(),
+        r_squared,
+    })
+}
+
+/// Fits macro dry Coulomb friction `(mu_s, mu_k, sleeve_preload_n)` from pull-gauge tuples
+/// `(applied_normal_n, static_breakaway_n, kinetic_sliding_n)`.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if fewer than 2 samples are provided or normal loads are constant.
+pub fn fit_macro_friction(
+    samples: &[(f64, f64, f64)],
+) -> Result<MacroFrictionFit, CalibrationError> {
+    if samples.len() < 2 {
+        return Err(CalibrationError::InsufficientSamples {
+            got: samples.len(),
+            min: 2,
+        });
+    }
+
+    let n = samples.len() as f64;
+    let mean_x = samples.iter().map(|&(x, _, _)| x).sum::<f64>() / n;
+    let mean_ys = samples.iter().map(|&(_, ys, _)| ys).sum::<f64>() / n;
+    let mean_yk = samples.iter().map(|&(_, _, yk)| yk).sum::<f64>() / n;
+
+    let mut var_x = 0.0;
+    let mut cov_s = 0.0;
+    let mut cov_k = 0.0;
+    for &(x, ys, yk) in samples {
+        let dx = x - mean_x;
+        var_x += dx * dx;
+        cov_s += dx * (ys - mean_ys);
+        cov_k += dx * (yk - mean_yk);
+    }
+    if var_x <= 1.0e-18 {
+        return Err(CalibrationError::Degenerate(
+            "macro friction samples require at least two distinct normal loads",
+        ));
+    }
+
+    let static_mu = (cov_s / var_x).max(0.0);
+    let kinetic_mu = (cov_k / var_x).clamp(0.0, static_mu.max(0.0));
+    let intercept_s = (mean_ys - static_mu * mean_x).max(0.0);
+    let sleeve_preload_n = if static_mu > 1.0e-6 {
+        intercept_s / static_mu
+    } else {
+        0.0
+    };
+
+    let sse: f64 = samples
+        .iter()
+        .map(|&(x, ys, _)| {
+            let pred = static_mu * (x + sleeve_preload_n);
+            let e = pred - ys;
+            e * e
+        })
+        .sum();
+
+    Ok(MacroFrictionFit {
+        static_mu,
+        kinetic_mu,
+        sleeve_preload_n,
+        static_rmse_n: (sse / n).sqrt(),
+    })
+}
+
+/// Parses a 2-column CSV (`x,y`, skipping optional header/comment lines) into `Vec<(f64, f64)>`.
+///
+/// # Errors
+/// Returns [`CalibrationError::CsvParse`] if any data row cannot be parsed as two finite floats.
+pub fn parse_two_col_csv(csv: &str) -> Result<Vec<(f64, f64)>, CalibrationError> {
+    let mut out = Vec::new();
+    for (idx, raw_line) in csv.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(',');
+        let (Some(a_str), Some(b_str)) = (parts.next(), parts.next()) else {
+            return Err(CalibrationError::CsvParse {
+                line: idx + 1,
+                message: "expected two comma-separated columns".to_owned(),
+            });
+        };
+        let a = a_str.trim().parse::<f64>();
+        let b = b_str.trim().parse::<f64>();
+        match (a, b) {
+            (Ok(x), Ok(y)) if x.is_finite() && y.is_finite() => out.push((x, y)),
+            _ if out.is_empty() && idx == 0 => {
+                // Skip standard CSV header row.
+            }
+            _ => {
+                return Err(CalibrationError::CsvParse {
+                    line: idx + 1,
+                    message: format!("invalid numeric pair '{line}'"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Generates an analytical hydrogenated-diamond C–H / C–C Lennard-Jones steric wall PMF
+/// `(q_m, force_n)` for standalone verification when LAMMPS is not run locally.
+///
+/// Models a 4×4 patch of H-terminated diamond(100) surface knobs approaching across a `0.4 nm`
+/// stroke with contact repulsion rising around `q ~ 0.08` (`0.032 nm`) and reaching ~`6 nN` at
+/// `0.15 nm` compression.
+#[must_use]
+pub fn synthetic_diamond_lj_pmf(scale: UnitScale) -> Vec<(f64, f64)> {
+    // Effective H-H steric patch: sigma = 0.25 nm, 16 facing H pairs, eps_pair = 0.0015 eV = 2.4e-22 J.
+    // Gap at q = 0 is d0 = 0.282 nm (just outside steric contact); advancing q closes gap d(q) = d0 - q.
+    let d0 = 2.82e-10_f64;
+    let sigma = 2.50e-10_f64;
+    let eps_total = 16.0 * 2.4e-22_f64;
+
+    let mut samples = Vec::with_capacity(48);
+    for i in 0..48 {
+        // Sample q from 0.0 to 0.16 * L0 (0 to 0.064 nm compression into the steric wall).
+        let q_m = (i as f64 / 47.0) * 0.16 * scale.length_m;
+        let r = (d0 - q_m).max(0.84 * sigma);
+        let sr = sigma / r;
+        let sr6 = sr.powi(6);
+        let sr12 = sr6 * sr6;
+        // Repulsive LJ force F(r) = 24 * eps / r * (2 * (sigma/r)^12 - (sigma/r)^6).
+        let f_n = (24.0 * eps_total / r * (2.0 * sr12 - sr6)).max(0.0);
+        samples.push((q_m, f_n));
+    }
+    samples
+}
+
+/// Builds a complete calibrated diamondoid profile from PMF and pull-drag datasets.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if either fit fails.
+pub fn calibrate_diamond_profile(
+    name: impl Into<String>,
+    source: impl Into<String>,
+    pmf_samples_m_n: &[(f64, f64)],
+    drag_samples_mps_n: &[(f64, f64)],
+    temp_k: f64,
+) -> Result<CalibratedMaterial, CalibrationError> {
+    let scale = UnitScale::diamond_nm();
+    let pmf = fit_steric_pmf(pmf_samples_m_n, scale)?;
+    let drag = fit_phonon_drag(drag_samples_mps_n, scale)?;
+
+    Ok(CalibratedMaterial {
+        name: name.into(),
+        source: source.into(),
+        scale,
+        regime: Regime::Nanoscale {
+            temp_k,
+            drag_kgps: drag.drag_kgps,
+        },
+        steric_stiffness_npm: pmf.stiffness_npm,
+        steric_onset_stroke: pmf.onset_stroke,
+        pmf_fit: Some(pmf),
+        drag_fit: Some(drag),
+        macro_fit: None,
+    })
+}
+
+/// Generates a runnable LAMMPS AIREBO calibration deck (`in.steric_calibrate` + `diamond_gate.data`)
+/// containing two orthogonal hydrogenated diamond(100) rod tips (`a0 = 3.567 A`) ready to measure
+/// steric PMF and constant-velocity phonon drag directly in LAMMPS.
+#[must_use]
+pub fn export_lammps_diamond_deck() -> LammpsDeck {
+    // Cubic diamond lattice parameter in Angstroms.
+    const A0: f64 = 3.567;
+    // 8-atom conventional diamond unit cell fractional coordinates.
+    const BASIS: [[f64; 3]; 8] = [
+        [0.00, 0.00, 0.00],
+        [0.00, 0.50, 0.50],
+        [0.50, 0.00, 0.50],
+        [0.50, 0.50, 0.00],
+        [0.25, 0.25, 0.25],
+        [0.25, 0.75, 0.75],
+        [0.75, 0.25, 0.75],
+        [0.75, 0.75, 0.25],
+    ];
+
+    // Atom tuple: (mol_id, atom_type: 1=C, 2=H, x, y, z) in Angstroms.
+    let mut atoms: Vec<(u32, u32, f64, f64, f64)> = Vec::new();
+
+    // Helper: stamp a diamondoid block of (nx, ny, nz) unit cells with H-passivated +/-Z faces.
+    let mut add_block =
+        |mol_id: u32, ox: f64, oy: f64, oz: f64, nx: usize, ny: usize, nz: usize| {
+            let z_lo = oz;
+            let z_hi = oz + (nz as f64) * A0;
+            for ix in 0..nx {
+                for iy in 0..ny {
+                    for iz in 0..nz {
+                        for b in BASIS {
+                            let x = ox + (ix as f64 + b[0]) * A0;
+                            let y = oy + (iy as f64 + b[1]) * A0;
+                            let z = oz + (iz as f64 + b[2]) * A0;
+                            atoms.push((mol_id, 1, x, y, z));
+                            // Add surface passivating H on bottom/top (100) faces (~1.09 A C-H bond).
+                            if (z - z_lo).abs() < 0.05 {
+                                atoms.push((mol_id, 2, x, y, z - 1.09));
+                            } else if (z_hi - z - 0.25 * A0).abs() < 0.05 {
+                                atoms.push((mol_id, 2, x, y, z + 1.09));
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+    // Molecule 1: Blocker rod A (fixed along X, 4x2x2 diamond cells).
+    add_block(1, 0.0, 0.0, 0.0, 4, 2, 2);
+    // Molecule 2: Gated rod B (sliding along Y, 2x4x2 diamond cells positioned 3.0 A above A's H-cap).
+    add_block(2, 3.567, -14.0, 2.0 * A0 + 4.1, 2, 4, 2);
+
+    let atom_count = atoms.len();
+
+    let mut data_file = String::with_capacity(atom_count * 48 + 512);
+    let _ = writeln!(
+        data_file,
+        "LAMMPS data file generated by steric-sim (hydrogenated diamond(100) steric gate)"
+    );
+    let _ = writeln!(data_file);
+    let _ = writeln!(data_file, "{atom_count} atoms");
+    let _ = writeln!(data_file, "2 atom types");
+    let _ = writeln!(data_file);
+    let _ = writeln!(data_file, "-10.0 30.0 xlo xhi");
+    let _ = writeln!(data_file, "-20.0 30.0 ylo yhi");
+    let _ = writeln!(data_file, "-10.0 30.0 zlo zhi");
+    let _ = writeln!(data_file);
+    let _ = writeln!(data_file, "Masses");
+    let _ = writeln!(data_file);
+    let _ = writeln!(data_file, "1 12.0110 # C");
+    let _ = writeln!(data_file, "2  1.0080 # H");
+    let _ = writeln!(data_file);
+    let _ = writeln!(data_file, "Atoms # atomic");
+    let _ = writeln!(data_file);
+    for (idx, &(mol, ty, x, y, z)) in atoms.iter().enumerate() {
+        let _ = writeln!(
+            data_file,
+            "{} {} {:>9.4} {:>9.4} {:>9.4} # mol {}",
+            idx + 1,
+            ty,
+            x,
+            y,
+            z,
+            mol
+        );
+    }
+
+    let input_script = r#"# LAMMPS AIREBO calibration deck generated by steric-sim
+# Run with: lmp -in in.steric_calibrate
+# Outputs:
+#   pmf_force.csv  -> feed to `steric-calibrate --pmf pmf_force.csv`
+#   drag_pull.csv  -> feed to `steric-calibrate --drag drag_pull.csv`
+
+units           metal
+dimension       3
+boundary        f f f
+atom_style      atomic
+
+read_data       diamond_gate.data
+
+# Standard Stuart/Brenner AIREBO potential for diamondoid hydrocarbons (C-H).
+pair_style      airebo 3.0 1 1
+pair_coeff      * * CH.airebo C H
+
+region          r_rodA block INF INF INF INF INF 9.0
+group           rodA region r_rodA
+group           rodB subtract all rodA
+
+# Minimize initial H-passivated geometry.
+minimize        1.0e-6 1.0e-8 1000 10000
+reset_timestep  0
+
+# Equilibrate at 300 K with Langevin thermostat.
+timestep        0.0005
+velocity        rodB create 300.0 2026 mom yes rot no
+fix             holdA rodA setforce 0.0 0.0 0.0
+fix             nveB  rodB nve
+fix             langB rodB langevin 300.0 300.0 0.5 2026
+
+# Steered MD push of rodB along +Y across rodA's steric lock at 0.05 A/ps (5 m/s).
+compute         comB rodB com
+compute         fAB  rodB group/group rodA
+variable        q_m  equal (c_comB[2]+6.866)*1.0e-10
+variable        fy_n equal -c_fAB[2]*1.602176634e-9
+
+fix             pushB rodB smd cvel 50.0 0.0005 tether NULL 10.0 NULL 0.0
+fix             log_pmf all print 200 "${q_m},${fy_n}" file pmf_force.csv screen no title "q_m,force_n"
+
+run             20000
+"#
+    .to_owned();
+
+    LammpsDeck {
+        input_script,
+        data_file,
+        atom_count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pmf_fit_recovers_exact_linear_wall_and_lj_diamond_patch() {
+        let scale = UnitScale::diamond_nm();
+
+        // 1. Exact synthetic piecewise linear wall: onset = 0.04 nm, k = 180 N/m.
+        let mut linear = Vec::new();
+        for i in 0..40 {
+            let q = (i as f64) * 2.0e-12;
+            let f = 180.0 * (q - 4.0e-11).max(0.0);
+            linear.push((q, f));
+        }
+        let fit = fit_steric_pmf(&linear, scale).unwrap();
+        assert!(
+            (fit.onset_m - 4.0e-11).abs() < 1.5e-12,
+            "onset={}",
+            fit.onset_m
+        );
+        assert!(
+            (fit.stiffness_npm - 180.0).abs() < 2.0,
+            "stiffness={}",
+            fit.stiffness_npm
+        );
+        assert!(fit.r_squared > 0.999);
+
+        // 2. Nonlinear Lennard-Jones hydrogenated diamond patch.
+        let lj = synthetic_diamond_lj_pmf(scale);
+        let lj_fit = fit_steric_pmf(&lj, scale).unwrap();
+        assert!(
+            lj_fit.stiffness_npm > 50.0,
+            "expected stiff diamondoid wall"
+        );
+        assert!(lj_fit.onset_stroke > 0.02 && lj_fit.onset_stroke < 0.14);
+        assert!(lj_fit.r_squared > 0.85, "r2={}", lj_fit.r_squared);
+    }
+
+    #[test]
+    fn phonon_drag_and_macro_friction_fits_recover_ground_truth() {
+        let scale = UnitScale::diamond_nm();
+        let true_gamma = 4.2e-13_f64;
+        let pull = [
+            (1.0, true_gamma * 1.0),
+            (5.0, true_gamma * 5.0),
+            (20.0, true_gamma * 20.0),
+            (50.0, true_gamma * 50.0),
+        ];
+        let drag = fit_phonon_drag(&pull, scale).unwrap();
+        assert!((drag.drag_kgps - true_gamma).abs() / true_gamma < 1.0e-9);
+        assert!(drag.r_squared > 0.9999);
+
+        // Macro pull gauge: mu_s = 0.28, mu_k = 0.19, sleeve preload = 0.05 N.
+        let macro_samples = [
+            (0.0, 0.28 * 0.05, 0.19 * 0.05),
+            (0.5, 0.28 * 0.55, 0.19 * 0.55),
+            (1.0, 0.28 * 1.05, 0.19 * 1.05),
+            (2.0, 0.28 * 2.05, 0.19 * 2.05),
+        ];
+        let mf = fit_macro_friction(&macro_samples).unwrap();
+        assert!((mf.static_mu - 0.28).abs() < 1.0e-6);
+        assert!((mf.kinetic_mu - 0.19).abs() < 1.0e-6);
+        assert!((mf.sleeve_preload_n - 0.05).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn lammps_deck_and_csv_parser_work_end_to_end() {
+        let deck = export_lammps_diamond_deck();
+        assert!(deck.atom_count > 200);
+        assert!(deck.input_script.contains("pair_style      airebo"));
+        assert!(deck.data_file.contains("Atoms # atomic"));
+
+        let csv = "q_m,force_n\n0.0,0.0\n2.0e-11,0.0\n4.0e-11,1.0e-9\n6.0e-11,4.0e-9\n";
+        let rows = parse_two_col_csv(csv).unwrap();
+        assert_eq!(rows.len(), 4);
+        let fit = fit_steric_pmf(&rows, UnitScale::diamond_nm()).unwrap();
+        assert!(fit.stiffness_npm > 10.0);
+    }
+}

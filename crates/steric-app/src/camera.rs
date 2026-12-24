@@ -97,12 +97,22 @@ pub fn circuit_bounds(spec: &CircuitSpec) -> (Vec3, Vec3) {
     let mut max_b = Vec3::splat(f32::NEG_INFINITY);
 
     for rod in &spec.rods {
-        let o = Vec3::from_array(rod.origin);
-        let dir = Vec3::from_array(rod.axis.unit_vec());
-        let p0 = o - Vec3::splat(0.4);
-        let p1 = o + dir * (rod.length + 1.0) + Vec3::splat(0.4);
-        min_b = min_b.min(p0).min(p1);
-        max_b = max_b.max(p0).max(p1);
+        match rod.motion {
+            steric_sim::MotionKind::Linear(_) => {
+                let o = Vec3::from_array(rod.origin);
+                let dir = Vec3::from_array(rod.axis.unit_vec());
+                let p0 = o - Vec3::splat(0.4);
+                let p1 = o + dir * (rod.length + 1.0) + Vec3::splat(0.4);
+                min_b = min_b.min(p0).min(p1);
+                max_b = max_b.max(p0).max(p1);
+            }
+            steric_sim::MotionKind::Rotary { pivot, .. } => {
+                let p = Vec3::from_array(pivot);
+                let r = 0.55 * rod.length + 0.5;
+                min_b = min_b.min(p - Vec3::new(r, r, 0.6));
+                max_b = max_b.max(p + Vec3::new(r, r, 0.6));
+            }
+        }
     }
     for guide in &spec.guides {
         let c = Vec3::from_array(guide.center);
