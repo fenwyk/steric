@@ -77,6 +77,12 @@ pub fn compute_layout_stats(spec: &CircuitSpec) -> LayoutStats {
             min_p[ax] = min_p[ax].min(lo[ax]);
             max_p[ax] = max_p[ax].max(hi[ax]);
         }
+        for (clo, chi) in swept_crank_aabbs(r) {
+            for ax in 0..3 {
+                min_p[ax] = min_p[ax].min(clo[ax]);
+                max_p[ax] = max_p[ax].max(chi[ax]);
+            }
+        }
     }
 
     let bbox_stroke = if min_p[0].is_finite() {
@@ -250,10 +256,103 @@ pub fn run_full_drc(spec: &CircuitSpec, rules: Pdk0Rules) -> Vec<DrcIssue> {
         }
     }
 
+    // 5. Swept 3D AABB clearance check for PDK-1 parallel-crank arms (crank-vs-crank & crank-vs-bar).
+    let mut crank_aabbs: Vec<(usize, usize, Aabb)> = Vec::new();
+    for (rod_idx, rod) in spec.rods.iter().enumerate() {
+        for (arm_idx, aabb) in swept_crank_aabbs(rod).into_iter().enumerate() {
+            crank_aabbs.push((rod_idx, arm_idx, aabb));
+        }
+    }
+    for i in 0..crank_aabbs.len() {
+        let (ra, aa, box_a) = crank_aabbs[i];
+        for (rb, ab, box_b) in crank_aabbs.iter().copied().skip(i + 1) {
+            if aabb_violates_clearance(box_a, box_b, clearance) {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "crank-arm-collision".to_owned(),
+                    message: format!(
+                        "crank arm #{aa} on '{}' collides with crank arm #{ab} on '{}' across [0, 1] sweep",
+                        spec.rods[ra].name, spec.rods[rb].name
+                    ),
+                });
+            }
+        }
+        for (rb, &rod_box) in rod_aabbs.iter().enumerate() {
+            if aabb_violates_clearance(box_a, rod_box, clearance) {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "crank-bar-collision".to_owned(),
+                    message: format!(
+                        "crank arm #{aa} on '{}' collides with rod body '{}'",
+                        spec.rods[ra].name, spec.rods[rb].name
+                    ),
+                });
+            }
+        }
+    }
+
     issues
 }
 
 type Aabb = ([f32; 3], [f32; 3]);
+
+fn swept_crank_aabbs(r: &steric_sim::RodSpec) -> Vec<Aabb> {
+    let MotionKind::ParallelCrank {
+        pivots,
+        crank_radius,
+        angle_start_rad,
+        angle_sweep_rad,
+    } = r.motion
+    else {
+        return Vec::new();
+    };
+    let hw = 0.11_f32;
+    let hh = 0.08_f32;
+    let mut out = Vec::with_capacity(2);
+    for pivot in pivots {
+        let mut min_x = pivot[0];
+        let mut max_x = pivot[0];
+        let mut min_y = pivot[1];
+        let mut max_y = pivot[1];
+        for q in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let theta = angle_start_rad + q * angle_sweep_rad;
+            let (s, c) = theta.sin_cos();
+            let tx = pivot[0] + crank_radius * c;
+            let ty = pivot[1] + crank_radius * s;
+            min_x = min_x.min(tx);
+            max_x = max_x.max(tx);
+            min_y = min_y.min(ty);
+            max_y = max_y.max(ty);
+        }
+        out.push((
+            [min_x - hw, min_y - hw, pivot[2] - hh],
+            [max_x + hw, max_y + hw, pivot[2] + hh],
+        ));
+    }
+    out
+}
+
+fn parallel_crank_shift_bounds(
+    crank_radius: f32,
+    angle_start_rad: f32,
+    angle_sweep_rad: f32,
+) -> ([f32; 2], [f32; 2]) {
+    let (s0, c0) = angle_start_rad.sin_cos();
+    let mut min_dx = 0.0_f32;
+    let mut max_dx = 0.0_f32;
+    let mut min_dy = 0.0_f32;
+    let mut max_dy = 0.0_f32;
+    for q in [0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+        let (s1, c1) = (angle_start_rad + q * angle_sweep_rad).sin_cos();
+        let dx = crank_radius * (c1 - c0);
+        let dy = crank_radius * (s1 - s0);
+        min_dx = min_dx.min(dx);
+        max_dx = max_dx.max(dx);
+        min_dy = min_dy.min(dy);
+        max_dy = max_dy.max(dy);
+    }
+    ([min_dx, min_dy], [max_dx, max_dy])
+}
 
 fn swept_rod_aabb(r: &steric_sim::RodSpec) -> Aabb {
     let hw = 0.5 * r.cross_section[0];
@@ -319,6 +418,33 @@ fn swept_rod_aabb(r: &steric_sim::RodSpec) -> Aabb {
                 [max_x, max_y, r.origin[2] + hh],
             )
         }
+        MotionKind::ParallelCrank {
+            crank_radius,
+            angle_start_rad,
+            angle_sweep_rad,
+            ..
+        } => {
+            let (dmin, dmax) =
+                parallel_crank_shift_bounds(crank_radius, angle_start_rad, angle_sweep_rad);
+            let (lo, hi) = match r.axis {
+                Axis::X => (
+                    [r.origin[0], r.origin[1] - hw, r.origin[2] - hh],
+                    [r.origin[0] + r.length, r.origin[1] + hw, r.origin[2] + hh],
+                ),
+                Axis::Y => (
+                    [r.origin[0] - hw, r.origin[1], r.origin[2] - hh],
+                    [r.origin[0] + hw, r.origin[1] + r.length, r.origin[2] + hh],
+                ),
+                Axis::Z => (
+                    [r.origin[0] - hw, r.origin[1] - hh, r.origin[2]],
+                    [r.origin[0] + hw, r.origin[1] + hh, r.origin[2] + r.length],
+                ),
+            };
+            (
+                [lo[0] + dmin[0], lo[1] + dmin[1], lo[2]],
+                [hi[0] + dmax[0], hi[1] + dmax[1], hi[2]],
+            )
+        }
     }
 }
 
@@ -368,6 +494,19 @@ fn swept_knob_aabb(
                 max_y = max_y.max(wy + hy);
             }
             ([min_x, min_y, cz - hz], [max_x, max_y, cz + hz])
+        }
+        MotionKind::ParallelCrank {
+            crank_radius,
+            angle_start_rad,
+            angle_sweep_rad,
+            ..
+        } => {
+            let (dmin, dmax) =
+                parallel_crank_shift_bounds(crank_radius, angle_start_rad, angle_sweep_rad);
+            (
+                [cx - hx + dmin[0], cy - hy + dmin[1], cz - hz],
+                [cx + hx + dmax[0], cy + hy + dmax[1], cz + hz],
+            )
         }
     }
 }

@@ -24,7 +24,7 @@ use lumina_ui::widgets::{
 };
 use steric_eda::{
     DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_counter_2bit,
-    synthesize_full_adder,
+    synthesize_counter_2bit_pdk1, synthesize_full_adder,
 };
 use steric_sim::{
     AdiabaticPoint, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
@@ -36,11 +36,12 @@ use steric_sim::{
 use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
-/// Workbench circuit choices (M1 PDK-0 presets, M2 EDA Full Adder, PDK-1 Merkle rotary links, and sequential counter).
+/// Workbench circuit choices (PDK-0 linear & PDK-1 Merkle rotary presets and synthesized circuits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkbenchCircuit {
     ShiftRegister4Bit,
     RotaryShiftRegisterPdk1,
+    RotaryCounter2Bit,
     Counter2Bit,
     SynthesizedFullAdder,
     NorGate,
@@ -48,9 +49,10 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
+        Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::SynthesizedFullAdder,
         Self::NorGate,
@@ -60,8 +62,9 @@ impl WorkbenchCircuit {
     const fn label(self) -> &'static str {
         match self {
             Self::ShiftRegister4Bit => "4-Phase 4-Bit Shift Register",
-            Self::RotaryShiftRegisterPdk1 => "Merkle Rotary Links (PDK-1)",
-            Self::Counter2Bit => "EDA 2-Bit Sequential Counter",
+            Self::RotaryShiftRegisterPdk1 => "Merkle Rotary Ring (PDK-1)",
+            Self::RotaryCounter2Bit => "Merkle Rotary 2-Bit Counter (PDK-1)",
+            Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
             Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
@@ -76,6 +79,11 @@ impl WorkbenchCircuit {
             Self::RotaryShiftRegisterPdk1 => {
                 build_merkle_rotary_shift_register(material, [true, false], 200.0)
             }
+            Self::RotaryCounter2Bit => synthesize_counter_2bit_pdk1(material, 200.0)
+                .map(|l| l.spec)
+                .unwrap_or_else(|_| {
+                    build_merkle_rotary_shift_register(material, [true, false], 200.0)
+                }),
             Self::Counter2Bit => synthesize_counter_2bit(material, 200.0)
                 .map(|l| l.spec)
                 .unwrap_or_else(|_| {
@@ -206,6 +214,7 @@ impl WorkbenchState {
             }
             WorkbenchCircuit::ShiftRegister4Bit
             | WorkbenchCircuit::RotaryShiftRegisterPdk1
+            | WorkbenchCircuit::RotaryCounter2Bit
             | WorkbenchCircuit::Counter2Bit => {}
         }
 
@@ -677,12 +686,20 @@ fn main() {
                 hstack([
                     label("steric").subheading().build(),
                     segmented_control(
-                        &["Shift 4b", "Rotary", "Counter 2b", "Adder", "NOR", "NOT"],
+                        &[
+                            "Shift",
+                            "Rotary Ring",
+                            "Rotary 2b",
+                            "Counter 2b",
+                            "Adder",
+                            "NOR",
+                            "NOT",
+                        ],
                         &preset_idx,
                     )
                     .size(ControlSize::Small)
                     .build(),
-                    segmented_control(&["Diamond (nm)", "Polymer (mm)"], &material_idx)
+                    segmented_control(&["Diamond", "Polymer"], &material_idx)
                         .size(ControlSize::Small)
                         .build(),
                     button(if playing { "Pause" } else { "Play" })
@@ -841,7 +858,10 @@ fn main() {
                 left_items.push(with_control_size(ControlSize::Small, || {
                     hstack(input_btns).gap(Space::Xs).build()
                 }));
-            } else if preset == WorkbenchCircuit::Counter2Bit {
+            } else if matches!(
+                preset,
+                WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
+            ) {
                 let mut q0_p: Option<bool> = None;
                 let mut q0_n: Option<bool> = None;
                 let mut q1_p: Option<bool> = None;

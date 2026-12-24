@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use steric_sim::{Axis, CircuitSpec};
+use steric_sim::{Axis, CircuitSpec, MotionKind};
 
 /// Exports a [`CircuitSpec`] as a watertight ASCII STL mesh scaled into millimeters.
 ///
@@ -25,34 +25,48 @@ pub fn export_ascii_stl(
         let q = rod_q
             .and_then(|arr| arr.get(idx).copied())
             .unwrap_or(r.initial_q) as f32;
-        let d = r.axis.unit_vec();
-        let (center, size) = match r.axis {
+        let (base_center, size) = match r.axis {
             Axis::X => (
-                [
-                    r.origin[0] + 0.5 * r.length + d[0] * q,
-                    r.origin[1],
-                    r.origin[2],
-                ],
+                [r.origin[0] + 0.5 * r.length, r.origin[1], r.origin[2]],
                 [r.length, r.cross_section[0], r.cross_section[1]],
             ),
             Axis::Y => (
-                [
-                    r.origin[0],
-                    r.origin[1] + 0.5 * r.length + d[1] * q,
-                    r.origin[2],
-                ],
+                [r.origin[0], r.origin[1] + 0.5 * r.length, r.origin[2]],
                 [r.cross_section[0], r.length, r.cross_section[1]],
             ),
             Axis::Z => (
-                [
-                    r.origin[0],
-                    r.origin[1],
-                    r.origin[2] + 0.5 * r.length + d[2] * q,
-                ],
+                [r.origin[0], r.origin[1], r.origin[2] + 0.5 * r.length],
                 [r.cross_section[0], r.cross_section[1], r.length],
             ),
         };
+        let center = r.motion.transform_point(base_center, q);
         write_box_stl(&mut out, scale3(center, s), scale3(size, s));
+
+        if let MotionKind::ParallelCrank {
+            pivots,
+            crank_radius,
+            angle_start_rad,
+            angle_sweep_rad,
+        } = r.motion
+        {
+            let theta = angle_start_rad + q * angle_sweep_rad;
+            let (st, ct) = theta.sin_cos();
+            for p in pivots {
+                // Export base pivot post and crank arm bounding prism.
+                write_box_stl(&mut out, scale3(p, s), scale3([0.28, 0.28, 0.44], s));
+                let mid = [
+                    p[0] + 0.5 * crank_radius * ct,
+                    p[1] + 0.5 * crank_radius * st,
+                    p[2],
+                ];
+                let arm_size = [
+                    (crank_radius * ct.abs()).max(0.22),
+                    (crank_radius * st.abs()).max(0.22),
+                    0.16,
+                ];
+                write_box_stl(&mut out, scale3(mid, s), scale3(arm_size, s));
+            }
+        }
     }
 
     for k in &spec.knobs {
@@ -62,12 +76,12 @@ pub fn export_ascii_stl(
         let q = rod_q
             .and_then(|arr| arr.get(k.rod).copied())
             .unwrap_or(r.initial_q) as f32;
-        let d = r.axis.unit_vec();
-        let center = [
-            r.origin[0] + k.local_offset[0] + d[0] * q,
-            r.origin[1] + k.local_offset[1] + d[1] * q,
-            r.origin[2] + k.local_offset[2] + d[2] * q,
+        let base_center = [
+            r.origin[0] + k.local_offset[0],
+            r.origin[1] + k.local_offset[1],
+            r.origin[2] + k.local_offset[2],
         ];
+        let center = r.motion.transform_point(base_center, q);
         write_box_stl(&mut out, scale3(center, s), scale3(k.size, s));
     }
 

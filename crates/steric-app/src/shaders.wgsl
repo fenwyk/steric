@@ -37,9 +37,10 @@ struct InstanceIn {
     @location(2) base_center: vec3<f32>,
     @location(3) size: vec3<f32>,
     // bits 0..2: axis (0=X, 1=Y, 2=Z, 3=Static)
-    // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact)
+    // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact, 4=PivotPin, 5=CrankArm, 6=WristPin)
     // bits 8..11: role (0=Input, 1=Logic, 2=Output, 3=ClockBar)
     // bits 12..15: phase (0..3)
+    // bits 16..17: motion_mode (0=Linear, 1=Rotary, 2=ParallelCrank)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
     @location(6) extra: f32,
@@ -69,6 +70,7 @@ fn axis_vec(axis_bits: u32) -> vec3<f32> {
 fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     let axis_bits = inst.flags & 3u;
     let kind_bits = (inst.flags >> 4u) & 15u;
+    let motion_bits = (inst.flags >> 16u) & 3u;
 
     var q = 0.0;
     var stress = inst.extra;
@@ -87,8 +89,32 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
         stress = st.steric_force;
         heat = st.diss_rate;
 
-        if kind_bits <= 1u {
-            if abs(st.angle_sweep) > 1.0e-5 {
+        if kind_bits == 5u {
+            // Swinging 4-bar crank arm anchored at fixed base pivot `inst.base_center`, length = `inst.size.x`.
+            let local_p = (v.pos + vec3<f32>(0.5, 0.0, 0.0)) * inst.size;
+            let theta = st.angle_start + q * st.angle_sweep;
+            let c = cos(theta);
+            let s = sin(theta);
+            world_pos = inst.base_center + vec3<f32>(
+                c * local_p.x - s * local_p.y,
+                s * local_p.x + c * local_p.y,
+                local_p.z
+            );
+            world_normal = normalize(vec3<f32>(
+                c * n0.x - s * n0.y,
+                s * n0.x + c * n0.y,
+                n0.z
+            ));
+        } else if kind_bits <= 1u || kind_bits == 6u {
+            if motion_bits == 2u {
+                // ParallelCrank circular-arc translation (`st.pivot_x` holds `crank_radius`).
+                let r = st.pivot_x;
+                let theta0 = st.angle_start;
+                let theta1 = st.angle_start + q * st.angle_sweep;
+                let dx = r * (cos(theta1) - cos(theta0));
+                let dy = r * (sin(theta1) - sin(theta0));
+                world_pos = p0 + vec3<f32>(dx, dy, 0.0);
+            } else if motion_bits == 1u || abs(st.angle_sweep) > 1.0e-5 {
                 let theta = st.angle_start + q * st.angle_sweep;
                 let c = cos(theta);
                 let s = sin(theta);
@@ -162,9 +188,13 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
         return heat_ramp(heat * 8.0);
     }
 
-    if kind_bits == 4u {
-        // Rotary pivot pin: machined dark titanium/steel
+    if kind_bits == 4u || kind_bits == 6u {
+        // Rotary pivot & wrist pins: machined dark titanium/steel
         return vec3<f32>(0.36, 0.40, 0.46);
+    }
+    if kind_bits == 5u {
+        // Swinging 4-bar crank arm: brushed metallic titanium-silver
+        return vec3<f32>(0.62, 0.68, 0.76);
     }
     if role_bits == 3u {
         return vec3<f32>(0.46, 0.54, 0.64);

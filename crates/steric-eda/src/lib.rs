@@ -18,8 +18,9 @@ pub use netlist::{
 pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
 pub use sequential::{
-    SequentialGraph, SequentialLayout, build_accumulator_4bit_netlist, build_counter_2bit_netlist,
-    lower_and_balance_sequential, place_and_route_sequential,
+    SequentialGraph, SequentialLayout, SequentialPdk, build_accumulator_4bit_netlist,
+    build_counter_2bit_netlist, lower_and_balance_sequential, place_and_route_sequential,
+    place_and_route_sequential_pdk1, place_and_route_sequential_with_pdk,
 };
 
 use steric_sim::{CircuitSpec, MaterialPreset};
@@ -85,6 +86,42 @@ pub fn synthesize_2bit_adder(
     let balanced = lower_and_balance(&b.build(), true)?;
     Ok(place_and_route(
         &balanced,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+    ))
+}
+
+/// Synthesizes the canonical 2-Bit Binary Counter onto `PDK-1` Merkle rotary parallel-crank
+/// linkages (zero sliding sleeves, 4-phase dual-rail feedback).
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_counter_2bit_pdk1(
+    material: MaterialPreset,
+    period_reduced: f64,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_counter_2bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential_pdk1(
+        &graph,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+    ))
+}
+
+/// Synthesizes the 4-Bit Mechanical Accumulator (`ACC <= ACC + 1`) onto `PDK-1` Merkle rotary
+/// parallel-crank linkages (zero sliding sleeves, 4-phase dual-rail feedback).
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_accumulator_4bit_pdk1(
+    material: MaterialPreset,
+    period_reduced: f64,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_accumulator_4bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential_pdk1(
+        &graph,
         Pdk0Rules::for_material(material),
         period_reduced,
     ))
@@ -414,6 +451,106 @@ mod tests {
             assert_eq!(
                 got, expected,
                 "4-bit accumulator mismatch at step {expected}"
+            );
+            if expected < 4 {
+                world.step_n(steps_per_step);
+            }
+        }
+    }
+
+    #[test]
+    fn pdk1_rotary_counter_2bit_passes_drc_and_counts_in_both_regimes() {
+        let period = 200.0;
+        for material in [MaterialPreset::DiamondNm, MaterialPreset::PolymerMm] {
+            let rules = Pdk0Rules::for_material(material);
+            let layout = synthesize_counter_2bit_pdk1(material, period).unwrap();
+
+            assert!(
+                layout
+                    .spec
+                    .rods
+                    .iter()
+                    .all(|r| matches!(r.motion, steric_sim::MotionKind::ParallelCrank { .. })),
+                "all PDK-1 counter links must use ParallelCrank rotary motion"
+            );
+
+            let drc_errors: Vec<_> = run_full_drc(&layout.spec, rules)
+                .into_iter()
+                .filter(|i| i.severity == DrcSeverity::Error)
+                .collect();
+            assert!(
+                drc_errors.is_empty(),
+                "PDK-1 2-bit counter ({material:?}) failed DRC: {drc_errors:#?}"
+            );
+
+            let mut world = SimWorld::new(layout.spec, 2026).unwrap();
+            world.set_trace_recording(0, 1);
+
+            let q0_rod = layout.state_rods[0].1;
+            let q1_rod = layout.state_rods[1].1;
+            let steps_per_step = (period * (layout.cycles_per_state_step as f64)
+                / world.dt_reduced())
+            .round() as u64;
+            let offset =
+                (layout.sample_cycle_fraction * period / world.dt_reduced()).round() as u64;
+            world.step_n(offset);
+
+            for (step, &expected) in [0u8, 1, 2, 3, 0].iter().enumerate() {
+                let b0 = world.rod_snapshot(q0_rod).unwrap().logic_level;
+                let b1 = world.rod_snapshot(q1_rod).unwrap().logic_level;
+                let got = (u8::from(b1 == Some(true)) << 1) | u8::from(b0 == Some(true));
+                assert_eq!(
+                    (b0.is_some(), b1.is_some(), got),
+                    (true, true, expected),
+                    "PDK-1 2-bit counter ({material:?}) step {step}: expected {expected}, got b1={b1:?} b0={b0:?}"
+                );
+                if step < 4 {
+                    world.step_n(steps_per_step);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pdk1_rotary_4bit_accumulator_passes_drc_and_increments_at_300k() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let period = 200.0;
+        let layout = synthesize_accumulator_4bit_pdk1(MaterialPreset::DiamondNm, period).unwrap();
+
+        let drc_errors: Vec<_> = run_full_drc(&layout.spec, rules)
+            .into_iter()
+            .filter(|i| i.severity == DrcSeverity::Error)
+            .collect();
+        assert!(
+            drc_errors.is_empty(),
+            "PDK-1 4-bit accumulator failed mechanical DRC: {drc_errors:#?}"
+        );
+
+        let mut world = SimWorld::new(layout.spec, 77).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let steps_per_step =
+            (period * (layout.cycles_per_state_step as f64) / world.dt_reduced()).round() as u64;
+        let offset = (layout.sample_cycle_fraction * period / world.dt_reduced()).round() as u64;
+        world.step_n(offset);
+
+        // Verify 5 consecutive arithmetic increments: 0 -> 1 -> 2 -> 3 -> 4 on PDK-1 rotary bars!
+        for expected in 0..5u8 {
+            let mut got = 0u8;
+            for (bit, &(_, r, _)) in layout.state_rods.iter().enumerate().take(4) {
+                let snap = world.rod_snapshot(r).unwrap();
+                assert!(
+                    snap.logic_level.is_some(),
+                    "PDK-1 step {expected} bit {bit} indeterminate q={:.3}",
+                    snap.q
+                );
+                if snap.logic_level == Some(true) {
+                    got |= 1 << bit;
+                }
+            }
+            assert_eq!(
+                got, expected,
+                "PDK-1 4-bit accumulator mismatch at step {expected}"
             );
             if expected < 4 {
                 world.step_n(steps_per_step);

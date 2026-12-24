@@ -6,10 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, Pdk0Rules, build_accumulator_4bit_netlist, build_counter_2bit_netlist,
-    build_full_adder_netlist, compute_layout_stats, export_ascii_stl, lower_and_balance,
-    lower_and_balance_sequential, parse_yosys_json, place_and_route, place_and_route_sequential,
-    run_full_drc,
+    DrcSeverity, Pdk0Rules, SequentialPdk, build_accumulator_4bit_netlist,
+    build_counter_2bit_netlist, build_full_adder_netlist, compute_layout_stats, export_ascii_stl,
+    lower_and_balance, lower_and_balance_sequential, parse_yosys_json, place_and_route,
+    place_and_route_sequential_with_pdk, run_full_drc,
 };
 use steric_sim::MaterialPreset;
 
@@ -19,6 +19,7 @@ fn main() {
     let mut builtin_name = String::from("full-adder");
     let mut top_module: Option<String> = None;
     let mut material = MaterialPreset::DiamondNm;
+    let mut pdk = SequentialPdk::Pdk0Linear;
     let mut period_reduced = 160.0_f64;
     let mut period_explicit = false;
     let mut out_stl: Option<PathBuf> = None;
@@ -55,6 +56,15 @@ fn main() {
                     };
                 }
             }
+            "--pdk" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    pdk = match p.as_str() {
+                        "pdk1" | "p1" | "rotary" => SequentialPdk::Pdk1Rotary,
+                        _ => SequentialPdk::Pdk0Linear,
+                    };
+                }
+            }
             "--period" => {
                 i += 1;
                 if let Some(p) = args.get(i)
@@ -87,7 +97,7 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4] [--top MODULE]\n\
-                     \x20                 [--material diamond|polymer] [--period REDUCED_T]\n\
+                     \x20                 [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--stl-mm-per-stroke MM]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R."
                 );
@@ -133,9 +143,13 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        let layout = place_and_route_sequential(&balanced, rules, period_reduced);
+        let layout = place_and_route_sequential_with_pdk(&balanced, rules, period_reduced, pdk);
+        let pdk_label = match pdk {
+            SequentialPdk::Pdk0Linear => "PDK-0 linear",
+            SequentialPdk::Pdk1Rotary => "PDK-1 Merkle rotary 4-bar (zero sliding sleeves)",
+        };
         let summary = format!(
-            "Sequential: {} state bit(s), {} clock cycle(s) / state update ({} feedback levels)",
+            "Sequential: {} state bit(s), {} clock cycle(s) / state update ({} feedback levels, {pdk_label})",
             layout.state_rods.len(),
             layout.cycles_per_state_step,
             balanced.feedback_level + 1

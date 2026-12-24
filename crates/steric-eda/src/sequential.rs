@@ -16,12 +16,21 @@ use std::collections::{HashMap, VecDeque};
 use serde::{Deserialize, Serialize};
 use steric_sim::{
     Axis, BOLTZMANN_J_PER_K, CircuitSpec, ClockChannel, ClockDriveSpec, ClockSchedule,
-    ClockTopology, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MaterialPreset, Regime, RodRole,
-    RodSpec,
+    ClockTopology, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MaterialPreset, MotionKind,
+    Regime, RodRole, RodSpec,
 };
 
 use crate::netlist::{LogicGateKind, Netlist, NetlistError, StericCellKind, StericNode};
 use crate::pdk::Pdk0Rules;
+
+/// Target mechanical PDK family for sequential Place & Route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SequentialPdk {
+    /// `PDK-0`: Drexler sliding rods guided by linear sleeves.
+    Pdk0Linear,
+    /// `PDK-1`: Merkle rotary parallel-crank (4-bar) bars with zero sliding sleeves.
+    Pdk1Rotary,
+}
 
 /// Compiled sequential physical layout with state-register rod mappings and cycle cadence.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -449,22 +458,56 @@ pub fn lower_and_balance_sequential(netlist: &Netlist) -> Result<SequentialGraph
     })
 }
 
-/// Places and routes a [`SequentialGraph`] onto a 2-layer 3D staircase crossbar with direct
-/// zero-overpass Phase-3 → Phase-0 steric feedback return intersections.
+/// Places and routes a [`SequentialGraph`] onto a `PDK-0` 2-layer 3D staircase crossbar with
+/// direct zero-overpass Phase-3 → Phase-0 steric feedback return intersections.
 #[must_use]
 pub fn place_and_route_sequential(
     graph: &SequentialGraph,
     rules: Pdk0Rules,
     period_reduced: f64,
 ) -> SequentialLayout {
+    place_and_route_sequential_with_pdk(graph, rules, period_reduced, SequentialPdk::Pdk0Linear)
+}
+
+/// Places and routes a [`SequentialGraph`] onto a `PDK-1` Merkle rotary parallel-crank (4-bar)
+/// fabric with zero sliding sleeves, covalent rotary joints, and zero-overpass feedback loops.
+#[must_use]
+pub fn place_and_route_sequential_pdk1(
+    graph: &SequentialGraph,
+    rules: Pdk0Rules,
+    period_reduced: f64,
+) -> SequentialLayout {
+    place_and_route_sequential_with_pdk(graph, rules, period_reduced, SequentialPdk::Pdk1Rotary)
+}
+
+/// Places and routes a [`SequentialGraph`] targeting either [`SequentialPdk::Pdk0Linear`] or
+/// [`SequentialPdk::Pdk1Rotary`].
+#[must_use]
+pub fn place_and_route_sequential_with_pdk(
+    graph: &SequentialGraph,
+    rules: Pdk0Rules,
+    period_reduced: f64,
+    pdk: SequentialPdk,
+) -> SequentialLayout {
     let scale = rules.scale();
-    // Same verified latch damping and detent depth as M1's 4-phase shift register.
-    let regime = match rules.material {
-        MaterialPreset::DiamondNm => Regime::Nanoscale {
+    let regime = match (pdk, rules.material) {
+        (SequentialPdk::Pdk0Linear, MaterialPreset::DiamondNm) => Regime::Nanoscale {
             temp_k: 300.0,
             drag_kgps: 0.35 * scale.damping_kgps(),
         },
-        MaterialPreset::PolymerMm => rules.material.regime(),
+        (SequentialPdk::Pdk1Rotary, MaterialPreset::DiamondNm) => Regime::Nanoscale {
+            temp_k: 300.0,
+            // Single-bond covalent rotary joints eliminate sliding-sleeve friction.
+            drag_kgps: 0.30 * scale.damping_kgps(),
+        },
+        (SequentialPdk::Pdk0Linear, MaterialPreset::PolymerMm) => rules.material.regime(),
+        (SequentialPdk::Pdk1Rotary, MaterialPreset::PolymerMm) => Regime::Macro {
+            static_mu: 0.12,
+            kinetic_mu: 0.08,
+            sleeve_preload_n: 0.002,
+            viscous_drag_kgps: 0.02,
+            v_reg_mps: 0.01,
+        },
     };
     let k0 = scale.stiffness_npm();
     let detent_barrier_j = match rules.material {
@@ -472,7 +515,17 @@ pub fn place_and_route_sequential(
         MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
     };
 
-    let pitch = rules.track_pitch;
+    // PDK-1 parallel-crank (4-bar) rotary kinematics: exact 1.0-stroke chord with 0.083-stroke camber
+    // and generous crank-to-crank clearance across adjacent tracks.
+    let crank_radius = 1.55_f32;
+    let angle_sweep_rad = 2.0 * (0.5_f32 / crank_radius).asin();
+    let half_sweep = 0.5 * angle_sweep_rad;
+    let perp_offset = crank_radius * half_sweep.cos();
+
+    let pitch = match pdk {
+        SequentialPdk::Pdk0Linear => rules.track_pitch,
+        SequentialPdk::Pdk1Rotary => rules.track_pitch.max(2.30),
+    };
     let layer_z = rules.layer_z;
     let knob_z = 0.5 * layer_z;
 
@@ -590,12 +643,16 @@ pub fn place_and_route_sequential(
             (lo, hi)
         };
 
+        let min_len = match pdk {
+            SequentialPdk::Pdk0Linear => 2.2_f32,
+            SequentialPdk::Pdk1Rotary => 2.6_f32,
+        };
         let mut body_min = raw_min - 0.38;
         let mut body_max = raw_max + 0.38;
-        if body_max - body_min < 2.2 {
+        if body_max - body_min < min_len {
             let mid = 0.5 * (body_min + body_max);
-            body_min = mid - 1.1;
-            body_max = mid + 1.1;
+            body_min = mid - 0.5 * min_len;
+            body_max = mid + 0.5 * min_len;
         }
         let length = body_max - body_min;
         body_mins[i] = body_min;
@@ -618,6 +675,36 @@ pub fn place_and_route_sequential(
             RodSpec::default_for_scale(node.name.clone(), role, axis, phase, origin, length, scale);
         rod.cross_section = rules.rod_cross_section;
         rod.initial_q = graph.initial_q[i];
+
+        if pdk == SequentialPdk::Pdk1Rotary {
+            let s0 = body_min + 0.35;
+            let s1 = body_max - 0.35;
+            // Clear `rod_half_h (0.16) + arm_half_h (0.08) + min_body_clearance (0.12) = 0.36`.
+            let crank_z = if is_x { -0.40_f32 } else { layer_z + 0.40_f32 };
+            let (pivots, angle_start_rad) = if is_x {
+                (
+                    [
+                        [s0 + 0.5, perp + perp_offset, crank_z],
+                        [s1 + 0.5, perp + perp_offset, crank_z],
+                    ],
+                    -std::f32::consts::FRAC_PI_2 - half_sweep,
+                )
+            } else {
+                (
+                    [
+                        [perp - perp_offset, s0 + 0.5, crank_z],
+                        [perp - perp_offset, s1 + 0.5, crank_z],
+                    ],
+                    -half_sweep,
+                )
+            };
+            rod.motion = MotionKind::ParallelCrank {
+                pivots,
+                crank_radius,
+                angle_start_rad,
+                angle_sweep_rad,
+            };
+        }
 
         // Keep long feedback rods stiff and responsive (discretize > 6.0 stroke rods into
         // 2-3 stiff diamondoid axial segments so acoustic delay is captured without sagging).
@@ -647,18 +734,32 @@ pub fn place_and_route_sequential(
             });
         }
 
-        let guide = if is_x {
-            GuideSpec {
-                center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
-                size: [length + 1.0, 0.56, 0.14],
+        match (pdk, rod.motion) {
+            (SequentialPdk::Pdk1Rotary, MotionKind::ParallelCrank { pivots, .. }) => {
+                // Zero sliding sleeves: emit compact anchor carrier pads beneath each rotary pivot.
+                let pad_z = if is_x { -0.56_f32 } else { layer_z + 0.56_f32 };
+                for pv in pivots {
+                    guides.push(GuideSpec {
+                        center: [pv[0], pv[1], pad_z],
+                        size: [0.64, 0.64, 0.10],
+                    });
+                }
             }
-        } else {
-            GuideSpec {
-                center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
-                size: [0.56, length + 1.0, 0.14],
+            _ => {
+                let guide = if is_x {
+                    GuideSpec {
+                        center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
+                        size: [length + 1.0, 0.56, 0.14],
+                    }
+                } else {
+                    GuideSpec {
+                        center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
+                        size: [0.56, length + 1.0, 0.14],
+                    }
+                };
+                guides.push(guide);
             }
-        };
-        guides.push(guide);
+        }
 
         let drive_seg = segs / 2;
         if node.kind == StericCellKind::Input {
@@ -717,10 +818,14 @@ pub fn place_and_route_sequential(
         });
     }
 
+    let (spec_name, pdk_tag) = match pdk {
+        SequentialPdk::Pdk0Linear => (graph.name.clone(), "PDK-0 linear"),
+        SequentialPdk::Pdk1Rotary => (format!("{}_pdk1", graph.name), "PDK-1 Merkle rotary 4-bar"),
+    };
     let spec = CircuitSpec {
-        name: graph.name.clone(),
+        name: spec_name,
         description: format!(
-            "Sequential 4-phase dual-rail circuit ({} rods, {} locks, 1 state step / {} clock cycle(s)).",
+            "Sequential 4-phase dual-rail {pdk_tag} circuit ({} links, {} locks, 1 state step / {} clock cycle(s)).",
             rods.len(),
             interlocks.len(),
             graph.cycles_per_state_step

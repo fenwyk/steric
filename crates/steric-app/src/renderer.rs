@@ -570,6 +570,11 @@ impl StericRenderer {
                 Axis::Y => 1_u32,
                 Axis::Z => 2_u32,
             };
+            let motion_bits = match rod.motion {
+                MotionKind::Linear(_) => 0_u32,
+                MotionKind::Rotary { .. } => 1_u32,
+                MotionKind::ParallelCrank { .. } => 2_u32,
+            };
             let role_bits = match rod.role {
                 RodRole::Input => 0_u32,
                 RodRole::Logic => 1_u32,
@@ -577,7 +582,7 @@ impl StericRenderer {
                 RodRole::ClockBar => 3_u32,
             };
             let phase_bits = (rod.phase as u32) & 15;
-            let meta = axis_bits | (role_bits << 8) | (phase_bits << 12);
+            let meta = axis_bits | (role_bits << 8) | (phase_bits << 12) | (motion_bits << 16);
 
             let (center, size) = match rod.axis {
                 Axis::X => (
@@ -630,9 +635,15 @@ impl StericRenderer {
                 RodRole::Output => 2_u32,
                 RodRole::ClockBar => 3_u32,
             };
+            let motion_bits = match rod.motion {
+                MotionKind::Linear(_) => 0_u32,
+                MotionKind::Rotary { .. } => 1_u32,
+                MotionKind::ParallelCrank { .. } => 2_u32,
+            };
             let phase_bits = (rod.phase as u32) & 15;
             // kind = 1 (Knob)
-            let meta = axis_bits | (1 << 4) | (role_bits << 8) | (phase_bits << 12);
+            let meta =
+                axis_bits | (1 << 4) | (role_bits << 8) | (phase_bits << 12) | (motion_bits << 16);
             let center = [
                 rod.origin[0] + knob.local_offset[0],
                 rod.origin[1] + knob.local_offset[1],
@@ -649,14 +660,62 @@ impl StericRenderer {
 
         let mut pins = Vec::new();
         for (rod_idx, rod) in spec.rods.iter().enumerate() {
-            if let MotionKind::Rotary { pivot, .. } = rod.motion {
-                pins.push(BoxInstance {
-                    base_center: [pivot[0], pivot[1], 0.24],
-                    size: [0.34, 0.34, 1.18],
-                    meta: 3 | (4 << 4), // axis=Static, kind=PivotPin
-                    rod_id: rod_idx as u32,
-                    extra: 0.0,
-                });
+            let phase_bits = (rod.phase as u32) & 15;
+            match rod.motion {
+                MotionKind::Linear(_) => {}
+                MotionKind::Rotary { pivot, .. } => {
+                    pins.push(BoxInstance {
+                        base_center: [pivot[0], pivot[1], 0.24],
+                        size: [0.34, 0.34, 1.18],
+                        meta: 3 | (4 << 4), // axis=Static, kind=PivotPin
+                        rod_id: rod_idx as u32,
+                        extra: 0.0,
+                    });
+                }
+                MotionKind::ParallelCrank {
+                    pivots,
+                    crank_radius,
+                    angle_start_rad,
+                    ..
+                } => {
+                    let (s0, c0) = angle_start_rad.sin_cos();
+                    let bar_z = rod.origin[2];
+                    for pv in pivots {
+                        // Swinging 4-bar crank arm anchored at fixed pivot `pv`.
+                        opaque.push(BoxInstance {
+                            base_center: pv,
+                            size: [crank_radius, 0.18, 0.14],
+                            meta: 3 | (5 << 4) | (phase_bits << 12) | (2 << 16),
+                            rod_id: rod_idx as u32,
+                            extra: 0.0,
+                        });
+                        // Fixed base titanium pivot pin anchored to the carrier pad.
+                        let pin_z = if pv[2] < bar_z {
+                            pv[2] - 0.08
+                        } else {
+                            pv[2] + 0.08
+                        };
+                        pins.push(BoxInstance {
+                            base_center: [pv[0], pv[1], pin_z],
+                            size: [0.24, 0.24, 0.34],
+                            meta: 3 | (4 << 4), // static PivotPin
+                            rod_id: rod_idx as u32,
+                            extra: 0.0,
+                        });
+                        // Moving wrist pin coupling the crank arm tip vertically into the coupler bar.
+                        let wrist_x = pv[0] + crank_radius * c0;
+                        let wrist_y = pv[1] + crank_radius * s0;
+                        let wrist_z = 0.5 * (bar_z + pv[2]);
+                        let wrist_h = (bar_z - pv[2]).abs() + 0.14;
+                        pins.push(BoxInstance {
+                            base_center: [wrist_x, wrist_y, wrist_z],
+                            size: [0.20, 0.20, wrist_h],
+                            meta: 3 | (6 << 4) | (phase_bits << 12) | (2 << 16),
+                            rod_id: rod_idx as u32,
+                            extra: 0.0,
+                        });
+                    }
+                }
             }
         }
 
@@ -698,6 +757,12 @@ impl StericRenderer {
                     angle_sweep_rad,
                     ..
                 } => (angle_start_rad, pivot, angle_sweep_rad),
+                MotionKind::ParallelCrank {
+                    crank_radius,
+                    angle_start_rad,
+                    angle_sweep_rad,
+                    ..
+                } => (angle_start_rad, [crank_radius, 0.0, 0.0], angle_sweep_rad),
             };
             let (q, steric_force, diss_rate) = if let Some(tf) = scrub_frame {
                 (

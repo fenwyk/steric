@@ -44,6 +44,66 @@ pub enum MotionKind {
         /// Angular sweep in radians as `q` moves from `0` to `1`.
         angle_sweep_rad: f32,
     },
+    /// Parallel 4-bar rotary coupler (`PDK-1` multi-fanout link): rigid bar suspended on two
+    /// equal-length rotary cranks anchored at `pivots[0]` and `pivots[1]`, eliminating sliding
+    /// sleeves while giving every interlock lobe an identical circular-arc stroke.
+    ParallelCrank {
+        /// Fixed base pivot positions `[pivot_a, pivot_b]` in stroke-grid units.
+        pivots: [[f32; 3]; 2],
+        /// Crank arm radius `R` in stroke-grid units.
+        crank_radius: f32,
+        /// Crank angle in radians when `q = 0`.
+        angle_start_rad: f32,
+        /// Angular sweep in radians as `q` moves from `0` to `1`.
+        angle_sweep_rad: f32,
+    },
+}
+
+impl MotionKind {
+    /// Returns the world-space position of a point `base_pos` (at `q = 0`) for displacement `q`.
+    #[must_use]
+    pub fn transform_point(self, base_pos: [f32; 3], q: f32) -> [f32; 3] {
+        match self {
+            Self::Linear(axis) => {
+                let d = axis.unit_vec();
+                [
+                    base_pos[0] + d[0] * q,
+                    base_pos[1] + d[1] * q,
+                    base_pos[2] + d[2] * q,
+                ]
+            }
+            Self::Rotary {
+                pivot,
+                angle_start_rad,
+                angle_sweep_rad,
+                ..
+            } => {
+                let theta = angle_start_rad + q * angle_sweep_rad;
+                let (s, c) = theta.sin_cos();
+                let rx = base_pos[0] - pivot[0];
+                let ry = base_pos[1] - pivot[1];
+                [
+                    pivot[0] + c * rx - s * ry,
+                    pivot[1] + s * rx + c * ry,
+                    base_pos[2],
+                ]
+            }
+            Self::ParallelCrank {
+                crank_radius,
+                angle_start_rad,
+                angle_sweep_rad,
+                ..
+            } => {
+                let (s0, c0) = angle_start_rad.sin_cos();
+                let (s1, c1) = (angle_start_rad + q * angle_sweep_rad).sin_cos();
+                [
+                    base_pos[0] + crank_radius * (c1 - c0),
+                    base_pos[1] + crank_radius * (s1 - s0),
+                    base_pos[2],
+                ]
+            }
+        }
+    }
 }
 
 impl Default for MotionKind {

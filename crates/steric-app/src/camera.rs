@@ -112,6 +112,24 @@ pub fn circuit_bounds(spec: &CircuitSpec) -> (Vec3, Vec3) {
                 min_b = min_b.min(p - Vec3::new(r, r, 0.6));
                 max_b = max_b.max(p + Vec3::new(r, r, 0.6));
             }
+            steric_sim::MotionKind::ParallelCrank {
+                pivots,
+                crank_radius,
+                ..
+            } => {
+                let o = Vec3::from_array(rod.origin);
+                let dir = Vec3::from_array(rod.axis.unit_vec());
+                let p0 = o - Vec3::splat(0.6);
+                let p1 = o + dir * (rod.length + 1.0) + Vec3::splat(0.6);
+                min_b = min_b.min(p0).min(p1);
+                max_b = max_b.max(p0).max(p1);
+                for pv in pivots {
+                    let v = Vec3::from_array(pv);
+                    let pad = Vec3::new(crank_radius + 0.3, crank_radius + 0.3, 0.5);
+                    min_b = min_b.min(v - pad);
+                    max_b = max_b.max(v + pad);
+                }
+            }
         }
     }
     for guide in &spec.guides {
