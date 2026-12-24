@@ -1,0 +1,25 @@
+[package]
+name = "steric-app"
+description = "Interactive 3D CAD workbench and visualizer for steric mechanical computing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+devtools = ["lumina-ui/devtools"]
+headless = ["lumina-ui/headless"]
+
+[dependencies]
+bytemuck.workspace = true
+glam.workspace = true
+lumina.workspace = true
+lumina-ui.workspace = true
+steric-eda = { path = "../steric-eda" }
+steric-sim = { path = "../steric-sim" }
+wgpu.workspace = true

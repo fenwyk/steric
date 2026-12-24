@@ -1,0 +1,1048 @@
+//! Custom instanced `wgpu 31` 3D CAD renderer for `steric-app`.
+//!
+//! Renders chamfered rods, moving knobs, cutaway guide rails, and active steric contact glyphs
+//! into a shared-device `foreign_viewport` texture with zero CPU readback, plus an on-demand
+//! `R32Uint` GPU ID-picking pass.
+
+use std::sync::Arc;
+
+use bytemuck::{Pod, Zeroable};
+use glam::Vec3;
+use steric_sim::{Axis, CircuitSpec, RodRole, SimWorld};
+
+use crate::camera::{OrbitCamera, circuit_bounds};
+use crate::mesh::{MeshData, MeshVertex, build_chamfered_box, build_octahedron};
+
+const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+
+/// Visualization color mapping mode for the 3D CAD viewport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColorMode {
+    /// Logic level (cool slate `0` -> emerald `1`, amber transition, brass knobs).
+    Logic = 0,
+    /// Multi-phase clock domain palette (`phi0..phi3`).
+    Phase = 1,
+    /// Active steric contact stress heatmap.
+    Stress = 2,
+    /// Instantaneous dissipation rate heatmap.
+    Heat = 3,
+}
+
+impl ColorMode {
+    /// Converts a segmented-control index into a [`ColorMode`].
+    #[must_use]
+    pub const fn from_index(idx: usize) -> Self {
+        match idx {
+            1 => Self::Phase,
+            2 => Self::Stress,
+            3 => Self::Heat,
+            _ => Self::Logic,
+        }
+    }
+}
+
+/// Per-frame rendering parameters passed from the UI workbench.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewSettings {
+    /// Active shading/diagnostic mode.
+    pub color_mode: ColorMode,
+    /// Currently selected rod index (for rim highlight).
+    pub selected_rod: Option<usize>,
+    /// Guide rail opacity (`0.0` = hidden, `0.24` = subtle X-ray, `0.65` = solid-ish).
+    pub guide_alpha: f32,
+    /// Normalized Z-slice upper bound `[0.0, 1.0]` across circuit Z extent.
+    pub slice_z: f32,
+    /// Normalized X-slice upper bound `[0.0, 1.0]` across circuit X extent.
+    pub slice_x: f32,
+    /// Normalized Y-slice upper bound `[0.0, 1.0]` across circuit Y extent.
+    pub slice_y: f32,
+    /// Dark vs. light viewport backdrop and guide tint.
+    pub is_dark: bool,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self {
+            color_mode: ColorMode::Logic,
+            selected_rod: Some(0),
+            guide_alpha: 0.22,
+            slice_z: 1.0,
+            slice_x: 1.0,
+            slice_y: 1.0,
+            is_dark: true,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct Uniforms {
+    view_proj: [[f32; 4]; 4],
+    camera_pos: [f32; 4],
+    clip_min: [f32; 4],
+    clip_max: [f32; 4],
+    params: [f32; 4],
+    light_dir: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct RodGpuState {
+    q: f32,
+    steric_force: f32,
+    diss_rate: f32,
+    _pad: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct BoxInstance {
+    base_center: [f32; 3],
+    size: [f32; 3],
+    meta: u32,
+    rod_id: u32,
+    extra: f32,
+}
+
+struct GpuMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    index_count: u32,
+}
+
+impl GpuMesh {
+    fn upload(device: &wgpu::Device, queue: &wgpu::Queue, label: &str, data: &MeshData) -> Self {
+        let vb_bytes = bytemuck::cast_slice(&data.vertices);
+        let ib_bytes = bytemuck::cast_slice(&data.indices);
+
+        let vb = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: vb_bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&vb, 0, vb_bytes);
+
+        let ib = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: ib_bytes.len().max(4) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&ib, 0, ib_bytes);
+
+        Self {
+            vb,
+            ib,
+            index_count: data.indices.len() as u32,
+        }
+    }
+}
+
+/// Shared-device `wgpu 31` renderer producing a `foreign_viewport` texture for `lumina-ui`.
+pub struct StericRenderer {
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    color_format: wgpu::TextureFormat,
+
+    width: u32,
+    height: u32,
+    _color_tex: wgpu::Texture,
+    color_view: Arc<wgpu::TextureView>,
+    _depth_tex: wgpu::Texture,
+    depth_view: wgpu::TextureView,
+    pick_tex: wgpu::Texture,
+    pick_view: wgpu::TextureView,
+    pick_readback: wgpu::Buffer,
+
+    cad_pipeline: wgpu::RenderPipeline,
+    guide_pipeline: wgpu::RenderPipeline,
+    contact_pipeline: wgpu::RenderPipeline,
+    pick_pipeline: wgpu::RenderPipeline,
+    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
+
+    uniform_buf: wgpu::Buffer,
+    rod_state_buf: wgpu::Buffer,
+    rod_state_cap: usize,
+
+    box_mesh: GpuMesh,
+    octa_mesh: GpuMesh,
+
+    opaque_instances: wgpu::Buffer,
+    opaque_count: u32,
+    guide_instances: wgpu::Buffer,
+    guide_count: u32,
+    contact_instances: wgpu::Buffer,
+    contact_cap: usize,
+    contact_count: u32,
+
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+
+    /// Interactive CAD orbit camera.
+    pub camera: OrbitCamera,
+}
+
+impl StericRenderer {
+    /// Creates a new renderer bound to `lumina-ui`'s shared `wgpu::Device` and `Queue`.
+    #[must_use]
+    pub fn new(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        width: u32,
+        height: u32,
+        spec: &CircuitSpec,
+    ) -> Self {
+        let color_format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let width = width.max(1);
+        let height = height.max(1);
+
+        let (color_tex, color_view) = alloc_color_target(&device, width, height, color_format);
+        let (depth_tex, depth_view) = alloc_depth_target(&device, width, height);
+        let (pick_tex, pick_view) = alloc_pick_target(&device, width, height);
+
+        let pick_readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_pick_readback"),
+            size: 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("steric_cad_shader"),
+            source: wgpu::ShaderSource::Wgsl(SHADER_WGSL.into()),
+        });
+
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("steric_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("steric_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+
+        let vertex_layouts = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 0,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 12,
+                        shader_location: 1,
+                    },
+                ],
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<BoxInstance>() as u64,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &[
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 0,
+                        shader_location: 2,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32x3,
+                        offset: 12,
+                        shader_location: 3,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Uint32,
+                        offset: 24,
+                        shader_location: 4,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Uint32,
+                        offset: 28,
+                        shader_location: 5,
+                    },
+                    wgpu::VertexAttribute {
+                        format: wgpu::VertexFormat::Float32,
+                        offset: 32,
+                        shader_location: 6,
+                    },
+                ],
+            }),
+        ];
+
+        let make_depth = |write: bool| {
+            Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(write),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            })
+        };
+
+        let cad_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("steric_cad_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_cad"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: make_depth(true),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let guide_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("steric_guide_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_guide"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: make_depth(false),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let contact_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("steric_contact_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_contact"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: color_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: make_depth(false),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let pick_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("steric_pick_pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_main"),
+                buffers: &vertex_layouts,
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_pick"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::R32Uint,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: make_depth(true),
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_uniforms"),
+            size: std::mem::size_of::<Uniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let rod_state_cap = spec.rods.len().max(64);
+        let rod_state_buf = create_rod_state_buf(&device, rod_state_cap);
+        let bind_group =
+            create_bind_group(&device, &bind_group_layout, &uniform_buf, &rod_state_buf);
+
+        let box_mesh =
+            GpuMesh::upload(&device, &queue, "chamfered_box", &build_chamfered_box(0.08));
+        let octa_mesh = GpuMesh::upload(&device, &queue, "contact_octa", &build_octahedron());
+
+        let contact_cap = 128;
+        let contact_instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_contacts"),
+            size: (contact_cap * std::mem::size_of::<BoxInstance>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let dummy_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_inst"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_guide = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_guide"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let mut renderer = Self {
+            device,
+            queue,
+            color_format,
+            width,
+            height,
+            _color_tex: color_tex,
+            color_view,
+            _depth_tex: depth_tex,
+            depth_view,
+            pick_tex,
+            pick_view,
+            pick_readback,
+            cad_pipeline,
+            guide_pipeline,
+            contact_pipeline,
+            pick_pipeline,
+            bind_group_layout,
+            bind_group,
+            uniform_buf,
+            rod_state_buf,
+            rod_state_cap,
+            box_mesh,
+            octa_mesh,
+            opaque_instances: dummy_buf,
+            opaque_count: 0,
+            guide_instances: dummy_guide,
+            guide_count: 0,
+            contact_instances,
+            contact_cap,
+            contact_count: 0,
+            bounds_min: Vec3::splat(-4.0),
+            bounds_max: Vec3::splat(4.0),
+            camera: OrbitCamera::frame_circuit(spec),
+        };
+        renderer.load_circuit(spec, true);
+        renderer
+    }
+
+    /// Returns the `Arc<wgpu::TextureView>` registered with `lumina-ui`'s `foreign_viewport`.
+    #[must_use]
+    pub fn color_view(&self) -> Arc<wgpu::TextureView> {
+        Arc::clone(&self.color_view)
+    }
+
+    /// Reallocates offscreen color, depth, and picking textures on viewport resize.
+    pub fn resize(&mut self, width: u32, height: u32) -> Arc<wgpu::TextureView> {
+        let w = width.max(1);
+        let h = height.max(1);
+        if w == self.width && h == self.height {
+            return Arc::clone(&self.color_view);
+        }
+        let (ct, cv) = alloc_color_target(&self.device, w, h, self.color_format);
+        let (dt, dv) = alloc_depth_target(&self.device, w, h);
+        let (pt, pv) = alloc_pick_target(&self.device, w, h);
+        self._color_tex = ct;
+        self.color_view = Arc::clone(&cv);
+        self._depth_tex = dt;
+        self.depth_view = dv;
+        self.pick_tex = pt;
+        self.pick_view = pv;
+        self.width = w;
+        self.height = h;
+        cv
+    }
+
+    /// Uploads static geometry instances for a new [`CircuitSpec`].
+    pub fn load_circuit(&mut self, spec: &CircuitSpec, reset_camera: bool) {
+        let (bmin, bmax) = circuit_bounds(spec);
+        self.bounds_min = bmin;
+        self.bounds_max = bmax;
+        if reset_camera {
+            self.camera = OrbitCamera::frame_circuit(spec);
+        }
+
+        if spec.rods.len() > self.rod_state_cap {
+            self.rod_state_cap = spec.rods.len().next_power_of_two().max(64);
+            self.rod_state_buf = create_rod_state_buf(&self.device, self.rod_state_cap);
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.rod_state_buf,
+            );
+        }
+
+        let mut opaque = Vec::with_capacity(spec.rods.len() + spec.knobs.len());
+
+        for (rod_idx, rod) in spec.rods.iter().enumerate() {
+            let axis_bits = match rod.axis {
+                Axis::X => 0_u32,
+                Axis::Y => 1_u32,
+                Axis::Z => 2_u32,
+            };
+            let role_bits = match rod.role {
+                RodRole::Input => 0_u32,
+                RodRole::Logic => 1_u32,
+                RodRole::Output => 2_u32,
+                RodRole::ClockBar => 3_u32,
+            };
+            let phase_bits = (rod.phase as u32) & 15;
+            let meta = axis_bits | (role_bits << 8) | (phase_bits << 12);
+
+            let (center, size) = match rod.axis {
+                Axis::X => (
+                    [
+                        rod.origin[0] + 0.5 * rod.length,
+                        rod.origin[1],
+                        rod.origin[2],
+                    ],
+                    [rod.length, rod.cross_section[0], rod.cross_section[1]],
+                ),
+                Axis::Y => (
+                    [
+                        rod.origin[0],
+                        rod.origin[1] + 0.5 * rod.length,
+                        rod.origin[2],
+                    ],
+                    [rod.cross_section[0], rod.length, rod.cross_section[1]],
+                ),
+                Axis::Z => (
+                    [
+                        rod.origin[0],
+                        rod.origin[1],
+                        rod.origin[2] + 0.5 * rod.length,
+                    ],
+                    [rod.cross_section[0], rod.cross_section[1], rod.length],
+                ),
+            };
+
+            opaque.push(BoxInstance {
+                base_center: center,
+                size,
+                meta,
+                rod_id: rod_idx as u32,
+                extra: 0.0,
+            });
+        }
+
+        for knob in &spec.knobs {
+            let Some(rod) = spec.rods.get(knob.rod) else {
+                continue;
+            };
+            let axis_bits = match rod.axis {
+                Axis::X => 0_u32,
+                Axis::Y => 1_u32,
+                Axis::Z => 2_u32,
+            };
+            let role_bits = match rod.role {
+                RodRole::Input => 0_u32,
+                RodRole::Logic => 1_u32,
+                RodRole::Output => 2_u32,
+                RodRole::ClockBar => 3_u32,
+            };
+            let phase_bits = (rod.phase as u32) & 15;
+            // kind = 1 (Knob)
+            let meta = axis_bits | (1 << 4) | (role_bits << 8) | (phase_bits << 12);
+            let center = [
+                rod.origin[0] + knob.local_offset[0],
+                rod.origin[1] + knob.local_offset[1],
+                rod.origin[2] + knob.local_offset[2],
+            ];
+            opaque.push(BoxInstance {
+                base_center: center,
+                size: knob.size,
+                meta,
+                rod_id: knob.rod as u32,
+                extra: 0.0,
+            });
+        }
+
+        let mut guides = Vec::with_capacity(spec.guides.len());
+        for g in &spec.guides {
+            guides.push(BoxInstance {
+                base_center: g.center,
+                size: g.size,
+                meta: 3 | (2 << 4), // axis=Static, kind=Guide
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+        }
+
+        self.opaque_count = opaque.len() as u32;
+        self.opaque_instances =
+            upload_instances(&self.device, &self.queue, "steric_opaque", &opaque);
+        self.guide_count = guides.len() as u32;
+        self.guide_instances =
+            upload_instances(&self.device, &self.queue, "steric_guides", &guides);
+    }
+
+    fn upload_dynamic_state(&mut self, world: &SimWorld, settings: ViewSettings) {
+        let rod_count = world.spec().rods.len();
+        let mut states = Vec::with_capacity(rod_count);
+        for i in 0..rod_count {
+            if let Some(snap) = world.rod_snapshot(i) {
+                states.push(RodGpuState {
+                    q: snap.q as f32,
+                    steric_force: snap.steric_force as f32,
+                    diss_rate: snap.dissipation_rate.abs() as f32,
+                    _pad: 0.0,
+                });
+            }
+        }
+        if !states.is_empty() {
+            self.queue
+                .write_buffer(&self.rod_state_buf, 0, bytemuck::cast_slice(&states));
+        }
+
+        // Dynamic active steric contact glyphs.
+        let contacts = world.active_contacts();
+        let mut glyph_insts = Vec::with_capacity(contacts.len());
+        for c in contacts {
+            let s = (0.28 + (c.force_magnitude as f32 * 0.015).min(0.28)).clamp(0.26, 0.56);
+            glyph_insts.push(BoxInstance {
+                base_center: c.world_anchor,
+                size: [s, s, s],
+                meta: 3 | (3 << 4), // axis=Static, kind=Contact
+                rod_id: u32::MAX,
+                extra: c.force_magnitude as f32,
+            });
+        }
+        if glyph_insts.len() > self.contact_cap {
+            self.contact_cap = glyph_insts.len().next_power_of_two();
+            self.contact_instances = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("steric_contacts"),
+                size: (self.contact_cap * std::mem::size_of::<BoxInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        self.contact_count = glyph_insts.len() as u32;
+        if !glyph_insts.is_empty() {
+            self.queue.write_buffer(
+                &self.contact_instances,
+                0,
+                bytemuck::cast_slice(&glyph_insts),
+            );
+        }
+
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let vp = self.camera.view_proj(aspect);
+        let eye = self.camera.eye();
+
+        // Compute world clip bounds from normalized [0, 1] slice sliders (with padding so 1.0 never clips).
+        let pad = Vec3::splat(1.5);
+        let lo = self.bounds_min - pad;
+        let hi = self.bounds_max + pad;
+        let clip_max = Vec3::new(
+            lo.x + (hi.x - lo.x) * settings.slice_x.clamp(0.05, 1.0),
+            lo.y + (hi.y - lo.y) * settings.slice_y.clamp(0.05, 1.0),
+            lo.z + (hi.z - lo.z) * settings.slice_z.clamp(0.05, 1.0),
+        );
+
+        let uniforms = Uniforms {
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            clip_min: [lo.x, lo.y, lo.z, 0.0],
+            clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
+            params: [
+                (settings.color_mode as u32) as f32,
+                settings.selected_rod.map_or(0.0, |i| (i + 1) as f32),
+                settings.guide_alpha,
+                if settings.is_dark { 1.0 } else { 0.0 },
+            ],
+            light_dir: [0.55, -0.42, 0.72, 0.0],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
+    /// Renders one 3D frame into `self.color_view` and returns the command buffer for `lumina-ui`.
+    #[must_use]
+    pub fn render_frame(
+        &mut self,
+        world: &SimWorld,
+        settings: ViewSettings,
+    ) -> wgpu::CommandBuffer {
+        self.upload_dynamic_state(world, settings);
+
+        let bg = if settings.is_dark {
+            wgpu::Color {
+                r: 0.022,
+                g: 0.026,
+                b: 0.036,
+                a: 1.0,
+            }
+        } else {
+            wgpu::Color {
+                r: 0.84,
+                g: 0.86,
+                b: 0.89,
+                a: 1.0,
+            }
+        };
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steric_cad_encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("steric_cad_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(bg),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+
+            pass.set_bind_group(0, &self.bind_group, &[]);
+
+            if self.opaque_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
+                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.opaque_count);
+            }
+
+            if self.guide_count > 0 && settings.guide_alpha > 0.01 {
+                pass.set_pipeline(&self.guide_pipeline);
+                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.guide_instances.slice(..));
+                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.guide_count);
+            }
+
+            if self.contact_count > 0 {
+                pass.set_pipeline(&self.contact_pipeline);
+                pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.contact_instances.slice(..));
+                pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.contact_count);
+            }
+        }
+
+        encoder.finish()
+    }
+
+    /// Runs an on-demand `R32Uint` GPU ID-picking pass at normalized viewport coordinates `uv in [0, 1]^2`.
+    #[must_use]
+    pub fn pick_rod_at_uv(
+        &mut self,
+        world: &SimWorld,
+        settings: ViewSettings,
+        u: f32,
+        v: f32,
+    ) -> Option<usize> {
+        if self.opaque_count == 0 || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
+        let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
+
+        self.upload_dynamic_state(world, settings);
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steric_pick_encoder"),
+            });
+
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("steric_pick_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.pick_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            pass.set_pipeline(&self.pick_pipeline);
+            pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+            pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
+            pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.opaque_count);
+        }
+
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.pick_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: px, y: py, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &self.pick_readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(1),
+                },
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = self.pick_readback.slice(0..4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+
+        match rx.recv() {
+            Ok(Ok(())) => {
+                let raw = if let Ok(data) = slice.get_mapped_range() {
+                    let mut bytes = [0u8; 4];
+                    if data.len() >= 4 {
+                        bytes.copy_from_slice(&data[0..4]);
+                    }
+                    u32::from_le_bytes(bytes)
+                } else {
+                    0
+                };
+                self.pick_readback.unmap();
+                if raw > 0 {
+                    Some((raw - 1) as usize)
+                } else {
+                    None
+                }
+            }
+            _ => {
+                self.pick_readback.unmap();
+                None
+            }
+        }
+    }
+}
+
+fn alloc_color_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, Arc<wgpu::TextureView>) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("steric_color_target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = Arc::new(tex.create_view(&wgpu::TextureViewDescriptor::default()));
+    (tex, view)
+}
+
+fn alloc_depth_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("steric_depth_target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Depth32Float,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn alloc_pick_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("steric_pick_target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Uint,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn create_rod_state_buf(device: &wgpu::Device, cap: usize) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("steric_rod_states"),
+        size: (cap.max(1) * std::mem::size_of::<RodGpuState>()) as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn create_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    uniform_buf: &wgpu::Buffer,
+    rod_state_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("steric_bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: uniform_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: rod_state_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+fn upload_instances(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    items: &[BoxInstance],
+) -> wgpu::Buffer {
+    let byte_len = (items.len().max(1) * std::mem::size_of::<BoxInstance>()) as u64;
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(label),
+        size: byte_len,
+        usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    if !items.is_empty() {
+        queue.write_buffer(&buf, 0, bytemuck::cast_slice(items));
+    }
+    buf
+}

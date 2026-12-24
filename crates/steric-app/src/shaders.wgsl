@@ -1,0 +1,241 @@
+// Instanced CAD shader for steric rod logic (opaque rods/knobs, translucent guides, contact glyphs, GPU ID picking).
+
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    camera_pos: vec4<f32>,
+    clip_min: vec4<f32>,
+    clip_max: vec4<f32>,
+    // x = color_mode (0=Logic, 1=Phase, 2=Stress, 3=Heat), y = selected_rod + 1 (0=none),
+    // z = guide_alpha, w = is_dark_theme (1.0=dark, 0.0=light)
+    params: vec4<f32>,
+    light_dir: vec4<f32>,
+}
+
+struct RodGpuState {
+    q: f32,
+    steric_force: f32,
+    diss_rate: f32,
+    _pad: f32,
+}
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+@group(0) @binding(1)
+var<storage, read> rod_states: array<RodGpuState>;
+
+struct VertexIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+}
+
+struct InstanceIn {
+    @location(2) base_center: vec3<f32>,
+    @location(3) size: vec3<f32>,
+    // bits 0..2: axis (0=X, 1=Y, 2=Z, 3=Static)
+    // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact)
+    // bits 8..11: role (0=Input, 1=Logic, 2=Output, 3=ClockBar)
+    // bits 12..15: phase (0..3)
+    @location(4) flags: u32,
+    @location(5) rod_id: u32,
+    @location(6) extra: f32,
+}
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_normal: vec3<f32>,
+    @location(2) @interpolate(flat) flags: u32,
+    @location(3) @interpolate(flat) rod_id: u32,
+    @location(4) @interpolate(flat) q: f32,
+    @location(5) @interpolate(flat) stress: f32,
+    @location(6) @interpolate(flat) heat: f32,
+}
+
+fn axis_vec(axis_bits: u32) -> vec3<f32> {
+    switch axis_bits {
+        case 0u: { return vec3<f32>(1.0, 0.0, 0.0); }
+        case 1u: { return vec3<f32>(0.0, 1.0, 0.0); }
+        case 2u: { return vec3<f32>(0.0, 0.0, 1.0); }
+        default: { return vec3<f32>(0.0, 0.0, 0.0); }
+    }
+}
+
+@vertex
+fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
+    let axis_bits = inst.flags & 3u;
+    let kind_bits = (inst.flags >> 4u) & 15u;
+
+    var q = 0.0;
+    var stress = inst.extra;
+    var heat = 0.0;
+    if inst.rod_id != 0xffffffffu {
+        let st = rod_states[inst.rod_id];
+        q = st.q;
+        stress = st.steric_force;
+        heat = st.diss_rate;
+    }
+
+    var disp = vec3<f32>(0.0);
+    if kind_bits <= 1u {
+        disp = axis_vec(axis_bits) * q;
+    }
+
+    let world_pos = inst.base_center + disp + v.pos * inst.size;
+    let inv_size = 1.0 / max(inst.size, vec3<f32>(0.001));
+    let world_normal = normalize(v.normal * inv_size);
+
+    var out: VsOut;
+    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    out.world_pos = world_pos;
+    out.world_normal = world_normal;
+    out.flags = inst.flags;
+    out.rod_id = inst.rod_id;
+    out.q = q;
+    out.stress = stress;
+    out.heat = heat;
+    return out;
+}
+
+fn phase_palette(phase: u32) -> vec3<f32> {
+    switch phase & 3u {
+        case 0u: { return vec3<f32>(0.24, 0.56, 0.96); }
+        case 1u: { return vec3<f32>(0.95, 0.68, 0.22); }
+        case 2u: { return vec3<f32>(0.20, 0.78, 0.58); }
+        default: { return vec3<f32>(0.90, 0.36, 0.54); }
+    }
+}
+
+fn heat_ramp(t_in: f32) -> vec3<f32> {
+    let t = clamp(t_in, 0.0, 1.0);
+    let c0 = vec3<f32>(0.18, 0.22, 0.28);
+    let c1 = vec3<f32>(0.92, 0.55, 0.14);
+    let c2 = vec3<f32>(0.98, 0.18, 0.22);
+    if t < 0.5 {
+        return mix(c0, c1, t * 2.0);
+    }
+    return mix(c1, c2, (t - 0.5) * 2.0);
+}
+
+fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
+    let kind_bits = (flags >> 4u) & 15u;
+    let role_bits = (flags >> 8u) & 15u;
+    let phase_bits = (flags >> 12u) & 15u;
+    let mode = i32(round(u.params.x));
+
+    if mode == 1 {
+        let base = phase_palette(phase_bits);
+        let boost = mix(0.68, 1.08, clamp(q_in, 0.0, 1.0));
+        if kind_bits == 1u {
+            return clamp(base * 1.15, vec3<f32>(0.0), vec3<f32>(1.0));
+        }
+        return clamp(base * boost, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if mode == 2 {
+        return heat_ramp(stress * 0.12);
+    }
+    if mode == 3 {
+        return heat_ramp(heat * 8.0);
+    }
+
+    if role_bits == 3u {
+        return vec3<f32>(0.46, 0.54, 0.64);
+    }
+    if kind_bits == 1u {
+        let brass_lo = vec3<f32>(0.72, 0.56, 0.30);
+        let brass_hi = vec3<f32>(0.96, 0.78, 0.36);
+        return mix(brass_lo, brass_hi, clamp(q_in, 0.0, 1.0));
+    }
+
+    let q = clamp(q_in, 0.0, 1.0);
+    let low_col = vec3<f32>(0.27, 0.32, 0.40);
+    let mid_col = vec3<f32>(0.88, 0.64, 0.24);
+    let high_col = select(
+        vec3<f32>(0.18, 0.78, 0.62),
+        vec3<f32>(0.28, 0.62, 0.96),
+        role_bits == 0u
+    );
+    if q < 0.5 {
+        return mix(low_col, mid_col, smoothstep(0.20, 0.50, q));
+    }
+    return mix(mid_col, high_col, smoothstep(0.50, 0.80, q));
+}
+
+fn check_clip(wp: vec3<f32>) -> bool {
+    return wp.x < u.clip_min.x || wp.y < u.clip_min.y || wp.z < u.clip_min.z
+        || wp.x > u.clip_max.x || wp.y > u.clip_max.y || wp.z > u.clip_max.z;
+}
+
+@fragment
+fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
+    if check_clip(frag.world_pos) {
+        discard;
+    }
+
+    let n = normalize(frag.world_normal);
+    let v = normalize(u.camera_pos.xyz - frag.world_pos);
+    let l_key = normalize(u.light_dir.xyz);
+    let l_fill = normalize(vec3<f32>(-0.7, 0.5, 0.45));
+    let l_rim = normalize(vec3<f32>(0.2, -0.85, 0.5));
+
+    let albedo = compute_albedo(frag.flags, frag.q, frag.stress, frag.heat);
+
+    let diff_key = max(dot(n, l_key), 0.0);
+    let diff_fill = max(dot(n, l_fill), 0.0);
+    let hemi = 0.5 + 0.5 * n.z;
+    let ambient = mix(vec3<f32>(0.16, 0.18, 0.23), vec3<f32>(0.34, 0.37, 0.42), hemi);
+
+    let h_key = normalize(l_key + v);
+    let spec_key = pow(max(dot(n, h_key), 0.0), 48.0);
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim) * 0.5 + 0.5, 0.0);
+
+    var col = albedo * (ambient + vec3<f32>(0.78, 0.76, 0.73) * diff_key + vec3<f32>(0.24, 0.28, 0.36) * diff_fill)
+        + vec3<f32>(0.42, 0.45, 0.50) * spec_key
+        + vec3<f32>(0.22, 0.28, 0.36) * rim;
+
+    let sel_id = i32(round(u.params.y)) - 1;
+    if sel_id >= 0 && frag.rod_id == u32(sel_id) {
+        let fresnel = pow(1.0 - max(dot(n, v), 0.0), 1.6);
+        col = mix(col, vec3<f32>(1.0, 0.90, 0.42), 0.34 + 0.56 * fresnel);
+    }
+
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+
+@fragment
+fn fs_guide(frag: VsOut) -> @location(0) vec4<f32> {
+    if check_clip(frag.world_pos) {
+        discard;
+    }
+    let alpha = u.params.z;
+    if alpha <= 0.01 {
+        discard;
+    }
+    let n = normalize(frag.world_normal);
+    let l_key = normalize(u.light_dir.xyz);
+    let shade = 0.45 + 0.55 * max(dot(n, l_key), 0.0);
+    let is_dark = u.params.w > 0.5;
+    let base = select(vec3<f32>(0.42, 0.46, 0.52), vec3<f32>(0.55, 0.62, 0.72), is_dark);
+    return vec4<f32>(base * shade, alpha);
+}
+
+@fragment
+fn fs_contact(frag: VsOut) -> @location(0) vec4<f32> {
+    if check_clip(frag.world_pos) {
+        discard;
+    }
+    let n = normalize(frag.world_normal);
+    let v = normalize(u.camera_pos.xyz - frag.world_pos);
+    let core = 0.55 + 0.45 * max(dot(n, v), 0.0);
+    let intensity = clamp(frag.stress * 0.14, 0.35, 1.0);
+    let col = mix(vec3<f32>(1.0, 0.62, 0.15), vec3<f32>(1.0, 0.24, 0.18), intensity) * (0.85 + 0.4 * core);
+    return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 0.92);
+}
+
+@fragment
+fn fs_pick(frag: VsOut) -> @location(0) u32 {
+    if check_clip(frag.world_pos) || frag.rod_id == 0xffffffffu {
+        discard;
+    }
+    return frag.rod_id + 1u;
+}

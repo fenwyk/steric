@@ -1,0 +1,306 @@
+//! Core geometric, mechanical, and regime specification types for `steric-sim`.
+
+use serde::{Deserialize, Serialize};
+
+use crate::clock::{ClockChannel, ClockSchedule};
+use crate::units::UnitScale;
+
+/// Primary sliding axis of a rectilinear rod in 3D stroke-grid coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Axis {
+    /// Positive world X axis `[1, 0, 0]`.
+    X,
+    /// Positive world Y axis `[0, 1, 0]`.
+    Y,
+    /// Positive world Z axis `[0, 0, 1]`.
+    Z,
+}
+
+impl Axis {
+    /// Unit direction vector `[dx, dy, dz]`.
+    #[must_use]
+    pub const fn unit_vec(self) -> [f32; 3] {
+        match self {
+            Self::X => [1.0, 0.0, 0.0],
+            Self::Y => [0.0, 1.0, 0.0],
+            Self::Z => [0.0, 0.0, 1.0],
+        }
+    }
+}
+
+/// Physical dissipation & environmental regime.
+///
+/// Conservative mechanics (inertia, axial stiffness, detents, steric contact, clock drive) are
+/// shared across all regimes; environmental damping, thermal noise, and friction differ sharply
+/// between nanometer diamondoid mechanisms and millimeter 3D-printed mechanisms.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Regime {
+    /// Nanometer-scale diamondoid regime: velocity-proportional phonon drag + Langevin `kT` bath.
+    Nanoscale {
+        /// Bath temperature in kelvin (e.g. `300.0`). Set to `0.0` for noiseless deterministic runs.
+        temp_k: f64,
+        /// Viscous/phonon drag coefficient per unit rod mass in SI `kg/s`.
+        drag_kgps: f64,
+    },
+    /// Millimeter-scale 3D-printed / macro regime: regularized Coulomb friction + viscous damping.
+    Macro {
+        /// Static friction coefficient `mu_s` (e.g. `0.25` for PLA-on-PLA).
+        static_mu: f64,
+        /// Kinetic friction coefficient `mu_k` (e.g. `0.18` for PLA-on-PLA).
+        kinetic_mu: f64,
+        /// Baseline guide-sleeve normal preload force in SI newtons.
+        sleeve_preload_n: f64,
+        /// Viscous air/material damping in SI `kg/s`.
+        viscous_drag_kgps: f64,
+        /// Characteristic velocity scale for smooth tanh friction regularization (`m/s`).
+        v_reg_mps: f64,
+    },
+}
+
+impl Regime {
+    /// Default 300 K diamondoid nanoscale regime (`tau_drag ~ 100 ps` phonon coupling).
+    #[must_use]
+    pub const fn diamond_300k() -> Self {
+        Self::Nanoscale {
+            temp_k: 300.0,
+            // Characteristic damping time tau = m / gamma ~ 100 ps for m = 3.5e-23 kg.
+            drag_kgps: 3.5e-13,
+        }
+    }
+
+    /// Conservative zero-damping, zero-temperature regime for First-Law invariant checks.
+    #[must_use]
+    pub const fn conservative() -> Self {
+        Self::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 0.0,
+        }
+    }
+
+    /// Default macro PLA 3D-printed regime.
+    #[must_use]
+    pub const fn polymer_pla() -> Self {
+        Self::Macro {
+            static_mu: 0.22,
+            kinetic_mu: 0.16,
+            sleeve_preload_n: 0.005,
+            viscous_drag_kgps: 0.02,
+            v_reg_mps: 0.01,
+        }
+    }
+
+    /// Reference temperature in kelvin (`300.0` for macro display if needed, exact for nanoscale).
+    #[must_use]
+    pub const fn temperature_k(self) -> f64 {
+        match self {
+            Self::Nanoscale { temp_k, .. } => temp_k,
+            Self::Macro { .. } => 300.0,
+        }
+    }
+}
+
+/// Functional role of a rod in the circuit (used for visualization, net tracing, and telemetry).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RodRole {
+    /// External logic input rod (driven directly or held at logic 0/1).
+    Input,
+    /// Clocked combinational/sequential logic rod.
+    Logic,
+    /// Primary circuit output rod.
+    Output,
+    /// Mechanical clock-driver bar.
+    ClockBar,
+}
+
+/// Specification of a single rectilinear rod in reduced stroke-grid coordinates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RodSpec {
+    /// Human-readable rod/signal name (e.g. `"stage0_q"`).
+    pub name: String,
+    /// Functional role.
+    pub role: RodRole,
+    /// Sliding axis.
+    pub axis: Axis,
+    /// Clock phase index (`0..num_phases`).
+    pub phase: usize,
+    /// Base origin `[x, y, z]` in stroke-grid units when `q = 0`.
+    pub origin: [f32; 3],
+    /// Rod length in stroke-grid units.
+    pub length: f32,
+    /// Cross-section `[width, height]` perpendicular to `axis` in stroke-grid units.
+    pub cross_section: [f32; 2],
+    /// Number of axial lumped segments (`>= 1`). Use `> 1` for long rods to model acoustic waves.
+    pub segments: usize,
+    /// Total rod mass in SI kilograms.
+    pub mass_kg: f64,
+    /// Axial stiffness `E * A / L_total` in SI `N/m` (used when `segments > 1`).
+    pub axial_stiffness_npm: f64,
+    /// Bistable detent barrier height `E_b` in SI joules (`0.0` = no detent, free adiabatic rod).
+    pub detent_barrier_j: f64,
+    /// Travel limit `[q_min, q_max]` in stroke units (default `[-0.08, 1.08]`).
+    pub travel_limits: [f64; 2],
+    /// Hard-stop wall stiffness in SI `N/m`.
+    pub stop_stiffness_npm: f64,
+    /// Initial displacement `q0` in stroke units (`0.0` or `1.0`).
+    pub initial_q: f64,
+}
+
+impl RodSpec {
+    /// Returns a sensible default rod spec scaled for a given [`UnitScale`].
+    #[must_use]
+    pub fn default_for_scale(
+        name: impl Into<String>,
+        role: RodRole,
+        axis: Axis,
+        phase: usize,
+        origin: [f32; 3],
+        length: f32,
+        scale: UnitScale,
+    ) -> Self {
+        // Stiffness ~ 25 * K0 -> resonant period ~ 1.25 * T0 (fast compared to clock period >= 20 T0).
+        let k0 = scale.stiffness_npm();
+        Self {
+            name: name.into(),
+            role,
+            axis,
+            phase,
+            origin,
+            length,
+            cross_section: [0.32, 0.32],
+            segments: 1,
+            mass_kg: scale.mass_kg,
+            axial_stiffness_npm: 200.0 * k0,
+            detent_barrier_j: 0.0,
+            travel_limits: [-0.08, 1.08],
+            stop_stiffness_npm: 120.0 * k0,
+            initial_q: 0.0,
+        }
+    }
+}
+
+/// Visual/mechanical knob attached to a rod segment (rides along with `q[rod_id]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KnobSpec {
+    /// Owning rod index in [`CircuitSpec::rods`].
+    pub rod: usize,
+    /// Local offset `[dx, dy, dz]` from rod origin when `q = 0`, in stroke-grid units.
+    pub local_offset: [f32; 3],
+    /// Full box extents `[sx, sy, sz]` in stroke-grid units.
+    pub size: [f32; 3],
+}
+
+/// Coupling type between a power-clock channel and a rod segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DriveKind {
+    /// Bidirectional elastic spring `U = 0.5 * k * (q - c)^2` (adiabatic retractile / clock bars).
+    Bidirectional,
+    /// One-sided forward pusher `U = 0.5 * k * max(0, c - q)^2` (pipelined evaluate comb).
+    PushForward,
+    /// One-sided backward resetter `U = 0.5 * k * max(0, q - (1 - c))^2` (pipelined reset comb).
+    ResetBackward,
+    /// Fixed input hold spring `U = 0.5 * k * (q - target)^2` (constant input pin).
+    ConstantTarget,
+}
+
+/// Elastic coupling between a clock channel (or constant input) and a rod segment.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClockDriveSpec {
+    /// Target rod index in [`CircuitSpec::rods`].
+    pub rod: usize,
+    /// Segment index within the rod (`0` for single-segment rods).
+    pub segment: usize,
+    /// Clock phase index.
+    pub phase: usize,
+    /// Clock sub-channel.
+    pub channel: ClockChannel,
+    /// Spring coupling behavior.
+    pub kind: DriveKind,
+    /// Constant target displacement in stroke units (used only for [`DriveKind::ConstantTarget`]).
+    pub constant_target: f64,
+    /// Coupling spring stiffness in SI `N/m`.
+    pub stiffness_npm: f64,
+}
+
+/// 2-body steric hindrance interlock between two crossing rods `a` and `b`.
+///
+/// Defines a rounded forbidden rectangle `[a_range.0, a_range.1] x [b_range.0, b_range.1]`
+/// in `(q_a, q_b)` configuration space. When `(q_a, q_b)` penetrates this region, a smooth
+/// $C^1$ repulsive force pushes both rods out along the minimum-penetration normal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InterlockSpec {
+    /// First rod index (typically the blocker/input rod).
+    pub rod_a: usize,
+    /// Segment index on `rod_a`.
+    pub seg_a: usize,
+    /// Second rod index (typically the gated/output rod).
+    pub rod_b: usize,
+    /// Segment index on `rod_b`.
+    pub seg_b: usize,
+    /// Forbidden displacement interval `[a_lo, a_hi]` on `rod_a` in stroke units.
+    pub a_range: [f64; 2],
+    /// Forbidden displacement interval `[b_lo, b_hi]` on `rod_b` in stroke units.
+    pub b_range: [f64; 2],
+    /// Corner bevel radius in stroke units (models atomic/chamfer clearance).
+    pub bevel_radius: f64,
+    /// Repulsive contact stiffness in SI `N/m`.
+    pub stiffness_npm: f64,
+    /// World-space position `[x, y, z]` of the interlock intersection for contact-glyph rendering.
+    pub world_anchor: [f32; 3],
+    /// Effective cam/knob pressure angle in radians (`0.0` = orthogonal flat stop; `> 0` models
+    /// angled bevels where static friction can wedge at `tan(angle) <= mu_s`).
+    pub pressure_angle_rad: f64,
+}
+
+/// Static housing / guide rail / sleeve geometry for 3D visualization (toggleable X-ray).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GuideSpec {
+    /// Center `[x, y, z]` in stroke-grid units.
+    pub center: [f32; 3],
+    /// Full extents `[sx, sy, sz]` in stroke-grid units.
+    pub size: [f32; 3],
+}
+
+/// Complete self-contained mechanical circuit specification ready for simulation and rendering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CircuitSpec {
+    /// Human-readable circuit title.
+    pub name: String,
+    /// Short engineering description.
+    pub description: String,
+    /// Characteristic SI-to-reduced unit scale.
+    pub scale: UnitScale,
+    /// Physical dissipation / thermal regime.
+    pub regime: Regime,
+    /// Multi-phase clock schedule.
+    pub clock: ClockSchedule,
+    /// Recommended integrator timestep in reduced time units (`T0`).
+    pub dt_reduced: f64,
+    /// All moving rods in the circuit.
+    pub rods: Vec<RodSpec>,
+    /// Visual/mechanical knobs attached to rods.
+    pub knobs: Vec<KnobSpec>,
+    /// Clock and input spring couplings.
+    pub drives: Vec<ClockDriveSpec>,
+    /// 2-body steric interlock constraints.
+    pub interlocks: Vec<InterlockSpec>,
+    /// Static housing / guide rails for visual context.
+    pub guides: Vec<GuideSpec>,
+}
+
+impl CircuitSpec {
+    /// Serializes this circuit specification to pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if serialization fails.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Deserializes a circuit specification from JSON.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if the JSON is malformed or missing required fields.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+}

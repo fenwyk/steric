@@ -1,0 +1,1139 @@
+//! `steric-app`: Interactive 3D CAD workbench for nanomechanical & macro rod logic.
+
+mod camera;
+mod mesh;
+mod renderer;
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::Instant;
+
+use lumina::{
+    AlignItems, Color, ColorScheme, CursorStyle, EventResult, ForeignTextureId, JustifyContent,
+    Key, KeyEvent, Overflow, Position, PreferenceOverrides, Radius, Shortcut, Signal, Space, View,
+    clone,
+};
+use lumina_ui::layout::{hstack, label, spacer, vstack};
+use lumina_ui::prelude::*;
+use lumina_ui::theme::{FrostedTheme, ObsidianTheme, ThemeContext};
+use lumina_ui::widgets::{
+    ButtonVariant, ControlSize, button, segmented_control, slider, split_view, status_bar,
+    with_control_size,
+};
+use steric_eda::{DrcSeverity, run_basic_drc};
+use steric_sim::{
+    ClockChannel, MaterialPreset, PresetCircuit, RodRole, SimWorld, build_preset_circuit,
+    format_energy_si, format_force_si, format_freq_si, format_length_si,
+};
+
+use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
+
+/// Shared simulation + viewport controller state owned on the UI thread.
+struct WorkbenchState {
+    world: SimWorld,
+    preset: PresetCircuit,
+    material: MaterialPreset,
+    playing: bool,
+    /// Target visual clock cycles per real wall-clock second.
+    cycles_per_sec: f64,
+    input_a: bool,
+    input_b: bool,
+
+    renderer: Option<StericRenderer>,
+    settings: ViewSettings,
+
+    // Orbit/pan/click pointer tracking.
+    pointer_down: bool,
+    pan_mode: bool,
+    press_pos: [f32; 2],
+    last_pos: [f32; 2],
+    drag_distance: f32,
+
+    // Frame timing & throttled UI HUD refresh.
+    last_frame: Instant,
+    last_hud_sync: Instant,
+    fps_smooth: f32,
+    drc_errors: usize,
+    drc_warnings: usize,
+}
+
+impl WorkbenchState {
+    fn new() -> Result<Self, steric_sim::SimError> {
+        let preset = PresetCircuit::ShiftRegister4Bit;
+        let material = MaterialPreset::DiamondNm;
+        let spec = build_preset_circuit(preset, material);
+        let drc = run_basic_drc(&spec);
+        let drc_errors = drc
+            .iter()
+            .filter(|i| i.severity == DrcSeverity::Error)
+            .count();
+        let drc_warnings = drc
+            .iter()
+            .filter(|i| i.severity == DrcSeverity::Warning)
+            .count();
+
+        let mut world = SimWorld::new(spec, 2026)?;
+        world.set_trace_recording(180, 120);
+
+        let now = Instant::now();
+        Ok(Self {
+            world,
+            preset,
+            material,
+            playing: true,
+            cycles_per_sec: 0.45,
+            input_a: false,
+            input_b: false,
+            renderer: None,
+            settings: ViewSettings::default(),
+            pointer_down: false,
+            pan_mode: false,
+            press_pos: [0.0, 0.0],
+            last_pos: [0.0, 0.0],
+            drag_distance: 0.0,
+            last_frame: now,
+            last_hud_sync: now,
+            fps_smooth: 60.0,
+            drc_errors,
+            drc_warnings,
+        })
+    }
+
+    fn reload_circuit(&mut self, reset_camera: bool) {
+        let mut spec = build_preset_circuit(self.preset, self.material);
+        // Apply live input switches for Inverter / NOR gate.
+        match self.preset {
+            PresetCircuit::AdiabaticInverter => {
+                if let Some(r) = spec.rods.get_mut(0) {
+                    r.initial_q = if self.input_a { 1.0 } else { 0.0 };
+                }
+                if let Some(d) = spec.drives.get_mut(0) {
+                    d.constant_target = if self.input_a { 1.0 } else { 0.0 };
+                }
+            }
+            PresetCircuit::NorGate => {
+                if let Some(r) = spec.rods.get_mut(0) {
+                    r.initial_q = if self.input_a { 1.0 } else { 0.0 };
+                }
+                if let Some(r) = spec.rods.get_mut(1) {
+                    r.initial_q = if self.input_b { 1.0 } else { 0.0 };
+                }
+                if let Some(d) = spec.drives.get_mut(0) {
+                    d.constant_target = if self.input_a { 1.0 } else { 0.0 };
+                }
+                if let Some(d) = spec.drives.get_mut(1) {
+                    d.constant_target = if self.input_b { 1.0 } else { 0.0 };
+                }
+            }
+            PresetCircuit::ShiftRegister4Bit => {}
+        }
+
+        let drc = run_basic_drc(&spec);
+        self.drc_errors = drc
+            .iter()
+            .filter(|i| i.severity == DrcSeverity::Error)
+            .count();
+        self.drc_warnings = drc
+            .iter()
+            .filter(|i| i.severity == DrcSeverity::Warning)
+            .count();
+
+        if let Some(r) = self.renderer.as_mut() {
+            r.load_circuit(&spec, reset_camera);
+        }
+
+        if let Ok(mut world) = SimWorld::new(spec, 2026) {
+            let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
+            let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
+            world.set_trace_recording(200, stride);
+            self.world = world;
+            self.settings.selected_rod = if self.world.spec().rods.is_empty() {
+                None
+            } else {
+                Some(0)
+            };
+        }
+    }
+
+    fn step_phase_degrees(&mut self, degrees: f64) {
+        let dt_target = self.world.clock().period_reduced * (degrees / 360.0);
+        let steps = (dt_target / self.world.dt_reduced()).round().max(1.0) as u64;
+        self.world.step_n(steps);
+    }
+
+    fn tick_and_render(&mut self) -> Option<wgpu::CommandBuffer> {
+        let now = Instant::now();
+        let wall_dt = (now - self.last_frame).as_secs_f64().clamp(0.0005, 0.05);
+        self.last_frame = now;
+        let inst_fps = (1.0 / wall_dt) as f32;
+        self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
+
+        if self.playing {
+            let period = self.world.clock().period_reduced;
+            let sim_dt_budget = wall_dt * self.cycles_per_sec * period;
+            let steps = ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2500);
+            self.world.step_n(steps);
+        }
+
+        self.renderer
+            .as_mut()
+            .map(|r| r.render_frame(&self.world, self.settings))
+    }
+}
+
+fn main() {
+    let initial = match WorkbenchState::new() {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to initialize steric simulation: {err}");
+            return;
+        }
+    };
+    let state = Rc::new(RefCell::new(initial));
+
+    let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
+    let hud_tick = Signal::new(0_u64);
+    let dark_mode = Signal::new(true);
+    let preset_idx = Signal::new(0_usize);
+    let material_idx = Signal::new(0_usize);
+    let color_mode_idx = Signal::new(0_usize);
+    let speed_idx = Signal::new(1_usize);
+    let slice_z = Signal::new(1.0_f32);
+    let guide_alpha = Signal::new(0.22_f32);
+    let left_split = Signal::new(0.20_f32);
+    let right_split = Signal::new(0.75_f32);
+    let status_text = Signal::new(
+        "Drag to orbit · Shift+drag to pan · Scroll to zoom · Click any rod to inspect · Space: Play/Pause · R: Reset view"
+            .to_owned(),
+    );
+    let viewport_res = Signal::new("—".to_owned());
+
+    ThemeContext::set_current(ThemeContext::new(FrostedTheme::new(), ObsidianTheme::new()));
+    lumina_ui::set_preference_overrides(PreferenceOverrides {
+        color_scheme: Some(ColorScheme::Dark),
+        ..Default::default()
+    });
+
+    let app_result = lumina_ui::app("steric — Nanomechanical Rod-Logic Workbench")
+        .size(1360, 840)
+        .min_size(960, 600)
+        .continuous_redraw()
+        .global_shortcut(
+            Shortcut::key_only(Key::Escape),
+            "Quit",
+            lumina_ui::request_close,
+        )
+        .on_setup({
+            let st_slot = Rc::clone(&state);
+            let id_sig = foreign_id.clone();
+            let hud_sig = hud_tick.clone();
+            move |ctx| {
+                let device = ctx.device_arc();
+                let queue = ctx.queue_arc();
+                let view = {
+                    let mut st = st_slot.borrow_mut();
+                    let renderer = StericRenderer::new(device, queue, 720, 620, st.world.spec());
+                    let view = renderer.color_view();
+                    st.renderer = Some(renderer);
+                    view
+                };
+                if let Ok(id) = ctx.register_foreign_texture(view) {
+                    id_sig.set(Some(id));
+                    let st_render = Rc::clone(&st_slot);
+                    ctx.on_pre_render(move |_device, _queue| {
+                        let (cmd, should_sync_hud) = {
+                            let mut st = st_render.borrow_mut();
+                            let cmd = st.tick_and_render();
+                            let now = Instant::now();
+                            let sync = if (now - st.last_hud_sync).as_millis() >= 50 {
+                                st.last_hud_sync = now;
+                                true
+                            } else {
+                                false
+                            };
+                            (cmd, sync)
+                        };
+                        if should_sync_hud {
+                            hud_sig.update(|t| *t = t.wrapping_add(1));
+                        }
+                        cmd
+                    });
+                }
+            }
+        })
+        .build(move |cx| {
+            let _tick = hud_tick.get();
+            let is_dark = dark_mode.get();
+            let cur_preset_idx = preset_idx.get();
+            let cur_mat_idx = material_idx.get();
+            let cur_color_idx = color_mode_idx.get();
+            let cur_speed_idx = speed_idx.get();
+            let cur_slice_z = slice_z.get();
+            let cur_guide_alpha = guide_alpha.get();
+
+            // Sync reactive controls into workbench state.
+            {
+                let mut st = state.borrow_mut();
+                let target_preset = PresetCircuit::ALL
+                    .get(cur_preset_idx)
+                    .copied()
+                    .unwrap_or(PresetCircuit::ShiftRegister4Bit);
+                let target_mat = if cur_mat_idx == 1 {
+                    MaterialPreset::PolymerMm
+                } else {
+                    MaterialPreset::DiamondNm
+                };
+                if st.preset != target_preset || st.material != target_mat {
+                    let reset_cam = st.preset != target_preset;
+                    st.preset = target_preset;
+                    st.material = target_mat;
+                    st.reload_circuit(reset_cam);
+                }
+                st.settings.color_mode = ColorMode::from_index(cur_color_idx);
+                st.settings.slice_z = cur_slice_z;
+                st.settings.guide_alpha = cur_guide_alpha;
+                st.settings.is_dark = is_dark;
+                st.cycles_per_sec = match cur_speed_idx {
+                    0 => 0.15,
+                    2 => 1.50,
+                    _ => 0.45,
+                };
+            }
+
+            let theme = ThemeContext::current_theme();
+            let tc = theme.colors();
+
+            // Snapshot lightweight UI data from state.
+            let (
+                playing,
+                preset,
+                material,
+                selected_rod,
+                input_a,
+                input_b,
+                phase_deg,
+                freq_str,
+                temp_str,
+                diss_str,
+                residual_str,
+                contacts_len,
+                fps_smooth,
+                drc_errors,
+                drc_warnings,
+                rod_rows,
+                selected_detail,
+                sparkline_samples,
+                phase_bars,
+            ) = {
+                let st = state.borrow();
+                let scale = st.world.scale();
+                let clk = st.world.clock();
+                let energy = st.world.energy();
+                let temp_k = st.world.regime().temperature_k();
+
+                let freq_hz = scale.freq_to_si(1.0 / clk.period_reduced);
+                let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
+                let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
+                let diss_str = match st.material {
+                    MaterialPreset::DiamondNm => {
+                        if diss_kt.abs() >= 10_000.0 {
+                            format!(
+                                "{:.1}k kT ({})",
+                                diss_kt * 1.0e-3,
+                                format_energy_si(diss_si)
+                            )
+                        } else {
+                            format!("{:.1} kT ({})", diss_kt, format_energy_si(diss_si))
+                        }
+                    }
+                    MaterialPreset::PolymerMm => format_energy_si(diss_si),
+                };
+                let temp_str = match st.material {
+                    MaterialPreset::DiamondNm => format!("{temp_k:.0} K"),
+                    MaterialPreset::PolymerMm => "PLA macro".to_owned(),
+                };
+                let residual_str = format!("{:+.2e}", energy.first_law_residual());
+
+                let mut rows = Vec::with_capacity(st.world.spec().rods.len());
+                for (idx, r) in st.world.spec().rods.iter().enumerate() {
+                    if let Some(snap) = st.world.rod_snapshot(idx) {
+                        rows.push((idx, r.name.clone(), r.role, r.phase, snap));
+                    }
+                }
+
+                let sel_detail = st.settings.selected_rod.and_then(|idx| {
+                    let r = st.world.spec().rods.get(idx)?;
+                    let snap = st.world.rod_snapshot(idx)?;
+                    Some((
+                        idx,
+                        r.name.clone(),
+                        r.role,
+                        r.axis,
+                        r.phase,
+                        r.segments,
+                        snap,
+                        format_length_si(scale.length_to_si(snap.q)),
+                        format_force_si(scale.force_to_si(snap.steric_force)),
+                        format_energy_si(scale.energy_to_si(energy.kinetic)),
+                        format_energy_si(scale.energy_to_si(energy.u_steric)),
+                        format_energy_si(scale.energy_to_si(energy.u_clock)),
+                        format_energy_si(scale.energy_to_si(energy.u_detent)),
+                        format_energy_si(scale.energy_to_si(energy.cumulative_clock_work)),
+                    ))
+                });
+
+                let mut spark = Vec::new();
+                if let Some(sel) = st.settings.selected_rod {
+                    let trace = st.world.trace();
+                    let take = trace.len().min(48);
+                    let start = trace.len().saturating_sub(take);
+                    for frame in trace.iter().skip(start) {
+                        if let Some(&qv) = frame.rod_q.get(sel) {
+                            spark.push(qv.clamp(0.0, 1.15));
+                        }
+                    }
+                }
+
+                let t_now = st.world.time_reduced();
+                let mut bars = Vec::with_capacity(clk.num_phases());
+                for p in 0..clk.num_phases() {
+                    let val = clk.value(p, ClockChannel::Main, t_now);
+                    bars.push((p, val as f32));
+                }
+
+                (
+                    st.playing,
+                    st.preset,
+                    st.material,
+                    st.settings.selected_rod,
+                    st.input_a,
+                    st.input_b,
+                    clk.phase_degrees(t_now),
+                    format_freq_si(freq_hz),
+                    temp_str,
+                    diss_str,
+                    residual_str,
+                    st.world.active_contacts().len(),
+                    st.fps_smooth,
+                    st.drc_errors,
+                    st.drc_warnings,
+                    rows,
+                    sel_detail,
+                    spark,
+                    bars,
+                )
+            };
+
+            // --- Top Toolbar ---
+            let toolbar = with_control_size(ControlSize::Small, || {
+                hstack([
+                    label("steric").subheading().build(),
+                    segmented_control(&["4-Bit Shift", "NOR Gate", "Inverter"], &preset_idx)
+                        .size(ControlSize::Small)
+                        .build(),
+                    segmented_control(&["Diamond (nm)", "Polymer (mm)"], &material_idx)
+                        .size(ControlSize::Small)
+                        .build(),
+                    button(if playing { "Pause" } else { "Play" })
+                        .variant(ButtonVariant::Primary)
+                        .build()
+                        .on_click(clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            st.playing = !st.playing;
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        })),
+                    button("+5°")
+                        .variant(ButtonVariant::Secondary)
+                        .build()
+                        .on_click(clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            st.playing = false;
+                            st.step_phase_degrees(5.0);
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        })),
+                    button("Reset")
+                        .variant(ButtonVariant::Secondary)
+                        .build()
+                        .on_click(clone!([state, hud_tick], move || {
+                            state.borrow_mut().reload_circuit(false);
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        })),
+                    segmented_control(&["Slow", "1×", "Fast"], &speed_idx)
+                        .size(ControlSize::Small)
+                        .build(),
+                    segmented_control(&["Logic", "Phase", "Stress", "Heat"], &color_mode_idx)
+                        .size(ControlSize::Small)
+                        .build(),
+                    spacer().into(),
+                    button(if is_dark { "Light" } else { "Dark" })
+                        .variant(ButtonVariant::Ghost)
+                        .build()
+                        .on_click(clone!([dark_mode], move || {
+                            let next = !dark_mode.get();
+                            dark_mode.set(next);
+                            lumina_ui::set_preference_overrides(PreferenceOverrides {
+                                color_scheme: Some(if next {
+                                    ColorScheme::Dark
+                                } else {
+                                    ColorScheme::Light
+                                }),
+                                ..Default::default()
+                            });
+                        })),
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Sm)
+                .build()
+                .with_style(|s| {
+                    s.padding_inline(Space::Md)
+                        .padding_block(Space::Sm)
+                        .background(tc.surface)
+                        .border_bottom(1.0, tc.border)
+                        .flex_shrink(0.0)
+                })
+            });
+
+            // --- Left Panel: Circuit Rods, Live Inputs, Phase Bars, 3D Slice Controls ---
+            let mut left_items: Vec<View> = Vec::new();
+            left_items.push(label(preset.label()).body().build());
+            left_items.push(label(material.label()).caption().secondary().build());
+
+            // Live input toggles for combinational gates.
+            if matches!(
+                preset,
+                PresetCircuit::AdiabaticInverter | PresetCircuit::NorGate
+            ) {
+                let mut input_btns: Vec<View> = vec![
+                    button(if input_a { "In A = 1" } else { "In A = 0" })
+                        .variant(if input_a {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .build()
+                        .on_click(clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            st.input_a = !st.input_a;
+                            let val = if st.input_a { 1.0 } else { 0.0 };
+                            st.world.set_constant_input(0, val);
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        })),
+                ];
+                if preset == PresetCircuit::NorGate {
+                    input_btns.push(
+                        button(if input_b { "In B = 1" } else { "In B = 0" })
+                            .variant(if input_b {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .build()
+                            .on_click(clone!([state, hud_tick], move || {
+                                let mut st = state.borrow_mut();
+                                st.input_b = !st.input_b;
+                                let val = if st.input_b { 1.0 } else { 0.0 };
+                                st.world.set_constant_input(1, val);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            })),
+                    );
+                }
+                left_items.push(with_control_size(ControlSize::Small, || {
+                    hstack(input_btns).gap(Space::Xs).build()
+                }));
+            }
+
+            left_items.push(hairline(tc.border));
+            left_items.push(
+                hstack([
+                    label("Clock Phase").caption().secondary().build(),
+                    spacer().into(),
+                    label(format!("{phase_deg:5.1}°"))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                ])
+                .align(AlignItems::Center)
+                .build(),
+            );
+
+            // Visual per-phase amplitude bars.
+            for (p, val) in phase_bars {
+                let fill_col = match p % 4 {
+                    0 => Color::rgb(61, 143, 245),
+                    1 => Color::rgb(242, 173, 56),
+                    2 => Color::rgb(51, 199, 148),
+                    _ => Color::rgb(230, 92, 138),
+                };
+                let bar_w = (val.clamp(0.0, 1.0) * 112.0).max(2.0);
+                left_items.push(
+                    hstack([
+                        label(format!("φ{p}")).caption().monospace().build(),
+                        View::new()
+                            .with_style(|s| {
+                                s.width(114.0)
+                                    .height(7.0)
+                                    .background(tc.border)
+                                    .corner_radius(Radius::Full)
+                                    .overflow(Overflow::Hidden)
+                            })
+                            .child(View::new().with_style(|s| {
+                                s.width(bar_w)
+                                    .height(7.0)
+                                    .background(fill_col)
+                                    .corner_radius(Radius::Full)
+                            })),
+                    ])
+                    .align(AlignItems::Center)
+                    .gap(Space::Sm)
+                    .build(),
+                );
+            }
+
+            left_items.push(hairline(tc.border));
+            left_items.push(label("3D Cutaway & Guides").caption().secondary().build());
+            left_items.push(
+                hstack([
+                    label("Z Slice").caption().build(),
+                    spacer().into(),
+                    label(format!("{:.0}%", cur_slice_z * 100.0))
+                        .caption()
+                        .tabular_nums()
+                        .secondary()
+                        .build(),
+                ])
+                .build(),
+            );
+            left_items.push(
+                slider(&slice_z)
+                    .key("slice-z-slider")
+                    .range(0.15, 1.0)
+                    .build(),
+            );
+            left_items.push(
+                hstack([
+                    label("Guide X-Ray").caption().build(),
+                    spacer().into(),
+                    label(format!("{:.0}%", cur_guide_alpha * 100.0))
+                        .caption()
+                        .tabular_nums()
+                        .secondary()
+                        .build(),
+                ])
+                .build(),
+            );
+            left_items.push(
+                slider(&guide_alpha)
+                    .key("guide-alpha-slider")
+                    .range(0.0, 0.65)
+                    .build(),
+            );
+
+            left_items.push(hairline(tc.border));
+            left_items.push(
+                label(format!("Rods ({})", rod_rows.len()))
+                    .caption()
+                    .secondary()
+                    .build(),
+            );
+
+            let mut rod_list_views = Vec::with_capacity(rod_rows.len());
+            for (idx, name, role, phase, snap) in rod_rows {
+                let is_sel = selected_rod == Some(idx);
+                let bit_label = match snap.logic_level {
+                    Some(true) => "1",
+                    Some(false) => "0",
+                    None => "X",
+                };
+                let bit_col = match snap.logic_level {
+                    Some(true) => Color::rgb(46, 199, 158),
+                    Some(false) => tc.text_secondary,
+                    None => Color::rgb(235, 163, 51),
+                };
+                let bit_bg = match snap.logic_level {
+                    Some(true) => Color::rgb(46, 199, 158).with_alpha(0.20),
+                    Some(false) => tc.background.with_alpha(0.85),
+                    None => Color::rgb(235, 163, 51).with_alpha(0.24),
+                };
+                let role_tag = match role {
+                    RodRole::Input => "IN",
+                    RodRole::Output => "OUT",
+                    RodRole::ClockBar => "CLK",
+                    RodRole::Logic => "",
+                };
+                let row_bg = if is_sel {
+                    tc.selection
+                } else {
+                    Color::TRANSPARENT
+                };
+
+                let bit_pill = hstack([label(bit_label)
+                    .caption()
+                    .monospace()
+                    .color(bit_col)
+                    .build()])
+                .align(AlignItems::Center)
+                .justify(JustifyContent::Center)
+                .build()
+                .with_style(|s| {
+                    s.min_width(20.0)
+                        .padding_inline(Space::Px(5.0))
+                        .padding_block(Space::Px(1.0))
+                        .background(bit_bg)
+                        .border(1.0, tc.border.with_alpha(0.65))
+                        .corner_radius(Radius::Sm)
+                });
+
+                let row = hstack([
+                    label(name).caption().monospace().build(),
+                    label(if role_tag.is_empty() {
+                        format!("φ{phase}")
+                    } else {
+                        role_tag.to_owned()
+                    })
+                    .caption()
+                    .secondary()
+                    .build(),
+                    spacer().into(),
+                    label(format!("{:.2}", snap.q))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .secondary()
+                        .build(),
+                    bit_pill,
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Sm)
+                .build()
+                .with_style(|s| {
+                    s.padding_inline(Space::Sm)
+                        .padding_block(Space::Px(3.0))
+                        .background(row_bg)
+                        .corner_radius(Radius::Sm)
+                        .cursor(CursorStyle::Pointer)
+                })
+                .on_click(clone!([state, hud_tick], move || {
+                    state.borrow_mut().settings.selected_rod = Some(idx);
+                    hud_tick.update(|t| *t = t.wrapping_add(1));
+                }));
+                rod_list_views.push(row);
+            }
+
+            left_items.push(
+                vstack(rod_list_views)
+                    .gap(Space::Px(2.0))
+                    .build()
+                    .with_style(|s| {
+                        s.overflow(Overflow::Scroll)
+                            .flex_grow(1.0)
+                            .min_height(120.0)
+                    }),
+            );
+
+            let left_pane = vstack(left_items)
+                .gap(Space::Xs)
+                .padding(Space::Md)
+                .build()
+                .with_style(|s| s.background(tc.surface))
+                .fill_width()
+                .fill_height();
+
+            // --- Center Pane: 3D ForeignViewport + Translucent Telemetry HUD ---
+            let foreign_updater = cx.foreign_textures();
+            let viewport_view = if let Some(id) = foreign_id.get() {
+                foreign_viewport(id)
+                    .key("steric-3d-viewport")
+                    .label("Steric 3D Mechanical Assembly")
+                    .flex_grow(1.0)
+                    .min_size(240.0, 240.0)
+                    .cursor(CursorStyle::Grab)
+                    .on_input(clone!(
+                        [state, foreign_updater, viewport_res, status_text, hud_tick],
+                        move |event| match event {
+                            ViewportEvent::PointerDown(e) => {
+                                let mut st = state.borrow_mut();
+                                st.pointer_down = true;
+                                st.pan_mode = e.modifiers.shift || (e.buttons_down & 2) != 0;
+                                st.press_pos = [e.local_x, e.local_y];
+                                st.last_pos = [e.local_x, e.local_y];
+                                st.drag_distance = 0.0;
+                                EventResult::ConsumeAndCapture
+                            }
+                            ViewportEvent::PointerMove(e) => {
+                                let mut st = state.borrow_mut();
+                                if st.pointer_down && e.buttons_down != 0 {
+                                    let dx = e.local_x - st.last_pos[0];
+                                    let dy = e.local_y - st.last_pos[1];
+                                    st.drag_distance += dx.hypot(dy);
+                                    st.last_pos = [e.local_x, e.local_y];
+                                    let pan = st.pan_mode || e.modifiers.shift;
+                                    if let Some(r) = st.renderer.as_mut() {
+                                        if pan {
+                                            r.camera.pan(dx, dy, e.view_height.max(1.0));
+                                        } else {
+                                            r.camera.orbit(dx, dy);
+                                        }
+                                    }
+                                }
+                                EventResult::Consume
+                            }
+                            ViewportEvent::PointerUp(e) => {
+                                let mut st = state.borrow_mut();
+                                let was_click = st.pointer_down && st.drag_distance < 5.0;
+                                st.pointer_down = false;
+                                if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
+                                    let u = e.local_x / e.view_width;
+                                    let v = e.local_y / e.view_height;
+                                    let settings = st.settings;
+                                    let st_ref = &mut *st;
+                                    let picked = if let Some(r) = st_ref.renderer.as_mut() {
+                                        r.pick_rod_at_uv(&st_ref.world, settings, u, v)
+                                    } else {
+                                        None
+                                    };
+                                    st.settings.selected_rod = picked;
+                                    if let Some(idx) = picked
+                                        && let Some(rod) = st.world.spec().rods.get(idx)
+                                    {
+                                        status_text.set(format!(
+                                            "Picked rod #{idx}: '{}' (φ{})",
+                                            rod.name, rod.phase
+                                        ));
+                                    }
+                                    hud_tick.update(|t| *t = t.wrapping_add(1));
+                                }
+                                EventResult::Release
+                            }
+                            ViewportEvent::Scroll(e) => {
+                                let mut st = state.borrow_mut();
+                                let factor = (1.0 - e.scroll_up_amount() * 0.004).clamp(0.7, 1.35);
+                                if let Some(r) = st.renderer.as_mut() {
+                                    r.camera.zoom(factor);
+                                }
+                                EventResult::Consume
+                            }
+                            ViewportEvent::Magnify(e) => {
+                                let mut st = state.borrow_mut();
+                                let factor = (1.0 - e.delta).clamp(0.7, 1.35);
+                                if let Some(r) = st.renderer.as_mut() {
+                                    r.camera.zoom(factor);
+                                }
+                                EventResult::Consume
+                            }
+                            ViewportEvent::KeyDown(KeyEvent::Down { key, .. }) => match key {
+                                Key::Space => {
+                                    let mut st = state.borrow_mut();
+                                    st.playing = !st.playing;
+                                    hud_tick.update(|t| *t = t.wrapping_add(1));
+                                    EventResult::Consume
+                                }
+                                Key::R => {
+                                    let mut st = state.borrow_mut();
+                                    let cam = camera::OrbitCamera::frame_circuit(st.world.spec());
+                                    if let Some(r) = st.renderer.as_mut() {
+                                        r.camera = cam;
+                                    }
+                                    status_text
+                                        .set("Camera reset to circuit bounds (R)".to_owned());
+                                    EventResult::Consume
+                                }
+                                _ => EventResult::Propagate,
+                            },
+                            ViewportEvent::Resize(r) => {
+                                viewport_res.set(format!(
+                                    "{}×{} px ({:.1}×)",
+                                    r.physical_width, r.physical_height, r.scale_factor
+                                ));
+                                if let Some(renderer) = state.borrow_mut().renderer.as_mut() {
+                                    let new_view =
+                                        renderer.resize(r.physical_width, r.physical_height);
+                                    foreign_updater.update(id, new_view);
+                                }
+                                EventResult::Consume
+                            }
+                            _ => EventResult::Propagate,
+                        }
+                    ))
+                    .build()
+            } else {
+                vstack([label("Initializing GPU viewport…").secondary().build()])
+                    .align(AlignItems::Center)
+                    .justify(JustifyContent::Center)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0).background(tc.background))
+                    .fill_width()
+                    .fill_height()
+            };
+
+            let hud_overlay = hstack([
+                label(format!("Clock {freq_str}"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+                label(format!("·  {temp_str}"))
+                    .caption()
+                    .monospace()
+                    .secondary()
+                    .build(),
+                label(format!("·  Heat {diss_str}"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+                label(format!("·  Contacts {contacts_len}"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .color(if contacts_len > 0 {
+                        Color::rgb(245, 158, 56)
+                    } else {
+                        tc.text_secondary
+                    })
+                    .build(),
+                label(format!("·  {fps_smooth:.0} fps"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .secondary()
+                    .build(),
+            ])
+            .align(AlignItems::Center)
+            .gap(Space::Sm)
+            .build()
+            .with_style(|s| {
+                s.position(Position::Absolute)
+                    .top(12.0)
+                    .left(12.0)
+                    .padding_inline(Space::Md)
+                    .padding_block(Space::Xs)
+                    .background(tc.surface.with_alpha(0.82))
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Md)
+                    .pointer_events_none()
+            });
+
+            let center_pane = View::new()
+                .with_style(|s| s.position(Position::Relative))
+                .fill_width()
+                .fill_height()
+                .child(viewport_view)
+                .child(hud_overlay);
+
+            // --- Right Inspector Pane ---
+            let mut right_items: Vec<View> = Vec::new();
+            right_items.push(label("Inspector").subheading().build());
+
+            if let Some((
+                idx,
+                name,
+                role,
+                axis,
+                phase,
+                segs,
+                snap,
+                q_si,
+                f_si,
+                k_si,
+                u_steric_si,
+                u_clk_si,
+                u_det_si,
+                w_clk_si,
+            )) = selected_detail
+            {
+                right_items.push(
+                    hstack([
+                        label(format!("#{idx} {name}")).body().monospace().build(),
+                        spacer().into(),
+                        label(format!("{axis:?}-axis · φ{phase}"))
+                            .caption()
+                            .secondary()
+                            .build(),
+                    ])
+                    .align(AlignItems::Center)
+                    .build(),
+                );
+                right_items.push(
+                    label(format!("Role: {role:?} · {segs} axial segment(s)"))
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+                right_items.push(hairline(tc.border));
+
+                right_items.push(metric_row(
+                    "Stroke",
+                    &format!("{:.4} ({q_si})", snap.q),
+                    tc.text,
+                ));
+                right_items.push(metric_row(
+                    "Velocity",
+                    &format!("{:+.4} stroke/T0", snap.v),
+                    tc.text,
+                ));
+                right_items.push(metric_row(
+                    "Steric force",
+                    &f_si,
+                    if snap.steric_force > 0.1 {
+                        Color::rgb(245, 158, 56)
+                    } else {
+                        tc.text
+                    },
+                ));
+                right_items.push(metric_row(
+                    "Axial strain",
+                    &format!("{:.4} stroke", snap.axial_strain),
+                    tc.text_secondary,
+                ));
+
+                // Live displacement sparkline from trace ring buffer.
+                right_items.push(hairline(tc.border));
+                right_items.push(label("Displacement Trace").caption().secondary().build());
+                let mut cols = Vec::with_capacity(sparkline_samples.len());
+                for val in sparkline_samples {
+                    let h = (val.clamp(0.0, 1.05) * 44.0).max(2.0);
+                    let col = if val > 0.75 {
+                        Color::rgb(46, 199, 158)
+                    } else if val < 0.25 {
+                        Color::rgb(97, 117, 148)
+                    } else {
+                        Color::rgb(235, 163, 51)
+                    };
+                    cols.push(View::new().with_style(|s| {
+                        s.width(4.0)
+                            .height(h)
+                            .background(col)
+                            .corner_radius(Radius::Sm)
+                    }));
+                }
+                right_items.push(
+                    hstack(cols)
+                        .align(AlignItems::End)
+                        .gap(Space::Px(1.5))
+                        .build()
+                        .with_style(|s| {
+                            s.height(52.0)
+                                .padding(Space::Xs)
+                                .background(tc.background)
+                                .border(1.0, tc.border)
+                                .corner_radius(Radius::Sm)
+                        })
+                        .fill_width(),
+                );
+
+                // First-Law Energy Audit card.
+                right_items.push(hairline(tc.border));
+                right_items.push(
+                    label("First-Law Energy Audit")
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+                right_items.push(metric_row("Kinetic energy", &k_si, tc.text));
+                right_items.push(metric_row("Steric energy", &u_steric_si, tc.text));
+                right_items.push(metric_row("Clock spring", &u_clk_si, tc.text));
+                right_items.push(metric_row("Detent energy", &u_det_si, tc.text));
+                right_items.push(metric_row("Clock work", &w_clk_si, tc.text));
+                right_items.push(metric_row("Dissipated heat", &diss_str, tc.text));
+                right_items.push(metric_row(
+                    "Energy residual",
+                    &residual_str,
+                    Color::rgb(46, 199, 158),
+                ));
+            } else {
+                right_items.push(
+                    label(
+                        "Click any rod in the 3D viewport or rod list to inspect live telemetry.",
+                    )
+                    .caption()
+                    .secondary()
+                    .build(),
+                );
+            }
+
+            right_items.push(hairline(tc.border));
+            let drc_label = if drc_errors == 0 && drc_warnings == 0 {
+                "Design rules: Clean (0 errors, 0 warnings)".to_owned()
+            } else {
+                format!("Design rules: {drc_errors} error(s), {drc_warnings} warning(s)")
+            };
+            let drc_color = if drc_errors > 0 {
+                Color::rgb(245, 76, 76)
+            } else if drc_warnings > 0 {
+                Color::rgb(242, 173, 56)
+            } else {
+                Color::rgb(46, 199, 158)
+            };
+            right_items.push(label(drc_label).caption().color(drc_color).build());
+
+            let right_pane = vstack(right_items)
+                .gap(Space::Xs)
+                .padding(Space::Md)
+                .build()
+                .with_style(|s| s.background(tc.surface).overflow(Overflow::Scroll))
+                .fill_width()
+                .fill_height();
+
+            // Assemble 3-pane workspace via nested SplitViews.
+            let center_and_right = split_view(center_pane, right_pane)
+                .key("steric-right-split")
+                .ratio(&right_split)
+                .min_size(220.0)
+                .divider_width(1.0)
+                .build();
+
+            let main_area = split_view(left_pane, center_and_right)
+                .key("steric-left-split")
+                .ratio(&left_split)
+                .min_size(200.0)
+                .divider_width(1.0)
+                .build()
+                .with_style(|s| s.flex_grow(1.0))
+                .fill_width();
+
+            let footer = status_bar()
+                .left(vec![label(status_text.get()).caption().secondary().build()])
+                .right(vec![
+                    label(viewport_res.get())
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .secondary()
+                        .build(),
+                ])
+                .build();
+
+            vstack([toolbar, main_area, footer])
+                .build()
+                .with_style(|s| s.background(tc.background))
+                .fill_width()
+                .fill_height()
+        })
+        .run();
+
+    if let Err(err) = app_result {
+        eprintln!("steric-app failed: {err}");
+    }
+}
+
+fn hairline(color: Color) -> View {
+    View::new()
+        .with_style(|s| s.height(1.0).background(color).margin_block(4.0))
+        .fill_width()
+}
+
+fn metric_row(name: &str, value: &str, value_color: Color) -> View {
+    hstack([
+        label(name).caption().secondary().build(),
+        spacer().into(),
+        label(value)
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .color(value_color)
+            .build(),
+    ])
+    .align(AlignItems::Center)
+    .build()
+}

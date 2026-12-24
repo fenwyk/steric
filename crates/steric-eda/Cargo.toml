@@ -1,0 +1,17 @@
+[package]
+name = "steric-eda"
+description = "Circuit IR, mechanical DRC, and 3D place-and-route pipeline for steric rod logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+steric-sim = { path = "../steric-sim" }
+thiserror.workspace = true
