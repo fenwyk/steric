@@ -6,17 +6,21 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, Pdk0Rules, build_full_adder_netlist, compute_layout_stats, export_ascii_stl,
-    lower_and_balance, parse_yosys_json, place_and_route, run_full_drc,
+    DrcSeverity, Pdk0Rules, build_accumulator_4bit_netlist, build_counter_2bit_netlist,
+    build_full_adder_netlist, compute_layout_stats, export_ascii_stl, lower_and_balance,
+    lower_and_balance_sequential, parse_yosys_json, place_and_route, place_and_route_sequential,
+    run_full_drc,
 };
 use steric_sim::MaterialPreset;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut yosys_path: Option<PathBuf> = None;
+    let mut builtin_name = String::from("full-adder");
     let mut top_module: Option<String> = None;
     let mut material = MaterialPreset::DiamondNm;
     let mut period_reduced = 160.0_f64;
+    let mut period_explicit = false;
     let mut out_stl: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut stl_scale_mm: Option<f32> = None;
@@ -28,6 +32,12 @@ fn main() {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     yosys_path = Some(PathBuf::from(p));
+                }
+            }
+            "--builtin" => {
+                i += 1;
+                if let Some(b) = args.get(i) {
+                    builtin_name = b.clone();
                 }
             }
             "--top" => {
@@ -51,6 +61,7 @@ fn main() {
                     && let Ok(v) = p.parse::<f64>()
                 {
                     period_reduced = v;
+                    period_explicit = true;
                 }
             }
             "--stl" => {
@@ -75,10 +86,10 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE] [--top MODULE] [--material diamond|polymer]\n\
-                     \x20                 [--period REDUCED_T] [--circuit OUT.json] [--stl OUT.stl]\n\
-                     \x20                 [--stl-mm-per-stroke MM]\n\
-                     Defaults to compiling the built-in 1-Bit Full Adder."
+                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4] [--top MODULE]\n\
+                     \x20                 [--material diamond|polymer] [--period REDUCED_T]\n\
+                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--stl-mm-per-stroke MM]\n\
+                     Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R."
                 );
                 return;
             }
@@ -103,21 +114,47 @@ fn main() {
             }
         }
     } else {
-        build_full_adder_netlist()
-    };
-
-    let balanced = match lower_and_balance(&netlist, true) {
-        Ok(b) => b,
-        Err(err) => {
-            eprintln!("Synthesis error: {err}");
-            std::process::exit(1);
+        match builtin_name.as_str() {
+            "counter2" | "counter-2bit" => build_counter_2bit_netlist(),
+            "acc4" | "accumulator4" | "acc-4bit" => build_accumulator_4bit_netlist(),
+            _ => build_full_adder_netlist(),
         }
     };
 
     let rules = Pdk0Rules::for_material(material);
-    let layout = place_and_route(&balanced, rules, period_reduced);
-    let drc = run_full_drc(&layout.spec, rules);
-    let stats = compute_layout_stats(&layout.spec);
+    let (spec, seq_summary) = if netlist.is_sequential() {
+        if !period_explicit {
+            period_reduced = 200.0;
+        }
+        let balanced = match lower_and_balance_sequential(&netlist) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Sequential synthesis error: {err}");
+                std::process::exit(1);
+            }
+        };
+        let layout = place_and_route_sequential(&balanced, rules, period_reduced);
+        let summary = format!(
+            "Sequential: {} state bit(s), {} clock cycle(s) / state update ({} feedback levels)",
+            layout.state_rods.len(),
+            layout.cycles_per_state_step,
+            balanced.feedback_level + 1
+        );
+        (layout.spec, Some(summary))
+    } else {
+        let balanced = match lower_and_balance(&netlist, true) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!("Synthesis error: {err}");
+                std::process::exit(1);
+            }
+        };
+        let layout = place_and_route(&balanced, rules, period_reduced);
+        (layout.spec, None)
+    };
+
+    let drc = run_full_drc(&spec, rules);
+    let stats = compute_layout_stats(&spec);
 
     let errors = drc
         .iter()
@@ -129,7 +166,10 @@ fn main() {
         .count();
 
     println!("=== steric-eda synthesis report ===");
-    println!("Circuit:    {} ({})", layout.spec.name, material.label());
+    println!("Circuit:    {} ({})", spec.name, material.label());
+    if let Some(summary) = seq_summary {
+        println!("{summary}");
+    }
     println!(
         "Topology:   {} phases | {} rods | {} knobs | {} steric locks | {} axial DOFs",
         stats.num_phases,
@@ -146,9 +186,9 @@ fn main() {
         MaterialPreset::DiamondNm => {
             println!(
                 "Footprint:  {:.2} x {:.2} x {:.2} nm ({:.1} nm^3) | Mass: {:.2} ag",
-                stats.bbox_stroke[0] as f64 * layout.spec.scale.length_m * 1e9,
-                stats.bbox_stroke[1] as f64 * layout.spec.scale.length_m * 1e9,
-                stats.bbox_stroke[2] as f64 * layout.spec.scale.length_m * 1e9,
+                stats.bbox_stroke[0] as f64 * spec.scale.length_m * 1e9,
+                stats.bbox_stroke[1] as f64 * spec.scale.length_m * 1e9,
+                stats.bbox_stroke[2] as f64 * spec.scale.length_m * 1e9,
                 stats.volume_m3 * 1e27,
                 stats.total_mass_kg * 1e21
             );
@@ -156,9 +196,9 @@ fn main() {
         MaterialPreset::PolymerMm => {
             println!(
                 "Footprint:  {:.1} x {:.1} x {:.1} mm ({:.2} cm^3) | Mass: {:.2} g",
-                stats.bbox_stroke[0] as f64 * layout.spec.scale.length_m * 1e3,
-                stats.bbox_stroke[1] as f64 * layout.spec.scale.length_m * 1e3,
-                stats.bbox_stroke[2] as f64 * layout.spec.scale.length_m * 1e3,
+                stats.bbox_stroke[0] as f64 * spec.scale.length_m * 1e3,
+                stats.bbox_stroke[1] as f64 * spec.scale.length_m * 1e3,
+                stats.bbox_stroke[2] as f64 * spec.scale.length_m * 1e3,
                 stats.volume_m3 * 1e6,
                 stats.total_mass_kg * 1e3
             );
@@ -170,7 +210,7 @@ fn main() {
     }
 
     if let Some(path) = out_json {
-        match layout.spec.to_json_pretty() {
+        match spec.to_json_pretty() {
             Ok(json) => {
                 if let Err(err) = fs::write(&path, json) {
                     eprintln!("Failed to write {}: {err}", path.display());
@@ -187,10 +227,10 @@ fn main() {
 
     if let Some(path) = out_stl {
         let mm = stl_scale_mm.unwrap_or(match material {
-            MaterialPreset::PolymerMm => (layout.spec.scale.length_m * 1000.0) as f32,
+            MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
             MaterialPreset::DiamondNm => 4.0,
         });
-        let stl = export_ascii_stl(&layout.spec, None, mm, true);
+        let stl = export_ascii_stl(&spec, None, mm, true);
         if let Err(err) = fs::write(&path, stl) {
             eprintln!("Failed to write {}: {err}", path.display());
             std::process::exit(1);

@@ -6,15 +6,21 @@ pub mod export;
 pub mod netlist;
 pub mod pdk;
 pub mod place_route;
+pub mod sequential;
 
 pub use drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
 pub use export::export_ascii_stl;
 pub use netlist::{
-    BalancedGraph, LockPolarity, LogicGate, LogicGateKind, Netlist, NetlistBuilder, NetlistError,
-    StericCellKind, StericNode, build_full_adder_netlist, lower_and_balance, parse_yosys_json,
+    BalancedGraph, FlipFlop, LockPolarity, LogicGate, LogicGateKind, Netlist, NetlistBuilder,
+    NetlistError, StericCellKind, StericNode, build_full_adder_netlist, lower_and_balance,
+    parse_yosys_json,
 };
 pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
+pub use sequential::{
+    SequentialGraph, SequentialLayout, build_accumulator_4bit_netlist, build_counter_2bit_netlist,
+    lower_and_balance_sequential, place_and_route_sequential,
+};
 
 use steric_sim::{CircuitSpec, MaterialPreset};
 
@@ -79,6 +85,41 @@ pub fn synthesize_2bit_adder(
     let balanced = lower_and_balance(&b.build(), true)?;
     Ok(place_and_route(
         &balanced,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+    ))
+}
+
+/// Synthesizes the canonical 2-Bit Binary Counter (`00 -> 01 -> 10 -> 11 -> 00`) using
+/// 4-phase dual-rail sequential feedback.
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_counter_2bit(
+    material: MaterialPreset,
+    period_reduced: f64,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_counter_2bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential(
+        &graph,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+    ))
+}
+
+/// Synthesizes a 4-Bit Mechanical Accumulator (`ACC <= ACC + 1`) using 4-phase dual-rail feedback.
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_accumulator_4bit(
+    material: MaterialPreset,
+    period_reduced: f64,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_accumulator_4bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential(
+        &graph,
         Pdk0Rules::for_material(material),
         period_reduced,
     ))
@@ -260,6 +301,124 @@ mod tests {
             issues.iter().any(|i| i.rule == "pipelined-reset-collision"),
             "expected pipelined-reset-collision DRC error"
         );
+    }
+
+    /// Real Yosys `write_json` netlist for a 2-Bit Synchronous Counter using `$_DFF_P_` registers!
+    const YOSYS_COUNTER_2BIT_JSON: &str = r#"{
+        "modules": {
+            "counter2": {
+                "attributes": { "top": "00000000000000000000000000000001" },
+                "ports": {
+                    "clk": { "direction": "input",  "bits": [2] },
+                    "q":   { "direction": "output", "bits": [3, 4] }
+                },
+                "cells": {
+                    "$ff0":  { "type": "$_DFF_P_", "connections": { "C": [2], "D": [5], "Q": [3] } },
+                    "$ff1":  { "type": "$_DFF_P_", "connections": { "C": [2], "D": [6], "Q": [4] } },
+                    "$not0": { "type": "$_NOT_",   "connections": { "A": [3], "Y": [5] } },
+                    "$xor1": { "type": "$_XOR_",   "connections": { "A": [4], "B": [3], "Y": [6] } }
+                }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn yosys_sequential_counter_2bit_passes_drc_and_counts_0_1_2_3_0_physically() {
+        let nl = parse_yosys_json(YOSYS_COUNTER_2BIT_JSON, None).unwrap();
+        assert!(nl.is_sequential());
+        assert_eq!(nl.flip_flops.len(), 2);
+
+        let graph = lower_and_balance_sequential(&nl).unwrap();
+        assert_eq!(graph.cycles_per_state_step, 1);
+
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let period = 200.0;
+        let layout = place_and_route_sequential(&graph, rules, period);
+
+        // Must have ZERO DRC errors (including zero swept-body, zero knob, zero reset hazards!).
+        let drc_errors: Vec<_> = run_full_drc(&layout.spec, rules)
+            .into_iter()
+            .filter(|i| i.severity == DrcSeverity::Error)
+            .collect();
+        assert!(
+            drc_errors.is_empty(),
+            "2-bit sequential counter failed mechanical DRC: {drc_errors:#?}"
+        );
+
+        let q0_rod = layout.state_rods[0].1;
+        let q1_rod = layout.state_rods[1].1;
+
+        let mut world = SimWorld::new(layout.spec, 2026).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let steps_per_cycle = (period / world.dt_reduced()).round() as u64;
+        let offset = (layout.sample_cycle_fraction * period / world.dt_reduced()).round() as u64;
+        world.step_n(offset);
+
+        // Verify 5 consecutive clock cycles: 0 -> 1 -> 2 -> 3 -> 0!
+        for expected in 0..5u8 {
+            let b0 = world.rod_snapshot(q0_rod).unwrap().logic_level;
+            let b1 = world.rod_snapshot(q1_rod).unwrap().logic_level;
+            let exp0 = (expected & 1) != 0;
+            let exp1 = (expected & 2) != 0;
+            assert_eq!(
+                (b0, b1),
+                (Some(exp0), Some(exp1)),
+                "cycle {expected}: expected ({exp0},{exp1}), got q=({:.3},{:.3})",
+                world.rod_snapshot(q0_rod).unwrap().q,
+                world.rod_snapshot(q1_rod).unwrap().q
+            );
+            if expected < 4 {
+                world.step_n(steps_per_cycle * (layout.cycles_per_state_step as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn sequential_4bit_accumulator_passes_drc_and_increments_physically_at_300k() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let period = 200.0;
+        let layout = synthesize_accumulator_4bit(MaterialPreset::DiamondNm, period).unwrap();
+
+        let drc_errors: Vec<_> = run_full_drc(&layout.spec, rules)
+            .into_iter()
+            .filter(|i| i.severity == DrcSeverity::Error)
+            .collect();
+        assert!(
+            drc_errors.is_empty(),
+            "4-bit accumulator failed mechanical DRC: {drc_errors:#?}"
+        );
+
+        let mut world = SimWorld::new(layout.spec, 42).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let steps_per_step =
+            (period * (layout.cycles_per_state_step as f64) / world.dt_reduced()).round() as u64;
+        let offset = (layout.sample_cycle_fraction * period / world.dt_reduced()).round() as u64;
+        world.step_n(offset);
+
+        // Verify 5 consecutive arithmetic increments: 0 -> 1 -> 2 -> 3 -> 4!
+        for expected in 0..5u8 {
+            let mut got = 0u8;
+            for (bit, &(_, r, _)) in layout.state_rods.iter().enumerate().take(4) {
+                let snap = world.rod_snapshot(r).unwrap();
+                assert!(
+                    snap.logic_level.is_some(),
+                    "step {expected} bit {bit} indeterminate q={:.3}",
+                    snap.q
+                );
+                if snap.logic_level == Some(true) {
+                    got |= 1 << bit;
+                }
+            }
+            assert_eq!(
+                got, expected,
+                "4-bit accumulator mismatch at step {expected}"
+            );
+            if expected < 4 {
+                world.step_n(steps_per_step);
+            }
+        }
     }
 
     #[test]

@@ -79,7 +79,20 @@ pub struct LogicGate {
     pub output: usize,
 }
 
-/// High-level combinational Boolean netlist (pre-lowering).
+/// Sequential D flip-flop (`$_DFF_P_`) storing one state bit across clock cycles.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlipFlop {
+    /// Register instance / bit name (e.g. `"acc[0]"`).
+    pub name: String,
+    /// Next-state input net ID (`D`).
+    pub d_net: usize,
+    /// Current-state output net ID (`Q`).
+    pub q_net: usize,
+    /// Initial power-on / reset state (`false` = 0, `true` = 1).
+    pub initial_value: bool,
+}
+
+/// High-level Boolean netlist (combinational or sequential with `$_DFF_P_` registers).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Netlist {
     /// Module / circuit name.
@@ -88,10 +101,21 @@ pub struct Netlist {
     pub inputs: Vec<(String, usize)>,
     /// Primary output ports `(name, net_id)`.
     pub outputs: Vec<(String, usize)>,
-    /// Gates driving internal and output nets.
+    /// Combinational gates driving internal and output nets.
     pub gates: Vec<LogicGate>,
+    /// Sequential state flip-flops (`$_DFF_P_`) forming registered feedback loops.
+    #[serde(default)]
+    pub flip_flops: Vec<FlipFlop>,
     /// Next available net ID.
     pub next_net_id: usize,
+}
+
+impl Netlist {
+    /// Returns `true` if this netlist contains sequential state flip-flops.
+    #[must_use]
+    pub fn is_sequential(&self) -> bool {
+        !self.flip_flops.is_empty()
+    }
 }
 
 /// Ergonomic builder for constructing a [`Netlist`] programmatically in Rust.
@@ -110,8 +134,30 @@ impl NetlistBuilder {
                 inputs: Vec::new(),
                 outputs: Vec::new(),
                 gates: Vec::new(),
+                flip_flops: Vec::new(),
                 next_net_id: 0,
             },
+        }
+    }
+
+    /// Allocates a sequential state bit (`Q`) and returns `(ff_idx, q_net)`.
+    /// Call [`NetlistBuilder::connect_dff_next`] once the next-state `D` net is built.
+    pub fn add_dff(&mut self, name: impl Into<String>, initial_value: bool) -> (usize, usize) {
+        let q_net = self.alloc_net();
+        let ff_idx = self.netlist.flip_flops.len();
+        self.netlist.flip_flops.push(FlipFlop {
+            name: name.into(),
+            d_net: q_net, // placeholder until connected
+            q_net,
+            initial_value,
+        });
+        (ff_idx, q_net)
+    }
+
+    /// Connects the next-state `D` net into an existing flip-flop allocated by [`Self::add_dff`].
+    pub fn connect_dff_next(&mut self, ff_idx: usize, d_net: usize) {
+        if let Some(ff) = self.netlist.flip_flops.get_mut(ff_idx) {
+            ff.d_net = d_net;
         }
     }
 
@@ -353,7 +399,35 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
     }
 
     let mut gates = Vec::with_capacity(module.cells.len());
+    let mut flip_flops = Vec::new();
     for (cell_name, cell) in &module.cells {
+        let get_port_bit = |port: &str| -> Result<u64, NetlistError> {
+            cell.connections
+                .get(port)
+                .and_then(|bits| bits.first())
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| NetlistError::MissingPort {
+                    cell_name: cell_name.clone(),
+                    port: port.to_owned(),
+                })
+        };
+
+        if matches!(cell.cell_type.as_str(), "$_DFF_P_" | "$_DFF_N_") {
+            let d_bit = get_port_bit("D")?;
+            let q_bit = get_port_bit("Q")?;
+            let init = cell
+                .attributes
+                .get("init")
+                .is_some_and(|v| v.ends_with('1'));
+            flip_flops.push(FlipFlop {
+                name: cell_name.clone(),
+                d_net: map_bit(d_bit),
+                q_net: map_bit(q_bit),
+                initial_value: init,
+            });
+            continue;
+        }
+
         let kind = match cell.cell_type.as_str() {
             "$_BUF_" => LogicGateKind::Buf,
             "$_NOT_" => LogicGateKind::Not,
@@ -370,17 +444,6 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
                     cell_type: other.to_owned(),
                 });
             }
-        };
-
-        let get_port_bit = |port: &str| -> Result<u64, NetlistError> {
-            cell.connections
-                .get(port)
-                .and_then(|bits| bits.first())
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| NetlistError::MissingPort {
-                    cell_name: cell_name.clone(),
-                    port: port.to_owned(),
-                })
         };
 
         let out_bit = get_port_bit("Y")?;
@@ -401,11 +464,28 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
         });
     }
 
+    // Filter out clock ports (e.g. `clk`) that are not consumed by combinational gates.
+    let mut used_in_comb = std::collections::HashSet::new();
+    for g in &gates {
+        for &inp in &g.inputs {
+            used_in_comb.insert(inp);
+        }
+    }
+    for ff in &flip_flops {
+        used_in_comb.insert(ff.d_net);
+    }
+    if !flip_flops.is_empty() {
+        inputs.retain(|(name, net)| {
+            used_in_comb.contains(net) || !matches!(name.as_str(), "clk" | "clock" | "CLK")
+        });
+    }
+
     Ok(Netlist {
         name: mod_name,
         inputs,
         outputs,
         gates,
+        flip_flops,
         next_net_id,
     })
 }
@@ -939,6 +1019,8 @@ struct YosysPort {
 struct YosysCell {
     #[serde(rename = "type")]
     cell_type: String,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
     #[serde(default)]
     connections: BTreeMap<String, Vec<serde_json::Value>>,
 }

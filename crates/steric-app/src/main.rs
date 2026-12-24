@@ -22,7 +22,10 @@ use lumina_ui::widgets::{
     ButtonVariant, ControlSize, button, segmented_control, slider, split_view, status_bar,
     with_control_size,
 };
-use steric_eda::{DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_full_adder};
+use steric_eda::{
+    DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_counter_2bit,
+    synthesize_full_adder,
+};
 use steric_sim::{
     AdiabaticPoint, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
     SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, build_merkle_rotary_shift_register,
@@ -33,20 +36,22 @@ use steric_sim::{
 use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
-/// Workbench circuit choices (M1 PDK-0 presets, M2 EDA Full Adder, and PDK-1 Merkle rotary links).
+/// Workbench circuit choices (M1 PDK-0 presets, M2 EDA Full Adder, PDK-1 Merkle rotary links, and sequential counter).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkbenchCircuit {
     ShiftRegister4Bit,
     RotaryShiftRegisterPdk1,
+    Counter2Bit,
     SynthesizedFullAdder,
     NorGate,
     AdiabaticInverter,
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
+        Self::Counter2Bit,
         Self::SynthesizedFullAdder,
         Self::NorGate,
         Self::AdiabaticInverter,
@@ -56,6 +61,7 @@ impl WorkbenchCircuit {
         match self {
             Self::ShiftRegister4Bit => "4-Phase 4-Bit Shift Register",
             Self::RotaryShiftRegisterPdk1 => "Merkle Rotary Links (PDK-1)",
+            Self::Counter2Bit => "EDA 2-Bit Sequential Counter",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
             Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
@@ -70,6 +76,11 @@ impl WorkbenchCircuit {
             Self::RotaryShiftRegisterPdk1 => {
                 build_merkle_rotary_shift_register(material, [true, false], 200.0)
             }
+            Self::Counter2Bit => synthesize_counter_2bit(material, 200.0)
+                .map(|l| l.spec)
+                .unwrap_or_else(|_| {
+                    build_preset_circuit(PresetCircuit::ShiftRegister4Bit, material)
+                }),
             Self::SynthesizedFullAdder => synthesize_full_adder(material, 160.0)
                 .map(|l| l.spec)
                 .unwrap_or_else(|_| build_preset_circuit(PresetCircuit::NorGate, material)),
@@ -193,7 +204,9 @@ impl WorkbenchState {
                 apply_input(&mut spec, 1, self.input_b);
                 apply_input(&mut spec, 2, self.input_cin);
             }
-            WorkbenchCircuit::ShiftRegister4Bit | WorkbenchCircuit::RotaryShiftRegisterPdk1 => {}
+            WorkbenchCircuit::ShiftRegister4Bit
+            | WorkbenchCircuit::RotaryShiftRegisterPdk1
+            | WorkbenchCircuit::Counter2Bit => {}
         }
 
         let drc = run_basic_drc(&spec);
@@ -664,7 +677,7 @@ fn main() {
                 hstack([
                     label("steric").subheading().build(),
                     segmented_control(
-                        &["4-Bit Shift", "Rotary PDK-1", "Full Adder", "NOR", "NOT"],
+                        &["Shift 4b", "Rotary", "Counter 2b", "Adder", "NOR", "NOT"],
                         &preset_idx,
                     )
                     .size(ControlSize::Small)
@@ -828,6 +841,49 @@ fn main() {
                 left_items.push(with_control_size(ControlSize::Small, || {
                     hstack(input_btns).gap(Space::Xs).build()
                 }));
+            } else if preset == WorkbenchCircuit::Counter2Bit {
+                let mut q0_p: Option<bool> = None;
+                let mut q0_n: Option<bool> = None;
+                let mut q1_p: Option<bool> = None;
+                let mut q1_n: Option<bool> = None;
+                for (_, name, _, _, snap) in &rod_rows {
+                    match name.as_str() {
+                        "q0" => q0_p = snap.logic_level,
+                        "q0_n" => q0_n = snap.logic_level,
+                        "q1" => q1_p = snap.logic_level,
+                        "q1_n" => q1_n = snap.logic_level,
+                        _ => {}
+                    }
+                }
+                let (state_text, badge_col) = match (q1_p, q1_n, q0_p, q0_n) {
+                    (Some(b1), Some(b1n), Some(b0), Some(b0n)) if b1 != b1n && b0 != b0n => {
+                        let val = (u8::from(b1) << 1) | u8::from(b0);
+                        (
+                            format!("Counter Q: {}{} ({val})", u8::from(b1), u8::from(b0)),
+                            Color::rgb(46, 199, 158),
+                        )
+                    }
+                    _ => (
+                        "Counter Q: φ0 reset (in φ1–φ3)".to_owned(),
+                        Color::rgb(235, 163, 51),
+                    ),
+                };
+                left_items.push(
+                    hstack([label(state_text)
+                        .caption()
+                        .monospace()
+                        .color(badge_col)
+                        .build()])
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| {
+                        s.padding_inline(Space::Sm)
+                            .padding_block(Space::Px(4.0))
+                            .background(badge_col.with_alpha(0.14))
+                            .border(1.0, badge_col.with_alpha(0.35))
+                            .corner_radius(Radius::Sm)
+                    }),
+                );
             }
 
             left_items.push(hairline(tc.border));
