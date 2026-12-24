@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use steric_eda::{
     DrcSeverity, Pdk0Rules, SequentialPdk, StlExportOptions, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_full_adder_netlist,
-    compute_layout_stats, export_printable_assembly_stl, lower_and_balance,
-    lower_and_balance_sequential, parse_yosys_json, place_and_route,
+    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
+    lower_and_balance, lower_and_balance_sequential, parse_yosys_json, place_and_route,
     place_and_route_sequential_with_pdk, run_full_drc,
 };
 use steric_sim::MaterialPreset;
@@ -24,6 +24,7 @@ fn main() {
     let mut period_reduced = 160.0_f64;
     let mut period_explicit = false;
     let mut out_stl: Option<PathBuf> = None;
+    let mut out_plates_dir: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut stl_scale_mm: Option<f32> = None;
     let mut stl_clearance_mm = 0.25_f32;
@@ -83,6 +84,12 @@ fn main() {
                     out_stl = Some(PathBuf::from(p));
                 }
             }
+            "--split-plates" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_plates_dir = Some(PathBuf::from(p));
+                }
+            }
             "--stl-mm-per-stroke" => {
                 i += 1;
                 if let Some(p) = args.get(i)
@@ -112,8 +119,8 @@ fn main() {
                 println!(
                     "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4|alu4] [--top MODULE]\n\
                      \x20                 [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
-                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--stl-mm-per-stroke MM]\n\
-                     \x20                 [--stl-clearance MM] [--no-frame]\n\
+                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
+                     \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R."
                 );
                 return;
@@ -281,6 +288,41 @@ fn main() {
             mm,
             stl_clearance_mm,
             path.display()
+        );
+    }
+
+    if let Some(dir) = out_plates_dir {
+        let mm = stl_scale_mm.unwrap_or(match material {
+            MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
+            MaterialPreset::DiamondNm => 4.0,
+        });
+        if let Err(err) = fs::create_dir_all(&dir) {
+            eprintln!("Failed to create {}: {err}", dir.display());
+            std::process::exit(1);
+        }
+        let plates = export_split_plates_stl(
+            &spec,
+            StlExportOptions {
+                mm_per_stroke: mm,
+                include_guides: true,
+                include_carrier_frame: include_frame,
+                include_camshaft_clock: include_frame,
+                clearance_mm: stl_clearance_mm,
+                ..StlExportOptions::default()
+            },
+        );
+        for (fname, content) in &plates {
+            let p = dir.join(fname);
+            if let Err(err) = fs::write(&p, content) {
+                eprintln!("Failed to write {}: {err}", p.display());
+                std::process::exit(1);
+            }
+        }
+        println!(
+            "Wrote {} ready-to-slice STL build plate(s) to {} ({:.1} mm/stroke)",
+            plates.len(),
+            dir.display(),
+            mm
         );
     }
 

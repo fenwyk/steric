@@ -281,21 +281,23 @@ impl WorkbenchState {
 
     fn set_dual_rail_input_live(&mut self, base: &str, value: bool) {
         let p_name = format!("{base}_p");
+        let p_fo = format!("{base}_p_fo");
         let n_name = format!("{base}_n");
-        let mut p_idx = None;
-        let mut n_idx = None;
+        let n_fo = format!("{base}_n_fo");
+        let mut p_indices = Vec::new();
+        let mut n_indices = Vec::new();
         for (i, r) in self.world.spec().rods.iter().enumerate() {
-            if r.name == p_name {
-                p_idx = Some(i);
-            } else if r.name == n_name {
-                n_idx = Some(i);
+            if r.name == p_name || r.name.starts_with(&p_fo) {
+                p_indices.push(i);
+            } else if r.name == n_name || r.name.starts_with(&n_fo) {
+                n_indices.push(i);
             }
         }
         let q_pos = if value { 1.0 } else { 0.0 };
-        if let Some(pi) = p_idx {
+        for pi in p_indices {
             self.world.set_constant_input(pi, q_pos);
         }
-        if let Some(ni) = n_idx {
+        for ni in n_indices {
             self.world.set_constant_input(ni, 1.0 - q_pos);
         }
     }
@@ -320,13 +322,27 @@ impl WorkbenchState {
         };
         let apply_dual_rail_by_name = |spec: &mut CircuitSpec, base: &str, val: bool| {
             let p_name = format!("{base}_p");
+            let p_fo = format!("{base}_p_fo");
             let n_name = format!("{base}_n");
-            let p_idx = spec.rods.iter().position(|r| r.name == p_name);
-            let n_idx = spec.rods.iter().position(|r| r.name == n_name);
-            if let Some(pi) = p_idx {
+            let n_fo = format!("{base}_n_fo");
+            let p_indices: Vec<usize> = spec
+                .rods
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.name == p_name || r.name.starts_with(&p_fo))
+                .map(|(i, _)| i)
+                .collect();
+            let n_indices: Vec<usize> = spec
+                .rods
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.name == n_name || r.name.starts_with(&n_fo))
+                .map(|(i, _)| i)
+                .collect();
+            for pi in p_indices {
                 apply_input(spec, pi, val);
             }
-            if let Some(ni) = n_idx {
+            for ni in n_indices {
                 apply_input(spec, ni, !val);
             }
         };

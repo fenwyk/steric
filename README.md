@@ -21,8 +21,11 @@ cargo run --release -p steric-sim --bin steric-bench
 cargo run --release -p steric-sim --bin steric-calibrate -- --export-lammps ./md_deck --out calibrated.json
 
 # Synthesize a Yosys JSON netlist (or built-in full-adder, counter2, acc4, alu4) onto PDK-0 or PDK-1
-cargo run --release -p steric-eda --bin steric-eda -- --builtin counter2 --pdk pdk1 --stl counter2_pdk1.stl
+cargo run --release -p steric-eda --bin steric-eda -- --builtin counter2 --pdk pdk1 --material polymer --split-plates ./plates_counter2
 cargo run --release -p steric-eda --bin steric-eda -- --builtin alu4 --pdk pdk1 --circuit alu4_pdk1.json --stl alu4_pdk1.stl
+
+# Or synthesize Verilog RTL via Yosys (examples/verilog/{full_adder,counter_2bit,alu_cpu_4bit}.v)
+./examples/verilog/synth.sh counter_2bit pdk1 polymer
 
 # Launch the interactive 3D CAD workbench (or open any synthesized circuit JSON directly)
 cargo run --release -p steric-app

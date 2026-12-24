@@ -9,7 +9,9 @@ pub mod place_route;
 pub mod sequential;
 
 pub use drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
-pub use export::{StlExportOptions, export_ascii_stl, export_printable_assembly_stl};
+pub use export::{
+    StlExportOptions, export_ascii_stl, export_printable_assembly_stl, export_split_plates_stl,
+};
 pub use netlist::{
     BalancedGraph, FlipFlop, LockPolarity, LogicGate, LogicGateKind, Netlist, NetlistBuilder,
     NetlistError, StericCellKind, StericNode, build_full_adder_netlist, lower_and_balance,
@@ -371,6 +373,28 @@ mod tests {
             pdk1_facets > 5000,
             "expected rich printable PDK-1 assembly (>5000 tris), got {pdk1_facets}"
         );
+
+        // Verify --split-plates flat-on-z=0 bed exporter produces all 4 distinct printable plates.
+        let plates = export_split_plates_stl(&pdk1.spec, StlExportOptions::default());
+        assert_eq!(plates.len(), 4);
+        for name in [
+            "plate_frame.stl",
+            "plate_rods.stl",
+            "plate_cranks_pins.stl",
+            "plate_camshaft.stl",
+        ] {
+            let stl = plates.get(name).expect("missing split plate");
+            assert!(stl.starts_with("solid "), "{name} missing solid header");
+            assert!(stl.trim_end().ends_with(&format!(
+                "endsolid counter_2bit_pdk1_{}",
+                name.trim_end_matches(".stl")
+            )));
+            assert!(!stl.contains("NaN"), "{name} contains NaN");
+            assert!(
+                stl.matches("facet normal").count() >= 48,
+                "{name} too few facets"
+            );
+        }
     }
 
     #[test]

@@ -48,46 +48,54 @@ pub struct SequentialLayout {
 }
 
 impl SequentialLayout {
-    /// Sets a dual-rail primary input (`pos` and `neg` complement) in [`Self::spec`] before
-    /// constructing `SimWorld`. Returns `true` if `name` was found.
+    /// Sets a dual-rail primary input (`pos` and `neg` complement — including any fan-out clones)
+    /// in [`Self::spec`] before constructing `SimWorld`. Returns `true` if `name` was found.
     pub fn set_input_in_spec(&mut self, name: &str, value: bool) -> bool {
-        let Some(&(_, pos, neg)) = self.input_rails.iter().find(|(n, _, _)| n == name) else {
-            return false;
-        };
+        let mut found = false;
         let q_pos = if value { 1.0 } else { 0.0 };
         let q_neg = 1.0 - q_pos;
-        if let Some(r) = self.spec.rods.get_mut(pos) {
-            r.initial_q = q_pos;
-        }
-        if let Some(r) = self.spec.rods.get_mut(neg) {
-            r.initial_q = q_neg;
-        }
-        for d in &mut self.spec.drives {
-            if d.rod == pos {
-                d.constant_target = q_pos;
-            } else if d.rod == neg {
-                d.constant_target = q_neg;
+        for &(ref n, pos, neg) in &self.input_rails {
+            if n != name {
+                continue;
+            }
+            found = true;
+            if let Some(r) = self.spec.rods.get_mut(pos) {
+                r.initial_q = q_pos;
+            }
+            if let Some(r) = self.spec.rods.get_mut(neg) {
+                r.initial_q = q_neg;
+            }
+            for d in &mut self.spec.drives {
+                if d.rod == pos {
+                    d.constant_target = q_pos;
+                } else if d.rod == neg {
+                    d.constant_target = q_neg;
+                }
             }
         }
-        true
+        found
     }
 
-    /// Updates a dual-rail primary input (`pos` and `neg` complement) live in a running `SimWorld`.
-    /// Returns `true` if `name` was found.
+    /// Updates a dual-rail primary input (`pos` and `neg` complement — including any fan-out clones)
+    /// live in a running `SimWorld`. Returns `true` if `name` was found.
     pub fn set_input_live(
         &self,
         world: &mut steric_sim::SimWorld,
         name: &str,
         value: bool,
     ) -> bool {
-        let Some(&(_, pos, neg)) = self.input_rails.iter().find(|(n, _, _)| n == name) else {
-            return false;
-        };
+        let mut found = false;
         let q_pos = if value { 1.0 } else { 0.0 };
         let q_neg = 1.0 - q_pos;
-        world.set_constant_input(pos, q_pos);
-        world.set_constant_input(neg, q_neg);
-        true
+        for &(ref n, pos, neg) in &self.input_rails {
+            if n != name {
+                continue;
+            }
+            found = true;
+            world.set_constant_input(pos, q_pos);
+            world.set_constant_input(neg, q_neg);
+        }
+        found
     }
 }
 
@@ -467,6 +475,104 @@ pub fn lower_and_balance_sequential(netlist: &Netlist) -> Result<SequentialGraph
         initial_q[d_neg] = if init_bit { 0.0 } else { 1.0 };
     }
 
+    // 6b. Zero-latency fan-out legalization in reverse level order (`max_fanout = 6`).
+    // Any rod driving > 6 downstream steric locks is cloned at the same level so fan-out stays
+    // strictly within PDK force budgets with zero added clock cycles.
+    const MAX_FANOUT: usize = 6;
+    const TARGET_CHUNK: usize = 5;
+    for lvl in (0..=feedback_level).rev() {
+        let level_nodes: Vec<usize> = nodes
+            .iter()
+            .filter(|n| n.level == lvl)
+            .map(|n| n.id)
+            .collect();
+
+        // Handle Level-0 primary input rails as matched `(pos, neg)` pairs so `input_rails` stays paired.
+        if lvl == 0 {
+            let orig_inputs = input_rails.clone();
+            for (port_name, pos_id, neg_id) in orig_inputs {
+                let mut pos_uses: Vec<(usize, usize)> = Vec::new();
+                let mut neg_uses: Vec<(usize, usize)> = Vec::new();
+                for dst in &nodes {
+                    for (slot, &src) in dst.inputs.iter().enumerate() {
+                        if src == pos_id {
+                            pos_uses.push((dst.id, slot));
+                        } else if src == neg_id {
+                            neg_uses.push((dst.id, slot));
+                        }
+                    }
+                }
+                let max_u = pos_uses.len().max(neg_uses.len());
+                if max_u > MAX_FANOUT {
+                    let num_groups = max_u.div_ceil(TARGET_CHUNK);
+                    let mut pos_group_ids = vec![pos_id];
+                    let mut neg_group_ids = vec![neg_id];
+                    for g in 1..num_groups {
+                        let p_clone = nodes.len();
+                        let mut p_node = nodes[pos_id].clone();
+                        p_node.id = p_clone;
+                        p_node.name = format!("{}_fo{g}", nodes[pos_id].name);
+                        p_node.is_output = false;
+                        nodes.push(p_node);
+                        initial_q.push(initial_q[pos_id]);
+
+                        let n_clone = nodes.len();
+                        let mut n_node = nodes[neg_id].clone();
+                        n_node.id = n_clone;
+                        n_node.name = format!("{}_fo{g}", nodes[neg_id].name);
+                        n_node.is_output = false;
+                        nodes.push(n_node);
+                        initial_q.push(initial_q[neg_id]);
+
+                        pos_group_ids.push(p_clone);
+                        neg_group_ids.push(n_clone);
+                        input_rails.push((port_name.clone(), p_clone, n_clone));
+                    }
+                    for (idx, (dst_id, slot)) in pos_uses.into_iter().enumerate() {
+                        let target = pos_group_ids[idx % pos_group_ids.len()];
+                        nodes[dst_id].inputs[slot] = target;
+                    }
+                    for (idx, (dst_id, slot)) in neg_uses.into_iter().enumerate() {
+                        let target = neg_group_ids[idx % neg_group_ids.len()];
+                        nodes[dst_id].inputs[slot] = target;
+                    }
+                }
+            }
+        }
+
+        for u in level_nodes {
+            if nodes[u].kind == StericCellKind::Input {
+                continue;
+            }
+            let mut uses: Vec<(usize, usize)> = Vec::new();
+            for dst in &nodes {
+                for (slot, &src) in dst.inputs.iter().enumerate() {
+                    if src == u {
+                        uses.push((dst.id, slot));
+                    }
+                }
+            }
+            if uses.len() > MAX_FANOUT {
+                let num_groups = uses.len().div_ceil(TARGET_CHUNK);
+                let mut group_ids = vec![u];
+                for g in 1..num_groups {
+                    let cid = nodes.len();
+                    let mut clone_node = nodes[u].clone();
+                    clone_node.id = cid;
+                    clone_node.name = format!("{}_fo{g}", nodes[u].name);
+                    clone_node.is_output = false;
+                    nodes.push(clone_node);
+                    initial_q.push(initial_q[u]);
+                    group_ids.push(cid);
+                }
+                for (idx, (dst_id, slot)) in uses.into_iter().enumerate() {
+                    let target = group_ids[idx % group_ids.len()];
+                    nodes[dst_id].inputs[slot] = target;
+                }
+            }
+        }
+    }
+
     // 7. Re-index nodes in non-decreasing level order so Level 0 sits cleanly at the top.
     let mut order: Vec<usize> = (0..nodes.len()).collect();
     order.sort_by_key(|&i| (nodes[i].level, i));
@@ -582,31 +688,113 @@ pub fn place_and_route_sequential_with_pdk(
     let mut track_coord = vec![0.0_f32; n];
     let mut is_x_rod = vec![true; n];
 
-    // 1. Assign disjoint orthogonal track bands per level (`even = X on z=0`, `odd = Y on z=0.52`).
-    let mut next_y = 0.0_f32;
-    let mut next_x = 0.0_f32;
-    for lvl in 0..=graph.feedback_level {
-        let mut count = 0usize;
-        for node in &graph.nodes {
-            if node.level != lvl {
+    // 1. 2D Folded U-Turn Racetrack Floorplan:
+    //    - Even levels (`Axis::X`, z=0.0) fold into at most 4 Y-bands (`Y_bot_A`, `Y_bot_B`,
+    //      `Y_top_A`, `Y_top_B`). Non-adjacent even levels in the same band have strictly disjoint
+    //      X-column spans and reuse the same Y-tracks.
+    //    - Odd levels (`Axis::Y`, z=layer_z) fold into `K + 1` X-columns (`C_0..=C_K`):
+    //      forward leg `1,3,...,2K-1` marches left-to-right (`C_1..C_K`), and return leg
+    //      `2K+1,...,4K-1` marches right-to-left (`C_{K-1}..C_0`), landing the Phase-3 feedback
+    //      column `C_0` directly adjacent to Level 0 (`C_1`) with zero overpasses!
+    let k_cycles = graph.cycles_per_state_step.max(1);
+    let num_levels = graph.feedback_level + 1;
+    let mut level_nodes: Vec<Vec<usize>> = vec![Vec::new(); num_levels];
+    for node in &graph.nodes {
+        is_x_rod[node.id] = node.level % 2 == 0;
+        if node.level < num_levels {
+            level_nodes[node.level].push(node.id);
+        }
+    }
+
+    if k_cycles == 1 {
+        // Compact 2x2 layout for single-cycle (4-level) loops such as the 2-bit counter.
+        let mut next_y = 0.0_f32;
+        let mut next_x = 0.0_f32;
+        for (lvl, ids) in level_nodes.iter().enumerate() {
+            if ids.is_empty() {
                 continue;
             }
             if lvl % 2 == 0 {
-                is_x_rod[node.id] = true;
-                track_coord[node.id] = next_y;
-                next_y += pitch;
-            } else {
-                is_x_rod[node.id] = false;
-                track_coord[node.id] = next_x;
-                next_x += pitch;
-            }
-            count += 1;
-        }
-        if count > 0 {
-            if lvl % 2 == 0 {
+                for &id in ids {
+                    track_coord[id] = next_y;
+                    next_y += pitch;
+                }
                 next_y += 0.65 * pitch;
             } else {
+                for &id in ids {
+                    track_coord[id] = next_x;
+                    next_x += pitch;
+                }
                 next_x += 0.65 * pitch;
+            }
+        }
+    } else {
+        // Multi-cycle 2D U-turn racetrack (`K >= 2`).
+        let num_cols = k_cycles + 1; // col 0 = feedback return, col 1..k-1 = shared bot/top, col k = right U-turn
+        let mut col_max_tracks = vec![0usize; num_cols];
+        let mut band_max_tracks = [0usize; 4]; // 0=bot_A, 1=bot_B, 2=top_A, 3=top_B
+
+        let odd_col = |lvl: usize| -> usize {
+            let j = lvl / 2;
+            if j < k_cycles {
+                j + 1
+            } else {
+                (2 * k_cycles - 1).saturating_sub(j)
+            }
+        };
+        let even_band = |lvl: usize| -> usize {
+            let m = lvl / 2;
+            if m < k_cycles {
+                m % 2
+            } else {
+                2 + ((m - k_cycles) % 2)
+            }
+        };
+
+        for (lvl, ids) in level_nodes.iter().enumerate() {
+            if lvl % 2 == 0 {
+                let b = even_band(lvl);
+                band_max_tracks[b] = band_max_tracks[b].max(ids.len());
+            } else {
+                let c = odd_col(lvl);
+                col_max_tracks[c] = col_max_tracks[c].max(ids.len());
+            }
+        }
+
+        // Generous inter-column & bottom/top aisle clearance (`5.4` strokes) guarantees zero
+        // swept body, knob, or PDK-1 crank-arm overlap between shared bands/columns.
+        let aisle_gap = 5.4_f32;
+
+        let mut col_start_x = vec![0.0_f32; num_cols];
+        let mut cur_x = 0.0_f32;
+        for c in 0..num_cols {
+            col_start_x[c] = cur_x;
+            let count = col_max_tracks[c].max(1);
+            cur_x += ((count - 1) as f32) * pitch + aisle_gap;
+        }
+
+        let mut band_start_y = [0.0_f32; 4];
+        let mut cur_y = 0.0_f32;
+        for b in 0..4 {
+            band_start_y[b] = cur_y;
+            let count = band_max_tracks[b].max(1);
+            let gap = if b == 1 { aisle_gap } else { pitch };
+            cur_y += ((count - 1) as f32) * pitch + gap;
+        }
+
+        for (lvl, ids) in level_nodes.iter().enumerate() {
+            if lvl % 2 == 0 {
+                let b = even_band(lvl);
+                let y0 = band_start_y[b];
+                for (k_idx, &id) in ids.iter().enumerate() {
+                    track_coord[id] = y0 + (k_idx as f32) * pitch;
+                }
+            } else {
+                let c = odd_col(lvl);
+                let x0 = col_start_x[c];
+                for (k_idx, &id) in ids.iter().enumerate() {
+                    track_coord[id] = x0 + (k_idx as f32) * pitch;
+                }
             }
         }
     }
@@ -983,16 +1171,12 @@ pub fn build_alu_cpu_4bit_netlist() -> Netlist {
 
     let op0_n = b.add_unary("op0_n", LogicGateKind::Not, op0);
     let op1_n = b.add_unary("op1_n", LogicGateKind::Not, op1);
-    // Split `op0` fan-out across two balanced buffers so every rod stays within the PDK fan-out budget (<= 6).
-    let op0_lo = b.add_unary("op0_lo", LogicGateKind::Buf, op0);
-    let op0_hi = b.add_unary("op0_hi", LogicGateKind::Buf, op0);
 
     // 1. Propagate / generate for 4-bit adder-subtractor (`b_eff = imm ^ op0`, `c0 = op0`).
     let mut p = [0usize; 4];
     let mut g = [0usize; 4];
     for i in 0..4 {
-        let op0_bank = if i < 2 { op0_lo } else { op0_hi };
-        let b_eff = b.add_binary(format!("beff{i}"), LogicGateKind::Xor2, imm[i], op0_bank);
+        let b_eff = b.add_binary(format!("beff{i}"), LogicGateKind::Xor2, imm[i], op0);
         p[i] = b.add_binary(format!("p{i}"), LogicGateKind::Xor2, acc[i], b_eff);
         g[i] = b.add_binary(format!("g{i}"), LogicGateKind::And2, acc[i], b_eff);
     }
