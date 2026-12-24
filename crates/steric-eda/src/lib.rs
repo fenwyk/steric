@@ -9,7 +9,7 @@ pub mod place_route;
 pub mod sequential;
 
 pub use drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
-pub use export::export_ascii_stl;
+pub use export::{StlExportOptions, export_ascii_stl, export_printable_assembly_stl};
 pub use netlist::{
     BalancedGraph, FlipFlop, LockPolarity, LogicGate, LogicGateKind, Netlist, NetlistBuilder,
     NetlistError, StericCellKind, StericNode, build_full_adder_netlist, lower_and_balance,
@@ -19,8 +19,9 @@ pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
 pub use sequential::{
     SequentialGraph, SequentialLayout, SequentialPdk, build_accumulator_4bit_netlist,
-    build_counter_2bit_netlist, lower_and_balance_sequential, place_and_route_sequential,
-    place_and_route_sequential_pdk1, place_and_route_sequential_with_pdk,
+    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, lower_and_balance_sequential,
+    place_and_route_sequential, place_and_route_sequential_pdk1,
+    place_and_route_sequential_with_pdk,
 };
 
 use steric_sim::{CircuitSpec, MaterialPreset};
@@ -88,6 +89,26 @@ pub fn synthesize_2bit_adder(
         &balanced,
         Pdk0Rules::for_material(material),
         period_reduced,
+    ))
+}
+
+/// Synthesizes the 4-Bit Programmable Mechanical ALU + Accumulator CPU (`ADD`, `SUB`, `NOR`, `XOR`)
+/// targeting either `PDK-0` linear rods or `PDK-1` Merkle rotary 4-bar linkages.
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_alu_cpu_4bit(
+    material: MaterialPreset,
+    period_reduced: f64,
+    pdk: SequentialPdk,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_alu_cpu_4bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential_with_pdk(
+        &graph,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+        pdk,
     ))
 }
 
@@ -317,13 +338,39 @@ mod tests {
     #[test]
     fn stl_export_produces_valid_triangulated_mesh() {
         let layout = synthesize_full_adder(MaterialPreset::PolymerMm, 160.0).unwrap();
-        let stl = export_ascii_stl(&layout.spec, None, 3.0, true);
-        assert!(stl.starts_with("solid full_adder_1bit"));
-        assert!(stl.trim_end().ends_with("endsolid full_adder_1bit"));
-        let expected_boxes =
-            layout.spec.rods.len() + layout.spec.knobs.len() + layout.spec.guides.len();
-        let facet_count = stl.matches("facet normal").count();
-        assert_eq!(facet_count, expected_boxes * 12);
+        let bare = export_ascii_stl(&layout.spec, None, 3.0, false);
+        assert!(bare.starts_with("solid full_adder_1bit"));
+        assert!(bare.trim_end().ends_with("endsolid full_adder_1bit"));
+        let expected_bare = (layout.spec.rods.len() + layout.spec.knobs.len()) * 12;
+        assert_eq!(bare.matches("facet normal").count(), expected_bare);
+
+        let full_pdk0 = export_ascii_stl(&layout.spec, None, 3.0, true);
+        assert!(!full_pdk0.contains("NaN"));
+        assert!(full_pdk0.matches("facet normal").count() > expected_bare + 500);
+
+        // Verify PDK-1 rotary printable assembly export includes cylindrical pins,
+        // oriented crank arms, perimeter carrier frame, and 4-phase side camshaft.
+        let pdk1 = synthesize_counter_2bit_pdk1(MaterialPreset::PolymerMm, 200.0).unwrap();
+        let stl_pdk1 = export_printable_assembly_stl(
+            &pdk1.spec,
+            None,
+            StlExportOptions {
+                mm_per_stroke: 3.0,
+                include_guides: true,
+                include_carrier_frame: true,
+                include_camshaft_clock: true,
+                clearance_mm: 0.25,
+                cylinder_sides: 16,
+            },
+        );
+        assert!(stl_pdk1.starts_with("solid counter_2bit_pdk1"));
+        assert!(stl_pdk1.trim_end().ends_with("endsolid counter_2bit_pdk1"));
+        assert!(!stl_pdk1.contains("NaN"));
+        let pdk1_facets = stl_pdk1.matches("facet normal").count();
+        assert!(
+            pdk1_facets > 5000,
+            "expected rich printable PDK-1 assembly (>5000 tris), got {pdk1_facets}"
+        );
     }
 
     #[test]
@@ -554,6 +601,109 @@ mod tests {
             );
             if expected < 4 {
                 world.step_n(steps_per_step);
+            }
+        }
+    }
+
+    #[test]
+    fn alu_cpu_4bit_executes_add_sub_xor_nor_program_on_pdk0_and_pdk1_at_300k() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let period = 200.0;
+
+        // Multi-instruction program: (op1, op0, imm, expected_acc_after)
+        // Start ACC = 0
+        // 1) ADD 5  ->  5 (0101)
+        // 2) ADD 6  -> 11 (1011)
+        // 3) SUB 4  ->  7 (0111)
+        // 4) XOR 10 -> 13 (1101)
+        // 5) NOR 1  ->  2 (0010)
+        let program: [(u8, u8, u8); 5] = [
+            (0b00, 5, 5),
+            (0b00, 6, 11),
+            (0b01, 4, 7),
+            (0b11, 10, 13),
+            (0b10, 1, 2),
+        ];
+
+        let set_instr_spec = |layout: &mut SequentialLayout, op: u8, imm: u8| {
+            layout.set_input_in_spec("op0", (op & 1) != 0);
+            layout.set_input_in_spec("op1", (op & 2) != 0);
+            layout.set_input_in_spec("imm0", (imm & 1) != 0);
+            layout.set_input_in_spec("imm1", (imm & 2) != 0);
+            layout.set_input_in_spec("imm2", (imm & 4) != 0);
+            layout.set_input_in_spec("imm3", (imm & 8) != 0);
+        };
+        let set_instr_live = |layout: &SequentialLayout, world: &mut SimWorld, op: u8, imm: u8| {
+            layout.set_input_live(world, "op0", (op & 1) != 0);
+            layout.set_input_live(world, "op1", (op & 2) != 0);
+            layout.set_input_live(world, "imm0", (imm & 1) != 0);
+            layout.set_input_live(world, "imm1", (imm & 2) != 0);
+            layout.set_input_live(world, "imm2", (imm & 4) != 0);
+            layout.set_input_live(world, "imm3", (imm & 8) != 0);
+        };
+        let read_acc = |layout: &SequentialLayout, world: &SimWorld| -> u8 {
+            let mut val = 0u8;
+            for (bit, &(_, r, _)) in layout.state_rods.iter().enumerate().take(4) {
+                let snap = world.rod_snapshot(r).unwrap();
+                assert!(
+                    snap.logic_level.is_some(),
+                    "ALU bit {bit} indeterminate q={:.3}",
+                    snap.q
+                );
+                if snap.logic_level == Some(true) {
+                    val |= 1 << bit;
+                }
+            }
+            val
+        };
+
+        for pdk in [SequentialPdk::Pdk0Linear, SequentialPdk::Pdk1Rotary] {
+            let mut layout =
+                synthesize_alu_cpu_4bit(MaterialPreset::DiamondNm, period, pdk).unwrap();
+
+            let drc_errors: Vec<_> = run_full_drc(&layout.spec, rules)
+                .into_iter()
+                .filter(|i| i.severity == DrcSeverity::Error)
+                .collect();
+            assert!(
+                drc_errors.is_empty(),
+                "4-bit ALU CPU ({pdk:?}) failed mechanical DRC: {drc_errors:#?}"
+            );
+
+            // Load Instruction 0 (ADD 5) before launching SimWorld.
+            set_instr_spec(&mut layout, program[0].0, program[0].1);
+
+            let mut world = SimWorld::new(layout.spec.clone(), 2026).unwrap();
+            world.set_trace_recording(0, 1);
+
+            let dt = world.dt_reduced();
+            let k_cycles = layout.cycles_per_state_step as f64;
+            let step_to_cycle = |world: &mut SimWorld, target_cycles: f64| {
+                let target_t = target_cycles * period;
+                let rem = (target_t - world.time_reduced()).max(0.0);
+                let n = (rem / dt).round() as u64;
+                world.step_n(n);
+            };
+
+            // Verify initial ACC = 0 at cycle 0.37.
+            step_to_cycle(&mut world, layout.sample_cycle_fraction);
+            assert_eq!(read_acc(&layout, &world), 0, "({pdk:?}) initial ACC != 0");
+
+            // Execute all 5 instructions sequentially in physical 300 K simulation!
+            for (idx, &(_, _, expected_acc)) in program.iter().enumerate() {
+                let finish_cycle = ((idx + 1) as f64) * k_cycles;
+                // Switch Level-0 opcode/immediate for the NEXT instruction right before Phase 0
+                // latches `expected_acc` (at `finish_cycle - 0.10`, when Phase 1 is at rest = 0).
+                if let Some(&(next_op, next_imm, _)) = program.get(idx + 1) {
+                    step_to_cycle(&mut world, finish_cycle - 0.10);
+                    set_instr_live(&layout, &mut world, next_op, next_imm);
+                }
+                step_to_cycle(&mut world, finish_cycle + layout.sample_cycle_fraction);
+                let got = read_acc(&layout, &world);
+                assert_eq!(
+                    got, expected_acc,
+                    "4-bit ALU CPU ({pdk:?}) instruction #{idx} failed: expected ACC={expected_acc}, got {got}"
+                );
             }
         }
     }

@@ -2,13 +2,56 @@
 
 use std::collections::VecDeque;
 
-use rand::Rng;
-use rand::SeedableRng;
-use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::clock::ClockSchedule;
+/// Fast, deterministic Xoshiro256++ PRNG (seeded via SplitMix64) for Langevin thermal baths.
+#[derive(Debug, Clone)]
+struct FastRng {
+    s: [u64; 4],
+}
+
+impl FastRng {
+    fn seed_from_u64(mut seed: u64) -> Self {
+        let mut next = || {
+            seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = seed;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        Self {
+            s: [next(), next(), next(), next()],
+        }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let result = self.s[0]
+            .wrapping_add(self.s[3])
+            .rotate_left(23)
+            .wrapping_add(self.s[0]);
+        let t = self.s[1] << 17;
+        self.s[2] ^= self.s[0];
+        self.s[3] ^= self.s[1];
+        self.s[1] ^= self.s[2];
+        self.s[0] ^= self.s[3];
+        self.s[2] ^= t;
+        self.s[3] = self.s[3].rotate_left(45);
+        result
+    }
+
+    /// Uniform float in `[-1.0, 1.0)`.
+    #[inline]
+    fn next_sym_f64(&mut self) -> f64 {
+        // 53-bit precision uniform in [0, 1) mapped to [-1, 1).
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        let u = ((self.next_u64() >> 11) as f64) * SCALE;
+        2.0 * u - 1.0
+    }
+}
+
+use crate::clock::{ClockChannel, ClockSchedule};
 use crate::model::{CircuitSpec, DriveKind, Regime};
 use crate::steric::{StericContact, eval_steric_box};
 use crate::units::UnitScale;
@@ -190,7 +233,7 @@ pub struct SimWorld {
     dt: f64,
     time: f64,
     step_count: u64,
-    rng: ChaCha8Rng,
+    rng: FastRng,
     normal_spare: Option<f64>,
 
     rods: Vec<CompiledRod>,
@@ -202,6 +245,9 @@ pub struct SimWorld {
     v: Vec<f64>,
     f_cons: Vec<f64>,
     seg_mass: Vec<f64>,
+    seg_inv_mass: Vec<f64>,
+    seg_ou_c: Vec<f64>,
+    seg_ou_sigma: Vec<f64>,
     seg_rod: Vec<usize>,
     seg_steric_force: Vec<f64>,
     seg_side_load: Vec<f64>,
@@ -353,6 +399,7 @@ impl SimWorld {
         let clock = spec.clock;
         let dt = spec.dt_reduced;
 
+        let seg_inv_mass: Vec<f64> = seg_mass.iter().map(|&m| 1.0 / m).collect();
         let mut world = Self {
             spec,
             scale,
@@ -361,7 +408,7 @@ impl SimWorld {
             dt,
             time: 0.0,
             step_count: 0,
-            rng: ChaCha8Rng::seed_from_u64(seed),
+            rng: FastRng::seed_from_u64(seed),
             normal_spare: None,
             rods,
             drives,
@@ -370,6 +417,9 @@ impl SimWorld {
             v,
             f_cons: vec![0.0; total_segs],
             seg_mass,
+            seg_inv_mass,
+            seg_ou_c: vec![1.0; total_segs],
+            seg_ou_sigma: vec![0.0; total_segs],
             seg_rod,
             seg_steric_force: vec![0.0; total_segs],
             seg_side_load: vec![0.0; total_segs],
@@ -381,11 +431,43 @@ impl SimWorld {
             trace_stride: 10,
         };
 
+        world.rebuild_thermostat_cache();
         world.evaluate_forces_and_potentials(0.0);
         world.energy.kinetic = world.compute_kinetic();
         world.energy.initial_mechanical = world.energy.mechanical();
         world.record_trace_frame();
         Ok(world)
+    }
+
+    fn rebuild_thermostat_cache(&mut self) {
+        let n = self.seg_mass.len();
+        self.seg_ou_c.resize(n, 1.0);
+        self.seg_ou_sigma.resize(n, 0.0);
+        if let Regime::Nanoscale { temp_k, drag_kgps } = self.regime {
+            let drag_red = self.scale.damping_to_reduced(drag_kgps).max(0.0);
+            let kt_red = if temp_k > 0.0 {
+                self.scale.kt_reduced(temp_k)
+            } else {
+                0.0
+            };
+            for i in 0..n {
+                let m = self.seg_mass[i];
+                let seg_count = self.rods[self.seg_rod[i]].seg_count as f64;
+                let gamma_seg = drag_red / seg_count;
+                let c = if drag_red > 0.0 {
+                    (-gamma_seg * self.dt / m).exp()
+                } else {
+                    1.0
+                };
+                let sigma = if drag_red > 0.0 && kt_red > 0.0 {
+                    ((1.0 - c * c).max(0.0) * kt_red / m).sqrt()
+                } else {
+                    0.0
+                };
+                self.seg_ou_c[i] = c;
+                self.seg_ou_sigma[i] = sigma;
+            }
+        }
     }
 
     /// Configures trace recording ring-buffer capacity and step stride.
@@ -418,6 +500,7 @@ impl SimWorld {
     /// Updates the dissipation regime live (e.g. toggling temperature or friction).
     pub fn set_regime(&mut self, regime: Regime) {
         self.regime = regime;
+        self.rebuild_thermostat_cache();
     }
 
     /// Returns the active [`ClockSchedule`].
@@ -579,8 +662,7 @@ impl SimWorld {
 
         // 1. B (half kick with conservative forces at t) + A1 (half drift).
         for i in 0..n {
-            let inv_m = 1.0 / self.seg_mass[i];
-            self.v[i] += half_dt * self.f_cons[i] * inv_m;
+            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
             self.q[i] += half_dt * self.v[i];
         }
 
@@ -589,11 +671,11 @@ impl SimWorld {
         self.energy.cumulative_dissipation += dq_step;
 
         // 3. Exact clock advance t -> t + dt at frozen midpoint q_1:
-        //    dW_clk = U_clk(q_1, t + dt) - U_clk(q_1, t).
+        //    dW_clk = U_clk(q_1, t + dt) - U_clk(q_1, t) using pre-evaluated phase clock cache.
         let t_next = self.time + dt;
-        let u_clk_before = self.evaluate_clock_energy_only(self.time);
-        let u_clk_after = self.evaluate_clock_energy_only(t_next);
-        self.energy.cumulative_clock_work += u_clk_after - u_clk_before;
+        let clk_prev = self.sample_clock_table(self.time);
+        let clk_next = self.sample_clock_table(t_next);
+        self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
         self.time = t_next;
 
         // 4. A2 (second half drift).
@@ -602,10 +684,9 @@ impl SimWorld {
         }
 
         // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
-        self.evaluate_forces_and_potentials(self.time);
+        self.evaluate_forces_with_clock(&clk_next);
         for i in 0..n {
-            let inv_m = 1.0 / self.seg_mass[i];
-            self.v[i] += half_dt * self.f_cons[i] * inv_m;
+            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
         }
 
         self.energy.kinetic = self.compute_kinetic();
@@ -624,36 +705,34 @@ impl SimWorld {
 
         match self.regime {
             Regime::Nanoscale { temp_k, drag_kgps } => {
-                let drag_red = self.scale.damping_to_reduced(drag_kgps).max(0.0);
-                let kt_red = if temp_k > 0.0 {
-                    self.scale.kt_reduced(temp_k)
-                } else {
-                    0.0
-                };
-
-                if drag_red == 0.0 {
+                if drag_kgps <= 0.0 {
                     self.seg_diss_step.fill(0.0);
                     return 0.0;
                 }
-
-                for i in 0..n {
-                    let m = self.seg_mass[i];
-                    let rod_idx = self.seg_rod[i];
-                    let seg_count = self.rods[rod_idx].seg_count as f64;
-                    let gamma_seg = drag_red / seg_count;
-                    let c = (-gamma_seg * dt / m).exp();
-                    let v_old = self.v[i];
-                    let v_new = if kt_red > 0.0 {
-                        let sigma = ((1.0 - c * c).max(0.0) * kt_red / m).sqrt();
+                if temp_k > 0.0 {
+                    for i in 0..n {
+                        let m = self.seg_mass[i];
+                        let c = self.seg_ou_c[i];
+                        let sigma = self.seg_ou_sigma[i];
+                        let v_old = self.v[i];
                         let xi = self.sample_standard_normal();
-                        c * v_old + sigma * xi
-                    } else {
-                        c * v_old
-                    };
-                    let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
-                    self.v[i] = v_new;
-                    self.seg_diss_step[i] = dq;
-                    total_dq += dq;
+                        let v_new = c * v_old + sigma * xi;
+                        let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
+                        self.v[i] = v_new;
+                        self.seg_diss_step[i] = dq;
+                        total_dq += dq;
+                    }
+                } else {
+                    for i in 0..n {
+                        let m = self.seg_mass[i];
+                        let c = self.seg_ou_c[i];
+                        let v_old = self.v[i];
+                        let v_new = c * v_old;
+                        let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
+                        self.v[i] = v_new;
+                        self.seg_diss_step[i] = dq;
+                        total_dq += dq;
+                    }
                 }
             }
             Regime::Macro {
@@ -709,26 +788,49 @@ impl SimWorld {
         total_dq
     }
 
-    /// Evaluates only the clock/input spring potential energy at time `t` (for exact work delta).
+    /// Pre-evaluates all `(phase, channel)` clock waveforms at time `t` into a small stack table.
+    fn sample_clock_table(&self, t: f64) -> [[f64; 3]; 16] {
+        let mut table = [[0.0_f64; 3]; 16];
+        let np = self.clock.num_phases().min(16);
+        for (p, slot) in table.iter_mut().enumerate().take(np) {
+            slot[0] = self.clock.value(p, ClockChannel::Main, t);
+            slot[1] = self.clock.value(p, ClockChannel::Push, t);
+            slot[2] = self.clock.value(p, ClockChannel::Reset, t);
+        }
+        table
+    }
+
+    #[inline]
+    fn clock_from_table(&self, table: &[[f64; 3]; 16], phase: usize, channel: ClockChannel) -> f64 {
+        let ch = match channel {
+            ClockChannel::Main => 0,
+            ClockChannel::Push => 1,
+            ClockChannel::Reset => 2,
+        };
+        if phase < 16 {
+            table[phase][ch]
+        } else {
+            self.clock.value(phase, channel, self.time)
+        }
+    }
+
+    /// Evaluates only the clock/input spring potential energy at time `t` (used on live input toggles).
     fn evaluate_clock_energy_only(&self, t: f64) -> f64 {
+        let clk = self.sample_clock_table(t);
         let mut u_clk = 0.0;
         for d in &self.drives {
             let qi = self.q[d.seg_idx];
             match d.kind {
                 DriveKind::Bidirectional => {
-                    let c = self.clock.value(d.phase, d.channel, t);
-                    let diff = qi - c;
+                    let diff = qi - self.clock_from_table(&clk, d.phase, d.channel);
                     u_clk += 0.5 * d.stiffness * diff * diff;
                 }
                 DriveKind::PushForward => {
-                    let c = self.clock.value(d.phase, d.channel, t);
-                    let s = (c - qi).max(0.0);
+                    let s = (self.clock_from_table(&clk, d.phase, d.channel) - qi).max(0.0);
                     u_clk += 0.5 * d.stiffness * s * s;
                 }
                 DriveKind::ResetBackward => {
-                    let c = self.clock.value(d.phase, d.channel, t);
-                    let target = 1.0 - c;
-                    let s = (qi - target).max(0.0);
+                    let s = (qi - (1.0 - self.clock_from_table(&clk, d.phase, d.channel))).max(0.0);
                     u_clk += 0.5 * d.stiffness * s * s;
                 }
                 DriveKind::ConstantTarget => {
@@ -740,8 +842,46 @@ impl SimWorld {
         u_clk
     }
 
+    /// Evaluates exact clock spring work delta `U_clk(q, t_next) - U_clk(q, t_prev)` in a single pass.
+    fn clock_work_delta(&self, prev: &[[f64; 3]; 16], next: &[[f64; 3]; 16]) -> f64 {
+        let mut dw = 0.0;
+        for d in &self.drives {
+            match d.kind {
+                DriveKind::ConstantTarget => {}
+                DriveKind::Bidirectional => {
+                    let qi = self.q[d.seg_idx];
+                    let c0 = self.clock_from_table(prev, d.phase, d.channel);
+                    let c1 = self.clock_from_table(next, d.phase, d.channel);
+                    let d0 = qi - c0;
+                    let d1 = qi - c1;
+                    dw += 0.5 * d.stiffness * (d1 * d1 - d0 * d0);
+                }
+                DriveKind::PushForward => {
+                    let qi = self.q[d.seg_idx];
+                    let s0 = (self.clock_from_table(prev, d.phase, d.channel) - qi).max(0.0);
+                    let s1 = (self.clock_from_table(next, d.phase, d.channel) - qi).max(0.0);
+                    dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                }
+                DriveKind::ResetBackward => {
+                    let qi = self.q[d.seg_idx];
+                    let s0 =
+                        (qi - (1.0 - self.clock_from_table(prev, d.phase, d.channel))).max(0.0);
+                    let s1 =
+                        (qi - (1.0 - self.clock_from_table(next, d.phase, d.channel))).max(0.0);
+                    dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                }
+            }
+        }
+        dw
+    }
+
     /// Evaluates all conservative forces and updates potential energy & active contact telemetry.
     fn evaluate_forces_and_potentials(&mut self, t: f64) {
+        let clk = self.sample_clock_table(t);
+        self.evaluate_forces_with_clock(&clk);
+    }
+
+    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 3]; 16]) {
         self.f_cons.fill(0.0);
         self.seg_steric_force.fill(0.0);
         self.seg_side_load.fill(0.0);
@@ -805,13 +945,13 @@ impl SimWorld {
             let qi = self.q[d.seg_idx];
             match d.kind {
                 DriveKind::Bidirectional => {
-                    let c = self.clock.value(d.phase, d.channel, t);
+                    let c = self.clock_from_table(clk, d.phase, d.channel);
                     let diff = qi - c;
                     u_clock += 0.5 * d.stiffness * diff * diff;
                     self.f_cons[d.seg_idx] -= d.stiffness * diff;
                 }
                 DriveKind::PushForward => {
-                    let c = self.clock.value(d.phase, d.channel, t);
+                    let c = self.clock_from_table(clk, d.phase, d.channel);
                     let s = (c - qi).max(0.0);
                     if s > 0.0 {
                         u_clock += 0.5 * d.stiffness * s * s;
@@ -819,7 +959,7 @@ impl SimWorld {
                     }
                 }
                 DriveKind::ResetBackward => {
-                    let c = self.clock.value(d.phase, d.channel, t);
+                    let c = self.clock_from_table(clk, d.phase, d.channel);
                     let target = 1.0 - c;
                     let s = (qi - target).max(0.0);
                     if s > 0.0 {
@@ -887,17 +1027,22 @@ impl SimWorld {
         k
     }
 
-    /// Deterministic Box-Muller standard normal sample `N(0, 1)`.
+    /// Deterministic Marsaglia polar standard normal sample `N(0, 1)`.
+    #[inline]
     fn sample_standard_normal(&mut self) -> f64 {
         if let Some(z) = self.normal_spare.take() {
             return z;
         }
-        let u1: f64 = self.rng.random::<f64>().max(1.0e-15);
-        let u2: f64 = self.rng.random::<f64>();
-        let r = (-2.0 * u1.ln()).sqrt();
-        let theta = std::f64::consts::TAU * u2;
-        self.normal_spare = Some(r * theta.sin());
-        r * theta.cos()
+        loop {
+            let u = self.rng.next_sym_f64();
+            let v = self.rng.next_sym_f64();
+            let s = u * u + v * v;
+            if s > 1.0e-15 && s < 1.0 {
+                let scale = (-2.0 * s.ln() / s).sqrt();
+                self.normal_spare = Some(v * scale);
+                return u * scale;
+            }
+        }
     }
 
     fn record_trace_frame(&mut self) {

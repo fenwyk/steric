@@ -47,6 +47,50 @@ pub struct SequentialLayout {
     pub sample_cycle_fraction: f64,
 }
 
+impl SequentialLayout {
+    /// Sets a dual-rail primary input (`pos` and `neg` complement) in [`Self::spec`] before
+    /// constructing `SimWorld`. Returns `true` if `name` was found.
+    pub fn set_input_in_spec(&mut self, name: &str, value: bool) -> bool {
+        let Some(&(_, pos, neg)) = self.input_rails.iter().find(|(n, _, _)| n == name) else {
+            return false;
+        };
+        let q_pos = if value { 1.0 } else { 0.0 };
+        let q_neg = 1.0 - q_pos;
+        if let Some(r) = self.spec.rods.get_mut(pos) {
+            r.initial_q = q_pos;
+        }
+        if let Some(r) = self.spec.rods.get_mut(neg) {
+            r.initial_q = q_neg;
+        }
+        for d in &mut self.spec.drives {
+            if d.rod == pos {
+                d.constant_target = q_pos;
+            } else if d.rod == neg {
+                d.constant_target = q_neg;
+            }
+        }
+        true
+    }
+
+    /// Updates a dual-rail primary input (`pos` and `neg` complement) live in a running `SimWorld`.
+    /// Returns `true` if `name` was found.
+    pub fn set_input_live(
+        &self,
+        world: &mut steric_sim::SimWorld,
+        name: &str,
+        value: bool,
+    ) -> bool {
+        let Some(&(_, pos, neg)) = self.input_rails.iter().find(|(n, _, _)| n == name) else {
+            return false;
+        };
+        let q_pos = if value { 1.0 } else { 0.0 };
+        let q_neg = 1.0 - q_pos;
+        world.set_constant_input(pos, q_pos);
+        world.set_constant_input(neg, q_neg);
+        true
+    }
+}
+
 /// Internal dual-rail sequential graph prior to 3D placement.
 #[derive(Debug, Clone)]
 pub struct SequentialGraph {
@@ -411,8 +455,13 @@ pub fn lower_and_balance_sequential(netlist: &Netlist) -> Result<SequentialGraph
         feedback_init_pairs.push((d_pos, d_neg, ff.initial_value));
     }
 
-    // 6. Initialize Phase-3 feedback rods to `initial_value` (rest of pipeline starts at 0.0).
+    // 6. Initialize primary inputs as valid dual-rail `(0, 1)` complements and Phase-3 feedback
+    // rods to each flip-flop's `initial_value` (rest of pipeline starts at 0.0).
     let mut initial_q = vec![0.0_f64; nodes.len()];
+    for &(_, pos, neg) in &input_rails {
+        initial_q[pos] = 0.0;
+        initial_q[neg] = 1.0;
+    }
     for (d_pos, d_neg, init_bit) in feedback_init_pairs {
         initial_q[d_pos] = if init_bit { 1.0 } else { 0.0 };
         initial_q[d_neg] = if init_bit { 0.0 } else { 1.0 };
@@ -902,5 +951,85 @@ pub fn build_accumulator_4bit_netlist() -> Netlist {
     b.add_output("acc1", q1);
     b.add_output("acc2", q2);
     b.add_output("acc3", q3);
+    b.build()
+}
+
+/// Builds a 4-Bit Programmable Mechanical ALU + Accumulator CPU (`alu_cpu_4bit`) with a
+/// 4-bit Carry-Lookahead adder/subtractor, bitwise logic unit, and 4-bit `$_DFF_P_` state register.
+///
+/// Instruction set (`op = [op1, op0]`, 4-bit immediate `imm = [imm3..imm0]`):
+/// - `00` (`ADD`): `ACC <= ACC + IMM`
+/// - `01` (`SUB`): `ACC <= ACC - IMM` (two's complement via `IMM ^ op0` and `cin = op0`)
+/// - `10` (`NOR`): `ACC <= ~(ACC | IMM)`
+/// - `11` (`XOR`): `ACC <= ACC ^ IMM`
+#[must_use]
+pub fn build_alu_cpu_4bit_netlist() -> Netlist {
+    let mut b = crate::netlist::NetlistBuilder::new("alu_cpu_4bit");
+    let op0 = b.add_input("op0");
+    let op1 = b.add_input("op1");
+    let imm = [
+        b.add_input("imm0"),
+        b.add_input("imm1"),
+        b.add_input("imm2"),
+        b.add_input("imm3"),
+    ];
+
+    let (ff0, acc0) = b.add_dff("acc0", false);
+    let (ff1, acc1) = b.add_dff("acc1", false);
+    let (ff2, acc2) = b.add_dff("acc2", false);
+    let (ff3, acc3) = b.add_dff("acc3", false);
+    let ffs = [ff0, ff1, ff2, ff3];
+    let acc = [acc0, acc1, acc2, acc3];
+
+    let op0_n = b.add_unary("op0_n", LogicGateKind::Not, op0);
+    let op1_n = b.add_unary("op1_n", LogicGateKind::Not, op1);
+    // Split `op0` fan-out across two balanced buffers so every rod stays within the PDK fan-out budget (<= 6).
+    let op0_lo = b.add_unary("op0_lo", LogicGateKind::Buf, op0);
+    let op0_hi = b.add_unary("op0_hi", LogicGateKind::Buf, op0);
+
+    // 1. Propagate / generate for 4-bit adder-subtractor (`b_eff = imm ^ op0`, `c0 = op0`).
+    let mut p = [0usize; 4];
+    let mut g = [0usize; 4];
+    for i in 0..4 {
+        let op0_bank = if i < 2 { op0_lo } else { op0_hi };
+        let b_eff = b.add_binary(format!("beff{i}"), LogicGateKind::Xor2, imm[i], op0_bank);
+        p[i] = b.add_binary(format!("p{i}"), LogicGateKind::Xor2, acc[i], b_eff);
+        g[i] = b.add_binary(format!("g{i}"), LogicGateKind::And2, acc[i], b_eff);
+    }
+
+    // 2. Carry-lookahead prefix tree (`c0 = op0`, `c1`, `c2`, `c3`).
+    let c0 = op0;
+    let p0_c0 = b.add_binary("p0_c0", LogicGateKind::And2, p[0], c0);
+    let c1 = b.add_binary("c1", LogicGateKind::Or2, g[0], p0_c0);
+
+    let p1_c1 = b.add_binary("p1_c1", LogicGateKind::And2, p[1], c1);
+    let c2 = b.add_binary("c2", LogicGateKind::Or2, g[1], p1_c1);
+
+    let p2_g1 = b.add_binary("p2_g1", LogicGateKind::And2, p[2], g[1]);
+    let g21 = b.add_binary("g21", LogicGateKind::Or2, g[2], p2_g1);
+    let p2_p1 = b.add_binary("p2_p1", LogicGateKind::And2, p[2], p[1]);
+    let p21_c1 = b.add_binary("p21_c1", LogicGateKind::And2, p2_p1, c1);
+    let c3 = b.add_binary("c3", LogicGateKind::Or2, g21, p21_c1);
+
+    let carries = [c0, c1, c2, c3];
+
+    // 3. Per-bit arithmetic sum, bitwise NOR/XOR logic unit, and 4:1 ALU output mux.
+    for i in 0..4 {
+        let sum_i = b.add_binary(format!("sum{i}"), LogicGateKind::Xor2, p[i], carries[i]);
+
+        let nor_i = b.add_binary(format!("nor{i}"), LogicGateKind::Nor2, acc[i], imm[i]);
+        let xor_i = b.add_binary(format!("xor{i}"), LogicGateKind::Xor2, acc[i], imm[i]);
+        let sel_nor = b.add_binary(format!("selnor{i}"), LogicGateKind::And2, op0_n, nor_i);
+        let sel_xor = b.add_binary(format!("selxor{i}"), LogicGateKind::And2, op0, xor_i);
+        let logic_i = b.add_binary(format!("log{i}"), LogicGateKind::Or2, sel_nor, sel_xor);
+
+        let sel_arith = b.add_binary(format!("selar{i}"), LogicGateKind::And2, op1_n, sum_i);
+        let sel_log = b.add_binary(format!("sellog{i}"), LogicGateKind::And2, op1, logic_i);
+        let next_i = b.add_binary(format!("next{i}"), LogicGateKind::Or2, sel_arith, sel_log);
+
+        b.connect_dff_next(ffs[i], next_i);
+        b.add_output(format!("acc{i}"), acc[i]);
+    }
+
     b.build()
 }

@@ -6,7 +6,9 @@ mod mesh;
 mod renderer;
 
 use std::cell::RefCell;
+use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -23,7 +25,8 @@ use lumina_ui::widgets::{
     with_control_size,
 };
 use steric_eda::{
-    DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_counter_2bit,
+    DrcSeverity, SequentialPdk, StlExportOptions, compute_layout_stats,
+    export_printable_assembly_stl, run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit,
     synthesize_counter_2bit_pdk1, synthesize_full_adder,
 };
 use steric_sim::{
@@ -43,17 +46,19 @@ enum WorkbenchCircuit {
     RotaryShiftRegisterPdk1,
     RotaryCounter2Bit,
     Counter2Bit,
+    AluCpu4Bit,
     SynthesizedFullAdder,
     NorGate,
     AdiabaticInverter,
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
+        Self::AluCpu4Bit,
         Self::SynthesizedFullAdder,
         Self::NorGate,
         Self::AdiabaticInverter,
@@ -65,6 +70,7 @@ impl WorkbenchCircuit {
             Self::RotaryShiftRegisterPdk1 => "Merkle Rotary Ring (PDK-1)",
             Self::RotaryCounter2Bit => "Merkle Rotary 2-Bit Counter (PDK-1)",
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
+            Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
             Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
@@ -89,6 +95,11 @@ impl WorkbenchCircuit {
                 .unwrap_or_else(|_| {
                     build_preset_circuit(PresetCircuit::ShiftRegister4Bit, material)
                 }),
+            Self::AluCpu4Bit => synthesize_alu_cpu_4bit(material, 200.0, SequentialPdk::Pdk1Rotary)
+                .map(|l| l.spec)
+                .unwrap_or_else(|_| {
+                    build_merkle_rotary_shift_register(material, [true, false], 200.0)
+                }),
             Self::SynthesizedFullAdder => synthesize_full_adder(material, 160.0)
                 .map(|l| l.spec)
                 .unwrap_or_else(|_| build_preset_circuit(PresetCircuit::NorGate, material)),
@@ -111,6 +122,10 @@ struct WorkbenchState {
     input_a: bool,
     input_b: bool,
     input_cin: bool,
+    alu_op: u8,
+    alu_imm: u8,
+    custom_circuit_label: Option<String>,
+    custom_circuit_spec: Option<CircuitSpec>,
 
     renderer: Option<StericRenderer>,
     settings: ViewSettings,
@@ -137,10 +152,42 @@ struct WorkbenchState {
 }
 
 impl WorkbenchState {
-    fn new() -> Result<Self, steric_sim::SimError> {
+    fn new(initial_json: Option<PathBuf>) -> Result<Self, steric_sim::SimError> {
         let preset = WorkbenchCircuit::ShiftRegister4Bit;
-        let material = MaterialPreset::DiamondNm;
-        let spec = preset.build_spec(material);
+        let mut material = MaterialPreset::DiamondNm;
+        let mut custom_circuit_label = None;
+        let mut custom_circuit_spec = None;
+
+        let spec = if let Some(path) = initial_json {
+            match fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| CircuitSpec::from_json(&raw).map_err(|e| e.to_string()))
+            {
+                Ok(loaded) => {
+                    material = if loaded.scale.length_m < 1.0e-6 {
+                        MaterialPreset::DiamondNm
+                    } else {
+                        MaterialPreset::PolymerMm
+                    };
+                    let title = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .map_or_else(|| loaded.name.clone(), |f| format!("{} ({f})", loaded.name));
+                    custom_circuit_label = Some(title);
+                    custom_circuit_spec = Some(loaded.clone());
+                    loaded
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to load {}: {err}; falling back to default preset",
+                        path.display()
+                    );
+                    preset.build_spec(material)
+                }
+            }
+        } else {
+            preset.build_spec(material)
+        };
         let drc = run_basic_drc(&spec);
         let drc_errors = drc
             .iter()
@@ -166,6 +213,10 @@ impl WorkbenchState {
             input_a: false,
             input_b: false,
             input_cin: false,
+            alu_op: 0,
+            alu_imm: 1,
+            custom_circuit_label,
+            custom_circuit_spec,
             renderer: None,
             settings: ViewSettings::default(),
             pointer_down: false,
@@ -185,39 +236,7 @@ impl WorkbenchState {
         })
     }
 
-    fn reload_circuit(&mut self, reset_camera: bool) {
-        let mut spec = self.preset.build_spec(self.material);
-        // Apply live input switches for combinational circuits.
-        let apply_input = |spec: &mut CircuitSpec, rod_idx: usize, val: bool| {
-            let q = if val { 1.0 } else { 0.0 };
-            if let Some(r) = spec.rods.get_mut(rod_idx) {
-                r.initial_q = q;
-            }
-            for d in &mut spec.drives {
-                if d.rod == rod_idx {
-                    d.constant_target = q;
-                }
-            }
-        };
-        match self.preset {
-            WorkbenchCircuit::AdiabaticInverter => {
-                apply_input(&mut spec, 0, self.input_a);
-            }
-            WorkbenchCircuit::NorGate => {
-                apply_input(&mut spec, 0, self.input_a);
-                apply_input(&mut spec, 1, self.input_b);
-            }
-            WorkbenchCircuit::SynthesizedFullAdder => {
-                apply_input(&mut spec, 0, self.input_a);
-                apply_input(&mut spec, 1, self.input_b);
-                apply_input(&mut spec, 2, self.input_cin);
-            }
-            WorkbenchCircuit::ShiftRegister4Bit
-            | WorkbenchCircuit::RotaryShiftRegisterPdk1
-            | WorkbenchCircuit::RotaryCounter2Bit
-            | WorkbenchCircuit::Counter2Bit => {}
-        }
-
+    fn load_spec_into_world(&mut self, spec: CircuitSpec, reset_camera: bool) {
         let drc = run_basic_drc(&spec);
         self.drc_errors = drc
             .iter()
@@ -247,6 +266,97 @@ impl WorkbenchState {
                 Some(0)
             };
         }
+    }
+
+    fn load_custom_spec(&mut self, spec: CircuitSpec, label: String) {
+        self.material = if spec.scale.length_m < 1.0e-6 {
+            MaterialPreset::DiamondNm
+        } else {
+            MaterialPreset::PolymerMm
+        };
+        self.custom_circuit_label = Some(label);
+        self.custom_circuit_spec = Some(spec.clone());
+        self.load_spec_into_world(spec, true);
+    }
+
+    fn set_dual_rail_input_live(&mut self, base: &str, value: bool) {
+        let p_name = format!("{base}_p");
+        let n_name = format!("{base}_n");
+        let mut p_idx = None;
+        let mut n_idx = None;
+        for (i, r) in self.world.spec().rods.iter().enumerate() {
+            if r.name == p_name {
+                p_idx = Some(i);
+            } else if r.name == n_name {
+                n_idx = Some(i);
+            }
+        }
+        let q_pos = if value { 1.0 } else { 0.0 };
+        if let Some(pi) = p_idx {
+            self.world.set_constant_input(pi, q_pos);
+        }
+        if let Some(ni) = n_idx {
+            self.world.set_constant_input(ni, 1.0 - q_pos);
+        }
+    }
+
+    fn reload_circuit(&mut self, reset_camera: bool) {
+        if let Some(custom) = self.custom_circuit_spec.clone() {
+            self.load_spec_into_world(custom, reset_camera);
+            return;
+        }
+        let mut spec = self.preset.build_spec(self.material);
+        // Apply live input switches for combinational & programmable sequential circuits.
+        let apply_input = |spec: &mut CircuitSpec, rod_idx: usize, val: bool| {
+            let q = if val { 1.0 } else { 0.0 };
+            if let Some(r) = spec.rods.get_mut(rod_idx) {
+                r.initial_q = q;
+            }
+            for d in &mut spec.drives {
+                if d.rod == rod_idx {
+                    d.constant_target = q;
+                }
+            }
+        };
+        let apply_dual_rail_by_name = |spec: &mut CircuitSpec, base: &str, val: bool| {
+            let p_name = format!("{base}_p");
+            let n_name = format!("{base}_n");
+            let p_idx = spec.rods.iter().position(|r| r.name == p_name);
+            let n_idx = spec.rods.iter().position(|r| r.name == n_name);
+            if let Some(pi) = p_idx {
+                apply_input(spec, pi, val);
+            }
+            if let Some(ni) = n_idx {
+                apply_input(spec, ni, !val);
+            }
+        };
+        match self.preset {
+            WorkbenchCircuit::AdiabaticInverter => {
+                apply_input(&mut spec, 0, self.input_a);
+            }
+            WorkbenchCircuit::NorGate => {
+                apply_input(&mut spec, 0, self.input_a);
+                apply_input(&mut spec, 1, self.input_b);
+            }
+            WorkbenchCircuit::SynthesizedFullAdder => {
+                apply_input(&mut spec, 0, self.input_a);
+                apply_input(&mut spec, 1, self.input_b);
+                apply_input(&mut spec, 2, self.input_cin);
+            }
+            WorkbenchCircuit::AluCpu4Bit => {
+                apply_dual_rail_by_name(&mut spec, "op0", (self.alu_op & 1) != 0);
+                apply_dual_rail_by_name(&mut spec, "op1", (self.alu_op & 2) != 0);
+                apply_dual_rail_by_name(&mut spec, "imm0", (self.alu_imm & 1) != 0);
+                apply_dual_rail_by_name(&mut spec, "imm1", (self.alu_imm & 2) != 0);
+                apply_dual_rail_by_name(&mut spec, "imm2", (self.alu_imm & 4) != 0);
+                apply_dual_rail_by_name(&mut spec, "imm3", (self.alu_imm & 8) != 0);
+            }
+            WorkbenchCircuit::ShiftRegister4Bit
+            | WorkbenchCircuit::RotaryShiftRegisterPdk1
+            | WorkbenchCircuit::RotaryCounter2Bit
+            | WorkbenchCircuit::Counter2Bit => {}
+        }
+        self.load_spec_into_world(spec, reset_camera);
     }
 
     fn current_scrub_frame(&self) -> Option<&TraceFrame> {
@@ -294,20 +404,40 @@ impl WorkbenchState {
 }
 
 fn main() {
-    let initial = match WorkbenchState::new() {
+    let cli_args: Vec<String> = env::args().skip(1).collect();
+    let mut load_json_path: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < cli_args.len() {
+        match cli_args[i].as_str() {
+            "--load" => {
+                i += 1;
+                if let Some(p) = cli_args.get(i) {
+                    load_json_path = Some(PathBuf::from(p));
+                }
+            }
+            arg if !arg.starts_with('-') && load_json_path.is_none() => {
+                load_json_path = Some(PathBuf::from(arg));
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let initial = match WorkbenchState::new(load_json_path) {
         Ok(s) => s,
         Err(err) => {
             eprintln!("Failed to initialize steric simulation: {err}");
             return;
         }
     };
+    let initial_mat_idx = usize::from(initial.material == MaterialPreset::PolymerMm);
     let state = Rc::new(RefCell::new(initial));
 
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
     let hud_tick = Signal::new(0_u64);
     let dark_mode = Signal::new(true);
     let preset_idx = Signal::new(0_usize);
-    let material_idx = Signal::new(0_usize);
+    let material_idx = Signal::new(initial_mat_idx);
     let color_mode_idx = Signal::new(0_usize);
     let speed_idx = Signal::new(1_usize);
     let slice_z = Signal::new(1.0_f32);
@@ -403,7 +533,9 @@ fn main() {
                     MaterialPreset::DiamondNm
                 };
                 if st.preset != target_preset || st.material != target_mat {
-                    let reset_cam = st.preset != target_preset;
+                    let reset_cam = st.preset != target_preset || st.custom_circuit_spec.is_some();
+                    st.custom_circuit_label = None;
+                    st.custom_circuit_spec = None;
                     st.preset = target_preset;
                     st.material = target_mat;
                     st.reload_circuit(reset_cam);
@@ -443,11 +575,15 @@ fn main() {
             let (
                 playing,
                 preset,
+                circuit_title,
+                is_custom_loaded,
                 material,
                 selected_rod,
                 input_a,
                 input_b,
                 input_cin,
+                alu_op,
+                alu_imm,
                 phase_deg,
                 freq_str,
                 temp_str,
@@ -655,14 +791,25 @@ fn main() {
                     thermal_points: st.thermal_points.clone(),
                 };
 
+                let circuit_title = st
+                    .custom_circuit_label
+                    .clone()
+                    .unwrap_or_else(|| st.preset.label().to_owned());
+                let is_custom = st.custom_circuit_spec.is_some();
+                let alu_op = st.alu_op;
+                let alu_imm = st.alu_imm;
                 (
                     st.playing,
                     st.preset,
+                    circuit_title,
+                    is_custom,
                     st.material,
                     st.settings.selected_rod,
                     st.input_a,
                     st.input_b,
                     st.input_cin,
+                    alu_op,
+                    alu_imm,
                     clk.phase_degrees(t_now),
                     format_freq_si(freq_hz),
                     temp_str,
@@ -688,9 +835,10 @@ fn main() {
                     segmented_control(
                         &[
                             "Shift",
-                            "Rotary Ring",
+                            "Ring",
                             "Rotary 2b",
-                            "Counter 2b",
+                            "Counter",
+                            "ALU 4b",
                             "Adder",
                             "NOR",
                             "NOT",
@@ -788,18 +936,105 @@ fn main() {
                 })
             });
 
-            // --- Left Panel: Circuit Rods, Live Inputs, Phase Bars, 3D Slice Controls ---
+            // --- Left Panel: Circuit Rods, File Load/STL Export, Live Inputs, Phase Bars, 3D Slice Controls ---
             let mut left_items: Vec<View> = Vec::new();
-            left_items.push(label(preset.label()).body().build());
+            left_items.push(label(circuit_title).body().build());
             left_items.push(label(material.label()).caption().secondary().build());
+            left_items.push(with_control_size(ControlSize::Small, || {
+                hstack([
+                    button("Open JSON…")
+                        .variant(ButtonVariant::Secondary)
+                        .build()
+                        .on_click(clone!(
+                            [state, material_idx, scrub_frac, status_text, hud_tick],
+                            move || {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Open steric Circuit JSON")
+                                    .add_filter("steric Circuit JSON", &["json"])
+                                    .pick_file()
+                                {
+                                    match fs::read_to_string(&path)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|raw| {
+                                            CircuitSpec::from_json(&raw).map_err(|e| e.to_string())
+                                        }) {
+                                        Ok(spec) => {
+                                            let title = path
+                                                .file_name()
+                                                .and_then(|s| s.to_str())
+                                                .map_or_else(
+                                                    || spec.name.clone(),
+                                                    |f| format!("{} ({f})", spec.name),
+                                                );
+                                            let mat_i = usize::from(spec.scale.length_m >= 1.0e-6);
+                                            state
+                                                .borrow_mut()
+                                                .load_custom_spec(spec, title.clone());
+                                            material_idx.set(mat_i);
+                                            scrub_frac.set(1.0);
+                                            status_text.set(format!("Loaded {title}"));
+                                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                                        }
+                                        Err(err) => {
+                                            status_text.set(format!("Open failed: {err}"));
+                                        }
+                                    }
+                                }
+                            }
+                        )),
+                    button("Export STL…")
+                        .variant(ButtonVariant::Secondary)
+                        .build()
+                        .on_click(clone!([state, status_text], move || {
+                            let (spec, mm_per_stroke, default_name) = {
+                                let st = state.borrow();
+                                let s = st.world.spec().clone();
+                                let mm = match st.material {
+                                    MaterialPreset::PolymerMm => (s.scale.length_m * 1000.0) as f32,
+                                    MaterialPreset::DiamondNm => 4.0,
+                                };
+                                let fname = format!("{}.stl", s.name.replace(' ', "_"));
+                                (s, mm, fname)
+                            };
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title("Export Printable Assembly STL")
+                                .set_file_name(&default_name)
+                                .add_filter("STL Mesh", &["stl"])
+                                .save_file()
+                            {
+                                let stl = export_printable_assembly_stl(
+                                    &spec,
+                                    None,
+                                    StlExportOptions {
+                                        mm_per_stroke,
+                                        ..StlExportOptions::default()
+                                    },
+                                );
+                                match fs::write(&path, stl) {
+                                    Ok(()) => status_text.set(format!(
+                                        "Exported printable STL to {}",
+                                        path.display()
+                                    )),
+                                    Err(err) => {
+                                        status_text.set(format!("STL export failed: {err}"))
+                                    }
+                                }
+                            }
+                        })),
+                ])
+                .gap(Space::Xs)
+                .build()
+            }));
 
-            // Live input toggles for combinational circuits.
-            if matches!(
-                preset,
-                WorkbenchCircuit::AdiabaticInverter
-                    | WorkbenchCircuit::NorGate
-                    | WorkbenchCircuit::SynthesizedFullAdder
-            ) {
+            // Live input toggles for combinational & programmable sequential circuits.
+            if !is_custom_loaded
+                && matches!(
+                    preset,
+                    WorkbenchCircuit::AdiabaticInverter
+                        | WorkbenchCircuit::NorGate
+                        | WorkbenchCircuit::SynthesizedFullAdder
+                )
+            {
                 let mut input_btns: Vec<View> = vec![
                     button(if input_a { "A = 1" } else { "A = 0" })
                         .variant(if input_a {
@@ -858,10 +1093,12 @@ fn main() {
                 left_items.push(with_control_size(ControlSize::Small, || {
                     hstack(input_btns).gap(Space::Xs).build()
                 }));
-            } else if matches!(
-                preset,
-                WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
-            ) {
+            } else if !is_custom_loaded
+                && matches!(
+                    preset,
+                    WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
+                )
+            {
                 let mut q0_p: Option<bool> = None;
                 let mut q0_n: Option<bool> = None;
                 let mut q1_p: Option<bool> = None;
@@ -904,6 +1141,124 @@ fn main() {
                             .corner_radius(Radius::Sm)
                     }),
                 );
+            } else if !is_custom_loaded && preset == WorkbenchCircuit::AluCpu4Bit {
+                let mut acc_p = [None; 4];
+                let mut acc_n = [None; 4];
+                for (_, name, _, _, snap) in &rod_rows {
+                    match name.as_str() {
+                        "acc0" => acc_p[0] = snap.logic_level,
+                        "acc0_n" => acc_n[0] = snap.logic_level,
+                        "acc1" => acc_p[1] = snap.logic_level,
+                        "acc1_n" => acc_n[1] = snap.logic_level,
+                        "acc2" => acc_p[2] = snap.logic_level,
+                        "acc2_n" => acc_n[2] = snap.logic_level,
+                        "acc3" => acc_p[3] = snap.logic_level,
+                        "acc3_n" => acc_n[3] = snap.logic_level,
+                        _ => {}
+                    }
+                }
+                let mut valid = true;
+                let mut acc_val = 0u8;
+                for bit in 0..4 {
+                    match (acc_p[bit], acc_n[bit]) {
+                        (Some(p), Some(n)) if p != n => {
+                            if p {
+                                acc_val |= 1 << bit;
+                            }
+                        }
+                        _ => valid = false,
+                    }
+                }
+                let (acc_text, badge_col) = if valid {
+                    (
+                        format!("ACC: {:04b} ({acc_val} / 0x{acc_val:X})", acc_val),
+                        Color::rgb(46, 199, 158),
+                    )
+                } else {
+                    (
+                        "ACC: φ0 reset (in pipeline)".to_owned(),
+                        Color::rgb(235, 163, 51),
+                    )
+                };
+                left_items.push(
+                    hstack([label(acc_text)
+                        .caption()
+                        .monospace()
+                        .color(badge_col)
+                        .build()])
+                    .align(AlignItems::Center)
+                    .build()
+                    .with_style(|s| {
+                        s.padding_inline(Space::Sm)
+                            .padding_block(Space::Px(4.0))
+                            .background(badge_col.with_alpha(0.14))
+                            .border(1.0, badge_col.with_alpha(0.35))
+                            .corner_radius(Radius::Sm)
+                    }),
+                );
+
+                // Live opcode buttons: ADD (00), SUB (01), NOR (10), XOR (11).
+                let op_labels = ["ADD", "SUB", "NOR", "XOR"];
+                let mut op_btns = Vec::with_capacity(4);
+                for (code, op_lbl) in op_labels.iter().enumerate() {
+                    let active = usize::from(alu_op) == code;
+                    op_btns.push(
+                        button(*op_lbl)
+                            .variant(if active {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .build()
+                            .on_click(clone!([state, hud_tick], move || {
+                                let mut st = state.borrow_mut();
+                                st.alu_op = code as u8;
+                                st.set_dual_rail_input_live("op0", (code & 1) != 0);
+                                st.set_dual_rail_input_live("op1", (code & 2) != 0);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            })),
+                    );
+                }
+                left_items.push(with_control_size(ControlSize::Small, || {
+                    hstack(op_btns).gap(Space::Xs).build()
+                }));
+
+                // Live 4-bit immediate buttons: 8, 4, 2, 1.
+                let mut imm_btns = Vec::with_capacity(5);
+                imm_btns.push(
+                    label(format!("IMM={alu_imm}"))
+                        .caption()
+                        .monospace()
+                        .secondary()
+                        .build(),
+                );
+                for bit in (0..4u8).rev() {
+                    let on = ((alu_imm >> bit) & 1) != 0;
+                    let weight = 1u8 << bit;
+                    imm_btns.push(
+                        button(format!("{weight}"))
+                            .variant(if on {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .build()
+                            .on_click(clone!([state, hud_tick], move || {
+                                let mut st = state.borrow_mut();
+                                st.alu_imm ^= 1 << bit;
+                                let is_on = ((st.alu_imm >> bit) & 1) != 0;
+                                let name = format!("imm{bit}");
+                                st.set_dual_rail_input_live(&name, is_on);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            })),
+                    );
+                }
+                left_items.push(with_control_size(ControlSize::Small, || {
+                    hstack(imm_btns)
+                        .align(AlignItems::Center)
+                        .gap(Space::Xs)
+                        .build()
+                }));
             }
 
             left_items.push(hairline(tc.border));
@@ -972,7 +1327,8 @@ fn main() {
                 slider(&slice_z)
                     .key("slice-z-slider")
                     .range(0.15, 1.0)
-                    .build(),
+                    .build()
+                    .with_style(|s| s.min_height(20.0).flex_shrink(0.0)),
             );
             left_items.push(
                 hstack([
@@ -984,13 +1340,15 @@ fn main() {
                         .secondary()
                         .build(),
                 ])
-                .build(),
+                .build()
+                .with_style(|s| s.flex_shrink(0.0)),
             );
             left_items.push(
                 slider(&guide_alpha)
                     .key("guide-alpha-slider")
                     .range(0.0, 0.65)
-                    .build(),
+                    .build()
+                    .with_style(|s| s.min_height(20.0).flex_shrink(0.0)),
             );
 
             left_items.push(hairline(tc.border));

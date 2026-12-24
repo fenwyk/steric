@@ -6,9 +6,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, Pdk0Rules, SequentialPdk, build_accumulator_4bit_netlist,
-    build_counter_2bit_netlist, build_full_adder_netlist, compute_layout_stats, export_ascii_stl,
-    lower_and_balance, lower_and_balance_sequential, parse_yosys_json, place_and_route,
+    DrcSeverity, Pdk0Rules, SequentialPdk, StlExportOptions, build_accumulator_4bit_netlist,
+    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_full_adder_netlist,
+    compute_layout_stats, export_printable_assembly_stl, lower_and_balance,
+    lower_and_balance_sequential, parse_yosys_json, place_and_route,
     place_and_route_sequential_with_pdk, run_full_drc,
 };
 use steric_sim::MaterialPreset;
@@ -25,6 +26,8 @@ fn main() {
     let mut out_stl: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut stl_scale_mm: Option<f32> = None;
+    let mut stl_clearance_mm = 0.25_f32;
+    let mut include_frame = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -88,6 +91,17 @@ fn main() {
                     stl_scale_mm = Some(v);
                 }
             }
+            "--stl-clearance" => {
+                i += 1;
+                if let Some(p) = args.get(i)
+                    && let Ok(v) = p.parse::<f32>()
+                {
+                    stl_clearance_mm = v;
+                }
+            }
+            "--no-frame" => {
+                include_frame = false;
+            }
             "--circuit" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -96,9 +110,10 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4] [--top MODULE]\n\
+                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4|alu4] [--top MODULE]\n\
                      \x20                 [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--stl-mm-per-stroke MM]\n\
+                     \x20                 [--stl-clearance MM] [--no-frame]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R."
                 );
                 return;
@@ -127,6 +142,7 @@ fn main() {
         match builtin_name.as_str() {
             "counter2" | "counter-2bit" => build_counter_2bit_netlist(),
             "acc4" | "accumulator4" | "acc-4bit" => build_accumulator_4bit_netlist(),
+            "alu4" | "alu-4bit" | "cpu4" => build_alu_cpu_4bit_netlist(),
             _ => build_full_adder_netlist(),
         }
     };
@@ -244,12 +260,28 @@ fn main() {
             MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
             MaterialPreset::DiamondNm => 4.0,
         });
-        let stl = export_ascii_stl(&spec, None, mm, true);
+        let stl = export_printable_assembly_stl(
+            &spec,
+            None,
+            StlExportOptions {
+                mm_per_stroke: mm,
+                include_guides: true,
+                include_carrier_frame: include_frame,
+                include_camshaft_clock: include_frame,
+                clearance_mm: stl_clearance_mm,
+                ..StlExportOptions::default()
+            },
+        );
         if let Err(err) = fs::write(&path, stl) {
             eprintln!("Failed to write {}: {err}", path.display());
             std::process::exit(1);
         }
-        println!("Wrote ASCII STL ({:.1} mm/stroke): {}", mm, path.display());
+        println!(
+            "Wrote printable ASCII STL ({:.1} mm/stroke, {:.2} mm clearance, frame={include_frame}): {}",
+            mm,
+            stl_clearance_mm,
+            path.display()
+        );
     }
 
     if errors > 0 {

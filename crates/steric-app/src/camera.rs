@@ -38,7 +38,7 @@ impl OrbitCamera {
         let center = 0.5 * (min_b + max_b);
         let radius = (0.5 * (max_b - min_b)).length().max(2.0);
         let fov_y = 40.0_f32.to_radians();
-        let distance = (radius / (0.5 * fov_y).sin() * 0.88).clamp(3.2, 120.0);
+        let distance = (radius / (0.5 * fov_y).sin() * 0.88).clamp(3.2, 2400.0);
         Self {
             target: center,
             yaw: -0.68,
@@ -63,7 +63,9 @@ impl OrbitCamera {
     pub fn view_proj(&self, aspect: f32) -> Mat4 {
         let eye = self.eye();
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
-        let proj = Mat4::perspective_rh(self.fov_y, aspect.max(0.05), 0.05, 500.0);
+        let far = (self.distance * 4.5).max(500.0);
+        let near = (self.distance * 0.002).clamp(0.05, 2.0);
+        let proj = Mat4::perspective_rh(self.fov_y, aspect.max(0.05), near, far);
         proj * view
     }
 
@@ -86,7 +88,7 @@ impl OrbitCamera {
 
     /// Multiplicative zoom clamped to comfortable bounds.
     pub fn zoom(&mut self, factor: f32) {
-        self.distance = (self.distance * factor).clamp(1.8, 160.0);
+        self.distance = (self.distance * factor).clamp(1.8, 3200.0);
     }
 }
 

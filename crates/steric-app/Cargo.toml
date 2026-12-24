@@ -20,6 +20,7 @@ bytemuck.workspace = true
 glam.workspace = true
 lumina.workspace = true
 lumina-ui.workspace = true
+rfd = "0.16.1"
 steric-eda = { path = "../steric-eda" }
 steric-sim = { path = "../steric-sim" }
 wgpu.workspace = true
