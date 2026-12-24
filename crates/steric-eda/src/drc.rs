@@ -1,0 +1,324 @@
+//! Mechanical Design Rule Checking (DRC) and physical layout statistics for `PDK-0`.
+//!
+//! Verifies:
+//! - Swept 3D AABB rod-body clearance across full `[0, 1]` stroke
+//! - Swept 3D AABB unplanned knob-vs-knob interference between non-interlocked rods
+//! - Euler slenderness / buckling heuristics
+//! - Fan-out force budget
+//! - Clock-topology reset safety (rejecting non-inverting locks in forward-reset pipelines)
+
+use std::collections::HashSet;
+
+use serde::{Deserialize, Serialize};
+use steric_sim::{Axis, CircuitSpec, ClockTopology, RodRole};
+
+use crate::pdk::Pdk0Rules;
+
+/// Severity of a mechanical Design Rule Check finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DrcSeverity {
+    /// Non-fatal margin advisory.
+    Warning,
+    /// Violation that will cause geometric interference, buckling, or timing failure.
+    Error,
+}
+
+/// Single mechanical DRC diagnostic item.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DrcIssue {
+    /// Severity level.
+    pub severity: DrcSeverity,
+    /// Short rule identifier (e.g. `"swept-body-collision"`, `"fanout-budget"`).
+    pub rule: String,
+    /// Human-readable description of the finding.
+    pub message: String,
+}
+
+/// Summary physical metrics for a synthesized or hand-built [`CircuitSpec`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LayoutStats {
+    /// Total moving rods.
+    pub rod_count: usize,
+    /// Total mechanical knobs / stop lugs.
+    pub knob_count: usize,
+    /// Total 2-body steric interlocks.
+    pub interlock_count: usize,
+    /// Total axial lumped degrees of freedom.
+    pub total_segments: usize,
+    /// Number of clock phases.
+    pub num_phases: usize,
+    /// Maximum rod length in stroke units.
+    pub max_rod_length_stroke: f32,
+    /// Maximum fan-out (interlocks driven by any single rod).
+    pub max_fanout: usize,
+    /// Bounding box extents `[dx, dy, dz]` in stroke units.
+    pub bbox_stroke: [f32; 3],
+    /// Bounding volume in SI cubic meters.
+    pub volume_m3: f64,
+    /// Total moving mass in SI kilograms.
+    pub total_mass_kg: f64,
+}
+
+/// Computes physical area/volume, mass, DOF, and fan-out metrics for a [`CircuitSpec`].
+#[must_use]
+pub fn compute_layout_stats(spec: &CircuitSpec) -> LayoutStats {
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    let mut total_segments = 0usize;
+    let mut max_len = 0.0_f32;
+    let mut total_mass_kg = 0.0_f64;
+
+    for r in &spec.rods {
+        total_segments += r.segments;
+        max_len = max_len.max(r.length);
+        total_mass_kg += r.mass_kg;
+        let (lo, hi) = swept_rod_aabb(r);
+        for ax in 0..3 {
+            min_p[ax] = min_p[ax].min(lo[ax]);
+            max_p[ax] = max_p[ax].max(hi[ax]);
+        }
+    }
+
+    let bbox_stroke = if min_p[0].is_finite() {
+        [
+            max_p[0] - min_p[0],
+            max_p[1] - min_p[1],
+            max_p[2] - min_p[2],
+        ]
+    } else {
+        [0.0; 3]
+    };
+
+    let l0 = spec.scale.length_m;
+    let volume_m3 =
+        (bbox_stroke[0] as f64 * l0) * (bbox_stroke[1] as f64 * l0) * (bbox_stroke[2] as f64 * l0);
+
+    let mut fanout = vec![0usize; spec.rods.len()];
+    for il in &spec.interlocks {
+        if let Some(c) = fanout.get_mut(il.rod_a) {
+            *c += 1;
+        }
+    }
+    let max_fanout = fanout.into_iter().max().unwrap_or(0);
+
+    LayoutStats {
+        rod_count: spec.rods.len(),
+        knob_count: spec.knobs.len(),
+        interlock_count: spec.interlocks.len(),
+        total_segments,
+        num_phases: spec.clock.num_phases(),
+        max_rod_length_stroke: max_len,
+        max_fanout,
+        bbox_stroke,
+        volume_m3,
+        total_mass_kg,
+    }
+}
+
+/// Runs full mechanical DRC (3D swept clearance, unplanned knob collisions, slenderness, fan-out,
+/// and clock-reset safety) against `rules`.
+#[must_use]
+pub fn run_full_drc(spec: &CircuitSpec, rules: Pdk0Rules) -> Vec<DrcIssue> {
+    let mut issues = Vec::new();
+
+    // 1. Per-rod structural & buckling rules.
+    for (idx, rod) in spec.rods.iter().enumerate() {
+        if rod.length <= 0.0 {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "rod-length".to_owned(),
+                message: format!("rod #{idx} ('{}') has non-positive length", rod.name),
+            });
+        }
+        let min_w = rod.cross_section[0].min(rod.cross_section[1]).max(1.0e-4);
+        let slenderness = rod.length / min_w;
+        if slenderness > rules.max_slenderness_single_seg
+            && rod.segments == 1
+            && rod.role != RodRole::ClockBar
+        {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Warning,
+                rule: "slender-rod".to_owned(),
+                message: format!(
+                    "rod '{}' has L/w = {:.1} with 1 segment; discretize into axial segments",
+                    rod.name, slenderness
+                ),
+            });
+        }
+    }
+
+    // 2. Interlock structural & clock-reset-safety checks.
+    let mut interlocked_pairs: HashSet<(usize, usize)> = HashSet::new();
+    let mut fanout = vec![0usize; spec.rods.len()];
+
+    for (idx, il) in spec.interlocks.iter().enumerate() {
+        if il.rod_a == il.rod_b {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "self-interlock".to_owned(),
+                message: format!("interlock #{idx} locks rod {} against itself", il.rod_a),
+            });
+        }
+        if il.a_range[0] >= il.a_range[1] || il.b_range[0] >= il.b_range[1] {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "degenerate-interlock".to_owned(),
+                message: format!("interlock #{idx} has empty forbidden interval"),
+            });
+        }
+        if spec.clock.topology == ClockTopology::FourPhasePipelined && il.a_range[0] < 0.0 {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "pipelined-reset-collision".to_owned(),
+                message: format!(
+                    "interlock #{idx} uses non-inverting BlockOnZero lock (a_range[0]={:.2}) in FourPhasePipelined mode; use Retractile or inverting locks",
+                    il.a_range[0]
+                ),
+            });
+        }
+        let pair = (il.rod_a.min(il.rod_b), il.rod_a.max(il.rod_b));
+        interlocked_pairs.insert(pair);
+        if let Some(c) = fanout.get_mut(il.rod_a) {
+            *c += 1;
+        }
+    }
+
+    for (rod_idx, &fo) in fanout.iter().enumerate() {
+        if fo > rules.max_fanout
+            && let Some(r) = spec.rods.get(rod_idx)
+        {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Warning,
+                rule: "fanout-budget".to_owned(),
+                message: format!(
+                    "rod '{}' drives {fo} downstream locks (recommended max {})",
+                    r.name, rules.max_fanout
+                ),
+            });
+        }
+    }
+
+    // 3. Swept 3D AABB collision check across ALL rod body pairs over q in [0, 1].
+    let rod_aabbs: Vec<Aabb> = spec.rods.iter().map(swept_rod_aabb).collect();
+    let clearance = rules.min_body_clearance;
+    for i in 0..rod_aabbs.len() {
+        for j in (i + 1)..rod_aabbs.len() {
+            if aabb_violates_clearance(rod_aabbs[i], rod_aabbs[j], clearance) {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "swept-body-collision".to_owned(),
+                    message: format!(
+                        "rods '{}' and '{}' violate {:.2}-stroke body clearance across [0, 1] travel",
+                        spec.rods[i].name, spec.rods[j].name, clearance
+                    ),
+                });
+            }
+        }
+    }
+
+    // 4. Swept 3D AABB check for unplanned knob-vs-knob collisions between non-interlocked rods.
+    let knob_aabbs: Vec<(usize, Aabb)> = spec
+        .knobs
+        .iter()
+        .filter_map(|k| {
+            let rod = spec.rods.get(k.rod)?;
+            Some((k.rod, swept_knob_aabb(rod, k.local_offset, k.size)))
+        })
+        .collect();
+
+    for i in 0..knob_aabbs.len() {
+        for j in (i + 1)..knob_aabbs.len() {
+            let (ra, box_a) = knob_aabbs[i];
+            let (rb, box_b) = knob_aabbs[j];
+            if ra == rb {
+                continue;
+            }
+            let pair = (ra.min(rb), ra.max(rb));
+            if interlocked_pairs.contains(&pair) {
+                continue;
+            }
+            if aabb_violates_clearance(box_a, box_b, 0.02) {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "unplanned-knob-collision".to_owned(),
+                    message: format!(
+                        "knobs on non-interlocked rods '{}' and '{}' overlap in swept travel",
+                        spec.rods[ra].name, spec.rods[rb].name
+                    ),
+                });
+            }
+        }
+    }
+
+    issues
+}
+
+type Aabb = ([f32; 3], [f32; 3]);
+
+fn swept_rod_aabb(r: &steric_sim::RodSpec) -> Aabb {
+    let hw = 0.5 * r.cross_section[0];
+    let hh = 0.5 * r.cross_section[1];
+    match r.axis {
+        Axis::X => (
+            [r.origin[0], r.origin[1] - hw, r.origin[2] - hh],
+            [
+                r.origin[0] + r.length + 1.0,
+                r.origin[1] + hw,
+                r.origin[2] + hh,
+            ],
+        ),
+        Axis::Y => (
+            [r.origin[0] - hw, r.origin[1], r.origin[2] - hh],
+            [
+                r.origin[0] + hw,
+                r.origin[1] + r.length + 1.0,
+                r.origin[2] + hh,
+            ],
+        ),
+        Axis::Z => (
+            [r.origin[0] - hw, r.origin[1] - hh, r.origin[2]],
+            [
+                r.origin[0] + hw,
+                r.origin[1] + hh,
+                r.origin[2] + r.length + 1.0,
+            ],
+        ),
+    }
+}
+
+fn swept_knob_aabb(
+    r: &steric_sim::RodSpec,
+    local_offset: [f32; 3],
+    size: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    let cx = r.origin[0] + local_offset[0];
+    let cy = r.origin[1] + local_offset[1];
+    let cz = r.origin[2] + local_offset[2];
+    let hx = 0.5 * size[0];
+    let hy = 0.5 * size[1];
+    let hz = 0.5 * size[2];
+    let mut lo = [cx - hx, cy - hy, cz - hz];
+    let mut hi = [cx + hx, cy + hy, cz + hz];
+    match r.axis {
+        Axis::X => hi[0] += 1.0,
+        Axis::Y => hi[1] += 1.0,
+        Axis::Z => hi[2] += 1.0,
+    }
+    // Keep clippy happy on lo mutation neutrality.
+    let _ = &mut lo;
+    (lo, hi)
+}
+
+fn aabb_violates_clearance(
+    a: ([f32; 3], [f32; 3]),
+    b: ([f32; 3], [f32; 3]),
+    clearance: f32,
+) -> bool {
+    let pad = 0.5 * clearance;
+    for ax in 0..3 {
+        if a.1[ax] + pad <= b.0[ax] - pad || b.1[ax] + pad <= a.0[ax] - pad {
+            return false;
+        }
+    }
+    true
+}

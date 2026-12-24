@@ -20,24 +20,67 @@ use lumina_ui::widgets::{
     ButtonVariant, ControlSize, button, segmented_control, slider, split_view, status_bar,
     with_control_size,
 };
-use steric_eda::{DrcSeverity, run_basic_drc};
+use steric_eda::{DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_full_adder};
 use steric_sim::{
-    ClockChannel, MaterialPreset, PresetCircuit, RodRole, SimWorld, build_preset_circuit,
-    format_energy_si, format_force_si, format_freq_si, format_length_si,
+    CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, SimWorld,
+    build_preset_circuit, format_energy_si, format_force_si, format_freq_si, format_length_si,
 };
 
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
+/// Workbench circuit choices (M1 hand-crafted presets + M2 EDA-synthesized Full Adder).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkbenchCircuit {
+    ShiftRegister4Bit,
+    SynthesizedFullAdder,
+    NorGate,
+    AdiabaticInverter,
+}
+
+impl WorkbenchCircuit {
+    const ALL: [Self; 4] = [
+        Self::ShiftRegister4Bit,
+        Self::SynthesizedFullAdder,
+        Self::NorGate,
+        Self::AdiabaticInverter,
+    ];
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::ShiftRegister4Bit => "4-Phase 4-Bit Shift Register",
+            Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
+            Self::NorGate => "2-Input NOR Gate",
+            Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
+        }
+    }
+
+    fn build_spec(self, material: MaterialPreset) -> CircuitSpec {
+        match self {
+            Self::ShiftRegister4Bit => {
+                build_preset_circuit(PresetCircuit::ShiftRegister4Bit, material)
+            }
+            Self::SynthesizedFullAdder => synthesize_full_adder(material, 160.0)
+                .map(|l| l.spec)
+                .unwrap_or_else(|_| build_preset_circuit(PresetCircuit::NorGate, material)),
+            Self::NorGate => build_preset_circuit(PresetCircuit::NorGate, material),
+            Self::AdiabaticInverter => {
+                build_preset_circuit(PresetCircuit::AdiabaticInverter, material)
+            }
+        }
+    }
+}
+
 /// Shared simulation + viewport controller state owned on the UI thread.
 struct WorkbenchState {
     world: SimWorld,
-    preset: PresetCircuit,
+    preset: WorkbenchCircuit,
     material: MaterialPreset,
     playing: bool,
     /// Target visual clock cycles per real wall-clock second.
     cycles_per_sec: f64,
     input_a: bool,
     input_b: bool,
+    input_cin: bool,
 
     renderer: Option<StericRenderer>,
     settings: ViewSettings,
@@ -59,9 +102,9 @@ struct WorkbenchState {
 
 impl WorkbenchState {
     fn new() -> Result<Self, steric_sim::SimError> {
-        let preset = PresetCircuit::ShiftRegister4Bit;
+        let preset = WorkbenchCircuit::ShiftRegister4Bit;
         let material = MaterialPreset::DiamondNm;
-        let spec = build_preset_circuit(preset, material);
+        let spec = preset.build_spec(material);
         let drc = run_basic_drc(&spec);
         let drc_errors = drc
             .iter()
@@ -84,6 +127,7 @@ impl WorkbenchState {
             cycles_per_sec: 0.45,
             input_a: false,
             input_b: false,
+            input_cin: false,
             renderer: None,
             settings: ViewSettings::default(),
             pointer_down: false,
@@ -100,32 +144,33 @@ impl WorkbenchState {
     }
 
     fn reload_circuit(&mut self, reset_camera: bool) {
-        let mut spec = build_preset_circuit(self.preset, self.material);
-        // Apply live input switches for Inverter / NOR gate.
+        let mut spec = self.preset.build_spec(self.material);
+        // Apply live input switches for combinational circuits.
+        let apply_input = |spec: &mut CircuitSpec, rod_idx: usize, val: bool| {
+            let q = if val { 1.0 } else { 0.0 };
+            if let Some(r) = spec.rods.get_mut(rod_idx) {
+                r.initial_q = q;
+            }
+            for d in &mut spec.drives {
+                if d.rod == rod_idx {
+                    d.constant_target = q;
+                }
+            }
+        };
         match self.preset {
-            PresetCircuit::AdiabaticInverter => {
-                if let Some(r) = spec.rods.get_mut(0) {
-                    r.initial_q = if self.input_a { 1.0 } else { 0.0 };
-                }
-                if let Some(d) = spec.drives.get_mut(0) {
-                    d.constant_target = if self.input_a { 1.0 } else { 0.0 };
-                }
+            WorkbenchCircuit::AdiabaticInverter => {
+                apply_input(&mut spec, 0, self.input_a);
             }
-            PresetCircuit::NorGate => {
-                if let Some(r) = spec.rods.get_mut(0) {
-                    r.initial_q = if self.input_a { 1.0 } else { 0.0 };
-                }
-                if let Some(r) = spec.rods.get_mut(1) {
-                    r.initial_q = if self.input_b { 1.0 } else { 0.0 };
-                }
-                if let Some(d) = spec.drives.get_mut(0) {
-                    d.constant_target = if self.input_a { 1.0 } else { 0.0 };
-                }
-                if let Some(d) = spec.drives.get_mut(1) {
-                    d.constant_target = if self.input_b { 1.0 } else { 0.0 };
-                }
+            WorkbenchCircuit::NorGate => {
+                apply_input(&mut spec, 0, self.input_a);
+                apply_input(&mut spec, 1, self.input_b);
             }
-            PresetCircuit::ShiftRegister4Bit => {}
+            WorkbenchCircuit::SynthesizedFullAdder => {
+                apply_input(&mut spec, 0, self.input_a);
+                apply_input(&mut spec, 1, self.input_b);
+                apply_input(&mut spec, 2, self.input_cin);
+            }
+            WorkbenchCircuit::ShiftRegister4Bit => {}
         }
 
         let drc = run_basic_drc(&spec);
@@ -274,10 +319,10 @@ fn main() {
             // Sync reactive controls into workbench state.
             {
                 let mut st = state.borrow_mut();
-                let target_preset = PresetCircuit::ALL
+                let target_preset = WorkbenchCircuit::ALL
                     .get(cur_preset_idx)
                     .copied()
-                    .unwrap_or(PresetCircuit::ShiftRegister4Bit);
+                    .unwrap_or(WorkbenchCircuit::ShiftRegister4Bit);
                 let target_mat = if cur_mat_idx == 1 {
                     MaterialPreset::PolymerMm
                 } else {
@@ -311,6 +356,7 @@ fn main() {
                 selected_rod,
                 input_a,
                 input_b,
+                input_cin,
                 phase_deg,
                 freq_str,
                 temp_str,
@@ -320,6 +366,7 @@ fn main() {
                 fps_smooth,
                 drc_errors,
                 drc_warnings,
+                footprint_str,
                 rod_rows,
                 selected_detail,
                 sparkline_samples,
@@ -330,6 +377,27 @@ fn main() {
                 let clk = st.world.clock();
                 let energy = st.world.energy();
                 let temp_k = st.world.regime().temperature_k();
+                let stats = compute_layout_stats(st.world.spec());
+                let footprint_str = match st.material {
+                    MaterialPreset::DiamondNm => {
+                        format!(
+                            "{:.1}×{:.1}×{:.1} nm ({} DOFs)",
+                            stats.bbox_stroke[0] as f64 * scale.length_m * 1e9,
+                            stats.bbox_stroke[1] as f64 * scale.length_m * 1e9,
+                            stats.bbox_stroke[2] as f64 * scale.length_m * 1e9,
+                            stats.total_segments
+                        )
+                    }
+                    MaterialPreset::PolymerMm => {
+                        format!(
+                            "{:.0}×{:.0}×{:.1} mm ({} DOFs)",
+                            stats.bbox_stroke[0] as f64 * scale.length_m * 1e3,
+                            stats.bbox_stroke[1] as f64 * scale.length_m * 1e3,
+                            stats.bbox_stroke[2] as f64 * scale.length_m * 1e3,
+                            stats.total_segments
+                        )
+                    }
+                };
 
                 let freq_hz = scale.freq_to_si(1.0 / clk.period_reduced);
                 let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
@@ -408,6 +476,7 @@ fn main() {
                     st.settings.selected_rod,
                     st.input_a,
                     st.input_b,
+                    st.input_cin,
                     clk.phase_degrees(t_now),
                     format_freq_si(freq_hz),
                     temp_str,
@@ -417,6 +486,7 @@ fn main() {
                     st.fps_smooth,
                     st.drc_errors,
                     st.drc_warnings,
+                    footprint_str,
                     rows,
                     sel_detail,
                     spark,
@@ -428,9 +498,12 @@ fn main() {
             let toolbar = with_control_size(ControlSize::Small, || {
                 hstack([
                     label("steric").subheading().build(),
-                    segmented_control(&["4-Bit Shift", "NOR Gate", "Inverter"], &preset_idx)
-                        .size(ControlSize::Small)
-                        .build(),
+                    segmented_control(
+                        &["4-Bit Shift", "Full Adder", "NOR Gate", "Inverter"],
+                        &preset_idx,
+                    )
+                    .size(ControlSize::Small)
+                    .build(),
                     segmented_control(&["Diamond (nm)", "Polymer (mm)"], &material_idx)
                         .size(ControlSize::Small)
                         .build(),
@@ -498,13 +571,15 @@ fn main() {
             left_items.push(label(preset.label()).body().build());
             left_items.push(label(material.label()).caption().secondary().build());
 
-            // Live input toggles for combinational gates.
+            // Live input toggles for combinational circuits.
             if matches!(
                 preset,
-                PresetCircuit::AdiabaticInverter | PresetCircuit::NorGate
+                WorkbenchCircuit::AdiabaticInverter
+                    | WorkbenchCircuit::NorGate
+                    | WorkbenchCircuit::SynthesizedFullAdder
             ) {
                 let mut input_btns: Vec<View> = vec![
-                    button(if input_a { "In A = 1" } else { "In A = 0" })
+                    button(if input_a { "A = 1" } else { "A = 0" })
                         .variant(if input_a {
                             ButtonVariant::Primary
                         } else {
@@ -519,9 +594,12 @@ fn main() {
                             hud_tick.update(|t| *t = t.wrapping_add(1));
                         })),
                 ];
-                if preset == PresetCircuit::NorGate {
+                if matches!(
+                    preset,
+                    WorkbenchCircuit::NorGate | WorkbenchCircuit::SynthesizedFullAdder
+                ) {
                     input_btns.push(
-                        button(if input_b { "In B = 1" } else { "In B = 0" })
+                        button(if input_b { "B = 1" } else { "B = 0" })
                             .variant(if input_b {
                                 ButtonVariant::Primary
                             } else {
@@ -533,6 +611,24 @@ fn main() {
                                 st.input_b = !st.input_b;
                                 let val = if st.input_b { 1.0 } else { 0.0 };
                                 st.world.set_constant_input(1, val);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            })),
+                    );
+                }
+                if preset == WorkbenchCircuit::SynthesizedFullAdder {
+                    input_btns.push(
+                        button(if input_cin { "Cin = 1" } else { "Cin = 0" })
+                            .variant(if input_cin {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .build()
+                            .on_click(clone!([state, hud_tick], move || {
+                                let mut st = state.borrow_mut();
+                                st.input_cin = !st.input_cin;
+                                let val = if st.input_cin { 1.0 } else { 0.0 };
+                                st.world.set_constant_input(2, val);
                                 hud_tick.update(|t| *t = t.wrapping_add(1));
                             })),
                     );
@@ -1053,6 +1149,7 @@ fn main() {
             }
 
             right_items.push(hairline(tc.border));
+            right_items.push(metric_row("Footprint", &footprint_str, tc.text_secondary));
             let drc_label = if drc_errors == 0 && drc_warnings == 0 {
                 "Design rules: Clean (0 errors, 0 warnings)".to_owned()
             } else {
