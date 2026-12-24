@@ -129,10 +129,16 @@ pub struct TraceFrame {
     pub phase_deg: f64,
     /// Per-rod mean displacement `q` in stroke units.
     pub rod_q: Vec<f32>,
+    /// Per-rod mean velocity `v` in reduced `L0 / T0`.
+    pub rod_v: Vec<f32>,
     /// Per-rod peak steric contact force in reduced units.
     pub rod_steric_force: Vec<f32>,
+    /// Per-rod peak axial strain in stroke units.
+    pub rod_axial_strain: Vec<f32>,
     /// Per-rod instantaneous dissipation rate in reduced `E0 / T0`.
     pub rod_diss_rate: Vec<f32>,
+    /// Active steric contacts at this instant (replayed in 3D when scrubbing).
+    pub contacts: Vec<ActiveContact>,
     /// Energy snapshot at this frame.
     pub energy: EnergyTelemetry,
 }
@@ -900,13 +906,17 @@ impl SimWorld {
         }
         let rod_count = self.rods.len();
         let mut rod_q = Vec::with_capacity(rod_count);
+        let mut rod_v = Vec::with_capacity(rod_count);
         let mut rod_steric_force = Vec::with_capacity(rod_count);
+        let mut rod_axial_strain = Vec::with_capacity(rod_count);
         let mut rod_diss_rate = Vec::with_capacity(rod_count);
 
         for r in 0..rod_count {
             if let Some(snap) = self.rod_snapshot(r) {
                 rod_q.push(snap.q as f32);
+                rod_v.push(snap.v as f32);
                 rod_steric_force.push(snap.steric_force as f32);
+                rod_axial_strain.push(snap.axial_strain as f32);
                 rod_diss_rate.push(snap.dissipation_rate as f32);
             }
         }
@@ -918,8 +928,11 @@ impl SimWorld {
             time_reduced: self.time,
             phase_deg: self.clock.phase_degrees(self.time),
             rod_q,
+            rod_v,
             rod_steric_force,
+            rod_axial_strain,
             rod_diss_rate,
+            contacts: self.active_contacts.clone(),
             energy: self.energy,
         });
     }

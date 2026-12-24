@@ -1,10 +1,12 @@
 //! `steric-app`: Interactive 3D CAD workbench for nanomechanical & macro rod logic.
 
 mod camera;
+mod drawer;
 mod mesh;
 mod renderer;
 
 use std::cell::RefCell;
+use std::fs;
 use std::rc::Rc;
 use std::time::Instant;
 
@@ -22,10 +24,13 @@ use lumina_ui::widgets::{
 };
 use steric_eda::{DrcSeverity, compute_layout_stats, run_basic_drc, synthesize_full_adder};
 use steric_sim::{
-    CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, SimWorld,
-    build_preset_circuit, format_energy_si, format_force_si, format_freq_si, format_length_si,
+    AdiabaticPoint, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
+    SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, build_preset_circuit,
+    format_energy_si, format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep,
+    run_thermal_sweep, thermal_sweep_to_csv,
 };
 
+use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
 /// Workbench circuit choices (M1 hand-crafted presets + M2 EDA-synthesized Full Adder).
@@ -98,6 +103,12 @@ struct WorkbenchState {
     fps_smooth: f32,
     drc_errors: usize,
     drc_warnings: usize,
+
+    // Timeline scrubbing & cached sweep curves.
+    scrub_index: Option<usize>,
+    last_slider_frac: f32,
+    adiabatic_points: Vec<AdiabaticPoint>,
+    thermal_points: Vec<ThermalPoint>,
 }
 
 impl WorkbenchState {
@@ -116,7 +127,9 @@ impl WorkbenchState {
             .count();
 
         let mut world = SimWorld::new(spec, 2026)?;
-        world.set_trace_recording(180, 120);
+        let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
+        let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
+        world.set_trace_recording(360, stride);
 
         let now = Instant::now();
         Ok(Self {
@@ -140,6 +153,10 @@ impl WorkbenchState {
             fps_smooth: 60.0,
             drc_errors,
             drc_warnings,
+            scrub_index: None,
+            last_slider_frac: 1.0,
+            adiabatic_points: Vec::new(),
+            thermal_points: Vec::new(),
         })
     }
 
@@ -190,8 +207,12 @@ impl WorkbenchState {
         if let Ok(mut world) = SimWorld::new(spec, 2026) {
             let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
             let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
-            world.set_trace_recording(200, stride);
+            world.set_trace_recording(360, stride);
             self.world = world;
+            self.scrub_index = None;
+            self.last_slider_frac = 1.0;
+            self.adiabatic_points.clear();
+            self.thermal_points.clear();
             self.settings.selected_rod = if self.world.spec().rods.is_empty() {
                 None
             } else {
@@ -200,7 +221,14 @@ impl WorkbenchState {
         }
     }
 
+    fn current_scrub_frame(&self) -> Option<&TraceFrame> {
+        let idx = self.scrub_index?;
+        let trace = self.world.trace();
+        trace.get(idx).or_else(|| trace.back())
+    }
+
     fn step_phase_degrees(&mut self, degrees: f64) {
+        self.scrub_index = None;
         let dt_target = self.world.clock().period_reduced * (degrees / 360.0);
         let steps = (dt_target / self.world.dt_reduced()).round().max(1.0) as u64;
         self.world.step_n(steps);
@@ -213,16 +241,27 @@ impl WorkbenchState {
         let inst_fps = (1.0 / wall_dt) as f32;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
 
-        if self.playing {
+        if self.playing && self.scrub_index.is_none() {
             let period = self.world.clock().period_reduced;
             let sim_dt_budget = wall_dt * self.cycles_per_sec * period;
             let steps = ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2500);
             self.world.step_n(steps);
         }
 
+        let scrub = self
+            .scrub_index
+            .and_then(|idx| {
+                self.world
+                    .trace()
+                    .get(idx)
+                    .or_else(|| self.world.trace().back())
+            })
+            .cloned();
+        let settings = self.settings;
+        let world = &self.world;
         self.renderer
             .as_mut()
-            .map(|r| r.render_frame(&self.world, self.settings))
+            .map(|r| r.render_frame(world, scrub.as_ref(), settings))
     }
 }
 
@@ -247,6 +286,10 @@ fn main() {
     let guide_alpha = Signal::new(0.22_f32);
     let left_split = Signal::new(0.20_f32);
     let right_split = Signal::new(0.75_f32);
+    let drawer_open = Signal::new(true);
+    let drawer_tab = Signal::new(0_usize);
+    let drawer_split = Signal::new(0.71_f32);
+    let scrub_frac = Signal::new(1.0_f32);
     let status_text = Signal::new(
         "Drag to orbit · Shift+drag to pan · Scroll to zoom · Click any rod to inspect · Space: Play/Pause · R: Reset view"
             .to_owned(),
@@ -315,6 +358,9 @@ fn main() {
             let cur_speed_idx = speed_idx.get();
             let cur_slice_z = slice_z.get();
             let cur_guide_alpha = guide_alpha.get();
+            let is_drawer_open = drawer_open.get();
+            let _cur_drawer_tab = drawer_tab.get();
+            let cur_scrub_frac = scrub_frac.get();
 
             // Sync reactive controls into workbench state.
             {
@@ -333,6 +379,23 @@ fn main() {
                     st.preset = target_preset;
                     st.material = target_mat;
                     st.reload_circuit(reset_cam);
+                    scrub_frac.set(1.0);
+                }
+                // Detect user dragging the timeline scrubber slider.
+                if (cur_scrub_frac - st.last_slider_frac).abs() > 1.0e-4 {
+                    st.last_slider_frac = cur_scrub_frac;
+                    let len = st.world.trace().len();
+                    if len > 1 {
+                        let idx = ((cur_scrub_frac.clamp(0.0, 1.0) * ((len - 1) as f32)).round()
+                            as usize)
+                            .min(len - 1);
+                        if cur_scrub_frac >= 0.999 && st.scrub_index.is_none() {
+                            // Still at live tail.
+                        } else {
+                            st.playing = false;
+                            st.scrub_index = Some(idx);
+                        }
+                    }
                 }
                 st.settings.color_mode = ColorMode::from_index(cur_color_idx);
                 st.settings.slice_z = cur_slice_z;
@@ -371,11 +434,13 @@ fn main() {
                 selected_detail,
                 sparkline_samples,
                 phase_bars,
+                drawer_data,
             ) = {
                 let st = state.borrow();
                 let scale = st.world.scale();
                 let clk = st.world.clock();
-                let energy = st.world.energy();
+                let scrub = st.current_scrub_frame();
+                let energy = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
                 let temp_k = st.world.regime().temperature_k();
                 let stats = compute_layout_stats(st.world.spec());
                 let footprint_str = match st.material {
@@ -422,16 +487,46 @@ fn main() {
                 };
                 let residual_str = format!("{:+.2e}", energy.first_law_residual());
 
+                let snap_for_rod = |idx: usize| -> Option<RodSnapshot> {
+                    if let Some(tf) = scrub {
+                        let q = f64::from(tf.rod_q.get(idx).copied().unwrap_or(0.0));
+                        let v = f64::from(tf.rod_v.get(idx).copied().unwrap_or(0.0));
+                        let axial_strain =
+                            f64::from(tf.rod_axial_strain.get(idx).copied().unwrap_or(0.0));
+                        let steric_force =
+                            f64::from(tf.rod_steric_force.get(idx).copied().unwrap_or(0.0));
+                        let dissipation_rate =
+                            f64::from(tf.rod_diss_rate.get(idx).copied().unwrap_or(0.0));
+                        let logic_level = if q < 0.25 {
+                            Some(false)
+                        } else if q > 0.75 {
+                            Some(true)
+                        } else {
+                            None
+                        };
+                        Some(RodSnapshot {
+                            q,
+                            v,
+                            axial_strain,
+                            steric_force,
+                            dissipation_rate,
+                            logic_level,
+                        })
+                    } else {
+                        st.world.rod_snapshot(idx)
+                    }
+                };
+
                 let mut rows = Vec::with_capacity(st.world.spec().rods.len());
                 for (idx, r) in st.world.spec().rods.iter().enumerate() {
-                    if let Some(snap) = st.world.rod_snapshot(idx) {
+                    if let Some(snap) = snap_for_rod(idx) {
                         rows.push((idx, r.name.clone(), r.role, r.phase, snap));
                     }
                 }
 
                 let sel_detail = st.settings.selected_rod.and_then(|idx| {
                     let r = st.world.spec().rods.get(idx)?;
-                    let snap = st.world.rod_snapshot(idx)?;
+                    let snap = snap_for_rod(idx)?;
                     Some((
                         idx,
                         r.name.clone(),
@@ -450,11 +545,16 @@ fn main() {
                     ))
                 });
 
+                let trace = st.world.trace();
+                let trace_len = trace.len();
+                let playhead_idx = st
+                    .scrub_index
+                    .unwrap_or_else(|| trace_len.saturating_sub(1));
+
                 let mut spark = Vec::new();
                 if let Some(sel) = st.settings.selected_rod {
-                    let trace = st.world.trace();
-                    let take = trace.len().min(48);
-                    let start = trace.len().saturating_sub(take);
+                    let take = trace_len.min(48);
+                    let start = trace_len.saturating_sub(take);
                     for frame in trace.iter().skip(start) {
                         if let Some(&qv) = frame.rod_q.get(sel) {
                             spark.push(qv.clamp(0.0, 1.15));
@@ -462,12 +562,70 @@ fn main() {
                     }
                 }
 
-                let t_now = st.world.time_reduced();
+                // Subsample up to 72 clickable bars across the full trace ring buffer.
+                let sel_rod_idx = st.settings.selected_rod.unwrap_or(0);
+                let sel_rod_name = st
+                    .world
+                    .spec()
+                    .rods
+                    .get(sel_rod_idx)
+                    .map_or_else(|| "none".to_owned(), |r| r.name.clone());
+                let max_bars = 72usize;
+                let mut ribbon = Vec::with_capacity(trace_len.min(max_bars));
+                if trace_len > 0 {
+                    let bar_count = trace_len.min(max_bars);
+                    for b in 0..bar_count {
+                        let idx = if bar_count <= 1 {
+                            0
+                        } else {
+                            (b * (trace_len - 1)) / (bar_count - 1)
+                        };
+                        if let Some(f) = trace.get(idx) {
+                            let qv = f.rod_q.get(sel_rod_idx).copied().unwrap_or(0.0);
+                            let next_idx = if b + 1 < bar_count {
+                                ((b + 1) * (trace_len - 1)) / (bar_count - 1)
+                            } else {
+                                trace_len
+                            };
+                            let is_playhead =
+                                playhead_idx >= idx && playhead_idx < next_idx.max(idx + 1);
+                            ribbon.push(RibbonSample {
+                                trace_idx: idx,
+                                q: qv,
+                                has_contact: !f.contacts.is_empty(),
+                                is_playhead,
+                            });
+                        }
+                    }
+                }
+
+                let t_now = scrub.map_or_else(|| st.world.time_reduced(), |tf| tf.time_reduced);
+                let active_contacts =
+                    scrub.map_or_else(|| st.world.active_contacts().len(), |tf| tf.contacts.len());
+                let active_time_str = match st.material {
+                    MaterialPreset::DiamondNm => {
+                        format!("{:.2} ps", scale.time_to_si(t_now) * 1e12)
+                    }
+                    MaterialPreset::PolymerMm => format!("{:.2} ms", scale.time_to_si(t_now) * 1e3),
+                };
                 let mut bars = Vec::with_capacity(clk.num_phases());
                 for p in 0..clk.num_phases() {
                     let val = clk.value(p, ClockChannel::Main, t_now);
                     bars.push((p, val as f32));
                 }
+
+                let drawer_data = DrawerData {
+                    trace_len,
+                    scrub_index: st.scrub_index,
+                    active_phase_deg: clk.phase_degrees(t_now),
+                    active_time_str,
+                    active_contacts,
+                    selected_rod_name: sel_rod_name,
+                    material: st.material,
+                    ribbon,
+                    adiabatic_points: st.adiabatic_points.clone(),
+                    thermal_points: st.thermal_points.clone(),
+                };
 
                 (
                     st.playing,
@@ -482,7 +640,7 @@ fn main() {
                     temp_str,
                     diss_str,
                     residual_str,
-                    st.world.active_contacts().len(),
+                    active_contacts,
                     st.fps_smooth,
                     st.drc_errors,
                     st.drc_warnings,
@@ -491,6 +649,7 @@ fn main() {
                     sel_detail,
                     spark,
                     bars,
+                    drawer_data,
                 )
             };
 
@@ -510,25 +669,38 @@ fn main() {
                     button(if playing { "Pause" } else { "Play" })
                         .variant(ButtonVariant::Primary)
                         .build()
-                        .on_click(clone!([state, hud_tick], move || {
+                        .on_click(clone!([state, scrub_frac, hud_tick], move || {
                             let mut st = state.borrow_mut();
-                            st.playing = !st.playing;
+                            if st.scrub_index.is_some() {
+                                st.scrub_index = None;
+                                st.last_slider_frac = 1.0;
+                                st.playing = true;
+                                drop(st);
+                                scrub_frac.set(1.0);
+                            } else {
+                                st.playing = !st.playing;
+                            }
                             hud_tick.update(|t| *t = t.wrapping_add(1));
                         })),
                     button("+5°")
                         .variant(ButtonVariant::Secondary)
                         .build()
-                        .on_click(clone!([state, hud_tick], move || {
-                            let mut st = state.borrow_mut();
-                            st.playing = false;
-                            st.step_phase_degrees(5.0);
+                        .on_click(clone!([state, scrub_frac, hud_tick], move || {
+                            {
+                                let mut st = state.borrow_mut();
+                                st.playing = false;
+                                st.step_phase_degrees(5.0);
+                                st.last_slider_frac = 1.0;
+                            }
+                            scrub_frac.set(1.0);
                             hud_tick.update(|t| *t = t.wrapping_add(1));
                         })),
                     button("Reset")
                         .variant(ButtonVariant::Secondary)
                         .build()
-                        .on_click(clone!([state, hud_tick], move || {
+                        .on_click(clone!([state, scrub_frac, hud_tick], move || {
                             state.borrow_mut().reload_circuit(false);
+                            scrub_frac.set(1.0);
                             hud_tick.update(|t| *t = t.wrapping_add(1));
                         })),
                     segmented_control(&["Slow", "1×", "Fast"], &speed_idx)
@@ -538,6 +710,20 @@ fn main() {
                         .size(ControlSize::Small)
                         .build(),
                     spacer().into(),
+                    button(if is_drawer_open {
+                        "Drawer"
+                    } else {
+                        "Drawer ▴"
+                    })
+                    .variant(if is_drawer_open {
+                        ButtonVariant::Secondary
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .build()
+                    .on_click(clone!([drawer_open], move || {
+                        drawer_open.set(!drawer_open.get());
+                    })),
                     button(if is_dark { "Light" } else { "Dark" })
                         .variant(ButtonVariant::Ghost)
                         .build()
@@ -882,9 +1068,16 @@ fn main() {
                                     let u = e.local_x / e.view_width;
                                     let v = e.local_y / e.view_height;
                                     let settings = st.settings;
+                                    let scrub_clone = st.current_scrub_frame().cloned();
                                     let st_ref = &mut *st;
                                     let picked = if let Some(r) = st_ref.renderer.as_mut() {
-                                        r.pick_rod_at_uv(&st_ref.world, settings, u, v)
+                                        r.pick_rod_at_uv(
+                                            &st_ref.world,
+                                            scrub_clone.as_ref(),
+                                            settings,
+                                            u,
+                                            v,
+                                        )
                                     } else {
                                         None
                                     };
@@ -1189,6 +1382,172 @@ fn main() {
                 .with_style(|s| s.flex_grow(1.0))
                 .fill_width();
 
+            let workspace_body = if is_drawer_open {
+                let drawer_view = build_drawer(
+                    drawer_data,
+                    &drawer_tab,
+                    &scrub_frac,
+                    DrawerActions {
+                        on_step_frame: Box::new(clone!(
+                            [state, scrub_frac, hud_tick],
+                            move |delta: isize| {
+                                let new_frac = {
+                                    let mut st = state.borrow_mut();
+                                    let len = st.world.trace().len();
+                                    if len == 0 {
+                                        return;
+                                    }
+                                    let cur = st.scrub_index.unwrap_or(len - 1) as isize;
+                                    let next = (cur + delta).clamp(0, (len - 1) as isize) as usize;
+                                    st.playing = false;
+                                    st.scrub_index = Some(next);
+                                    let f = if len <= 1 {
+                                        1.0
+                                    } else {
+                                        (next as f32) / ((len - 1) as f32)
+                                    };
+                                    st.last_slider_frac = f;
+                                    f
+                                };
+                                scrub_frac.set(new_frac);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        )),
+                        on_jump_frame: Box::new(clone!(
+                            [state, scrub_frac, hud_tick],
+                            move |target_idx: usize| {
+                                let new_frac = {
+                                    let mut st = state.borrow_mut();
+                                    let len = st.world.trace().len();
+                                    if len == 0 {
+                                        return;
+                                    }
+                                    let idx = target_idx.min(len - 1);
+                                    st.playing = false;
+                                    st.scrub_index = Some(idx);
+                                    let f = if len <= 1 {
+                                        1.0
+                                    } else {
+                                        (idx as f32) / ((len - 1) as f32)
+                                    };
+                                    st.last_slider_frac = f;
+                                    f
+                                };
+                                scrub_frac.set(new_frac);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        )),
+                        on_return_live: Box::new(clone!(
+                            [state, scrub_frac, hud_tick],
+                            move || {
+                                {
+                                    let mut st = state.borrow_mut();
+                                    st.scrub_index = None;
+                                    st.last_slider_frac = 1.0;
+                                    st.playing = true;
+                                }
+                                scrub_frac.set(1.0);
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        )),
+                        on_run_adiabatic: Box::new(clone!(
+                            [state, status_text, hud_tick],
+                            move || {
+                                let (spec, base_p) = {
+                                    let st = state.borrow();
+                                    (st.world.spec().clone(), st.world.clock().period_reduced)
+                                };
+                                let periods = [
+                                    (base_p * 0.25).max(16.0),
+                                    (base_p * 0.5).max(24.0),
+                                    base_p,
+                                    base_p * 2.0,
+                                    base_p * 4.0,
+                                    base_p * 8.0,
+                                ];
+                                match run_adiabatic_sweep(&spec, &periods) {
+                                    Ok(pts) => {
+                                        let min_kt = pts
+                                            .iter()
+                                            .map(|p| p.dissipation_kt_300k)
+                                            .fold(f64::INFINITY, f64::min);
+                                        state.borrow_mut().adiabatic_points = pts;
+                                        status_text.set(format!(
+                                            "Adiabatic sweep complete (min Q = {min_kt:.3} kT/op)"
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        status_text.set(format!("Adiabatic sweep failed: {err}"));
+                                    }
+                                }
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        )),
+                        on_export_adiabatic: Box::new(clone!([state, status_text], move || {
+                            let pts = state.borrow().adiabatic_points.clone();
+                            if pts.is_empty() {
+                                return;
+                            }
+                            let csv = adiabatic_sweep_to_csv(&pts);
+                            let path = std::env::temp_dir().join("steric_adiabatic_sweep.csv");
+                            match fs::write(&path, csv) {
+                                Ok(()) => {
+                                    status_text.set(format!("Exported CSV to {}", path.display()))
+                                }
+                                Err(err) => status_text.set(format!("CSV export failed: {err}")),
+                            }
+                        })),
+                        on_run_thermal: Box::new(clone!(
+                            [state, status_text, hud_tick],
+                            move || {
+                                let spec = state.borrow().world.spec().clone();
+                                let temps = [100.0, 300.0, 600.0, 1200.0, 2400.0];
+                                match run_thermal_sweep(&spec, &temps, 2026) {
+                                    Ok(pts) => {
+                                        state.borrow_mut().thermal_points = pts;
+                                        status_text
+                                            .set("Thermal jitter / BER sweep complete".to_owned());
+                                    }
+                                    Err(err) => {
+                                        status_text.set(format!("Thermal sweep failed: {err}"));
+                                    }
+                                }
+                                hud_tick.update(|t| *t = t.wrapping_add(1));
+                            }
+                        )),
+                        on_export_thermal: Box::new(clone!([state, status_text], move || {
+                            let pts = state.borrow().thermal_points.clone();
+                            if pts.is_empty() {
+                                return;
+                            }
+                            let csv = thermal_sweep_to_csv(&pts);
+                            let path = std::env::temp_dir().join("steric_thermal_sweep.csv");
+                            match fs::write(&path, csv) {
+                                Ok(()) => {
+                                    status_text.set(format!("Exported CSV to {}", path.display()))
+                                }
+                                Err(err) => status_text.set(format!("CSV export failed: {err}")),
+                            }
+                        })),
+                        on_close: Box::new(clone!([drawer_open], move || {
+                            drawer_open.set(false);
+                        })),
+                    },
+                );
+
+                split_view(main_area, drawer_view)
+                    .key("steric-drawer-split")
+                    .vertical()
+                    .ratio(&drawer_split)
+                    .min_size(140.0)
+                    .divider_width(1.0)
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0))
+                    .fill_width()
+            } else {
+                main_area
+            };
+
             let footer = status_bar()
                 .left(vec![label(status_text.get()).caption().secondary().build()])
                 .right(vec![
@@ -1201,7 +1560,7 @@ fn main() {
                 ])
                 .build();
 
-            vstack([toolbar, main_area, footer])
+            vstack([toolbar, workspace_body, footer])
                 .build()
                 .with_style(|s| s.background(tc.background))
                 .fill_width()

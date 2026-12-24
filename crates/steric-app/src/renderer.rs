@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use steric_sim::{Axis, CircuitSpec, RodRole, SimWorld};
+use steric_sim::{Axis, CircuitSpec, RodRole, SimWorld, TraceFrame};
 
 use crate::camera::{OrbitCamera, circuit_bounds};
 use crate::mesh::{MeshData, MeshVertex, build_chamfered_box, build_octahedron};
@@ -649,17 +649,33 @@ impl StericRenderer {
             upload_instances(&self.device, &self.queue, "steric_guides", &guides);
     }
 
-    fn upload_dynamic_state(&mut self, world: &SimWorld, settings: ViewSettings) {
+    fn upload_dynamic_state(
+        &mut self,
+        world: &SimWorld,
+        scrub_frame: Option<&TraceFrame>,
+        settings: ViewSettings,
+    ) {
         let rod_count = world.spec().rods.len();
         let mut states = Vec::with_capacity(rod_count);
-        for i in 0..rod_count {
-            if let Some(snap) = world.rod_snapshot(i) {
+        if let Some(tf) = scrub_frame {
+            for i in 0..rod_count {
                 states.push(RodGpuState {
-                    q: snap.q as f32,
-                    steric_force: snap.steric_force as f32,
-                    diss_rate: snap.dissipation_rate.abs() as f32,
+                    q: tf.rod_q.get(i).copied().unwrap_or(0.0),
+                    steric_force: tf.rod_steric_force.get(i).copied().unwrap_or(0.0),
+                    diss_rate: tf.rod_diss_rate.get(i).copied().unwrap_or(0.0).abs(),
                     _pad: 0.0,
                 });
+            }
+        } else {
+            for i in 0..rod_count {
+                if let Some(snap) = world.rod_snapshot(i) {
+                    states.push(RodGpuState {
+                        q: snap.q as f32,
+                        steric_force: snap.steric_force as f32,
+                        diss_rate: snap.dissipation_rate.abs() as f32,
+                        _pad: 0.0,
+                    });
+                }
             }
         }
         if !states.is_empty() {
@@ -667,8 +683,9 @@ impl StericRenderer {
                 .write_buffer(&self.rod_state_buf, 0, bytemuck::cast_slice(&states));
         }
 
-        // Dynamic active steric contact glyphs.
-        let contacts = world.active_contacts();
+        // Dynamic active steric contact glyphs (live or scrubbed historical frame).
+        let contacts =
+            scrub_frame.map_or_else(|| world.active_contacts(), |tf| tf.contacts.as_slice());
         let mut glyph_insts = Vec::with_capacity(contacts.len());
         for c in contacts {
             let s = (0.28 + (c.force_magnitude as f32 * 0.015).min(0.28)).clamp(0.26, 0.56);
@@ -729,14 +746,15 @@ impl StericRenderer {
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Renders one 3D frame into `self.color_view` and returns the command buffer for `lumina-ui`.
+    /// Renders one 3D frame (live or scrubbed historical trace) into `self.color_view`.
     #[must_use]
     pub fn render_frame(
         &mut self,
         world: &SimWorld,
+        scrub_frame: Option<&TraceFrame>,
         settings: ViewSettings,
     ) -> wgpu::CommandBuffer {
-        self.upload_dynamic_state(world, settings);
+        self.upload_dynamic_state(world, scrub_frame, settings);
 
         let bg = if settings.is_dark {
             wgpu::Color {
@@ -818,6 +836,7 @@ impl StericRenderer {
     pub fn pick_rod_at_uv(
         &mut self,
         world: &SimWorld,
+        scrub_frame: Option<&TraceFrame>,
         settings: ViewSettings,
         u: f32,
         v: f32,
@@ -828,7 +847,7 @@ impl StericRenderer {
         let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
         let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
 
-        self.upload_dynamic_state(world, settings);
+        self.upload_dynamic_state(world, scrub_frame, settings);
 
         let mut encoder = self
             .device
