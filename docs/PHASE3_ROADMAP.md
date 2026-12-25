@@ -1,0 +1,74 @@
+# `steric` — Phase 3 Roadmap (Programmable Mechanical Silicon)
+
+> **Status:** Active — Starting **P3-A** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
+> **Baseline:** `steric` ships a LAMMPS AIREBO–calibrated reduced-order BAOAB + Coulomb engine (`steric-sim`) with coupled $Q = 10^6$ resonant flywheels, entropy-scrub checkpoints, and a `198.7 M rod-steps/s` WGSL zero-scatter CSR GPU compute backend (`100k+` rods); a full reversible mechanical EDA pipeline (`steric-eda`) spanning Verilog RTL, Yosys, RevLib `.real`, Pendulum ASM, autonomous 8-phase streaming `rev_risc4` (single & TMR), parameterized 2-Tier 3D Mirror mechanical SRAM (`rev_sram(words, bits)` up to 1 Kbit), and `rev_risc16_soc`; and a native + `wasm32` WebGPU 3D CAD workbench (`steric-app`) with animated 3D flywheels/camshafts and zero-copy GPU compute rendering.
+
+---
+
+## Execution Order
+
+```text
+P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live GPU Telemetry)
+  ├─► P3-B (Unified 8-Phase Streaming Programmable Computer + Live Steric-Coupled rev_sram Bus)
+  ├─► P3-C (Printable Hand-Crank "Desktop Fab" Kit + Real PolymerMm Bench Calibration)
+  └─► P3-D (PDK-2 Silicon MEMS Flexure Regime ~1 um + Polished Browser WebGPU Showcase)
+```
+
+---
+
+## P3-A — GPU-Native Resonant Flywheel, Parallel Reductions & `1M`-Rod Scaling
+
+**Problem solved:** Eliminates the last split between GPU and CPU simulation capabilities — today `GpuSimWorld` supports kinematic clocks only, so `ResonantFlywheel` circuits stay CPU-bound, and the `102,400`-rod GPU preset reports static zeros for `Heat`, `Contacts`, and selected-rod inspection in `steric-app`.
+
+1. **WGSL Parallel Tree Reductions (`steric-sim/src/physics.wgsl`, `gpu.rs`):**
+   - Add a deterministic workgroup tree-reduction pass (`@workgroup_size(256)`) accumulating per-step `tau_load` (exact analytic reaction torque $-\partial U / \partial \theta$ across clock drives and modulated detent barriers), `K`, `U_axial`, `U_detent`, `U_stop`, `U_clock`, `U_steric`, `Q_diss`, and `active_contacts` into a compact `GpuTelemetrySummary` buffer.
+   - Maintain a GPU-resident coupled `ResonantFlywheel` state (`theta`, `omega`, `omega_min`, `omega_max`, `flywheel_energy_injected`, `flywheel_energy_returned`, `bearing_loss`, `external_drive_work`, `first_law_residual`) updated inside a single-thread WGSL flywheel integrator pass (`step_flywheel_part1` / `step_flywheel_part2`) between rod BAOAB passes — zero CPU round-trips per substep!
+   - Support GPU-side `ClockSchedule` waveform evaluation directly inside WGSL (`eval_clock_val_deriv`) so coupled flywheel steps advance `theta -> theta + dt * omega` completely autonomously on GPU for arbitrary batch sizes without pre-sampling clock tables on CPU.
+2. **`1,000,000`-Rod (`1M`) Chip-Scale Verification (`steric-sim`):**
+   - Scale the zero-scatter CSR GPU backend cleanly to `1,000,000+` rods (`256`-thread 2D workgroup dispatch, bounded VRAM footprint), benchmarking live Metal GPU throughput and verifying finite trajectories, bit-wave propagation, and First-Law energy bounds.
+   - Verify coupled GPU `ResonantFlywheel` trajectories (`q`, `v`, `omega`, `theta`, `flywheel_energy_recycled`) against the `f64` CPU `SimWorld` oracle across a full clock cycle.
+3. **Live GPU Telemetry, Flywheel Scope & Async Single-Rod Inspection (`steric-app`):**
+   - Route both large `Kinematic` AND large `ResonantFlywheel` circuits (including **Mechanical SRAM (8×16)** and **100k-Rod GPU Fabric**) onto zero-copy `GpuSimWorld` with a small periodic non-blocking telemetry readback (`64`-byte `GpuTelemetrySummary` + selected-rod `32`-byte slice) so `Heat`, `Contacts`, `Landauer Gauge`, `Flywheel Scope`, and the right-hand rod Inspector all stay live at 60 fps!
+4. **Verification Gate (P3-A):**
+   - `naga` validates `physics.wgsl` cleanly; GPU coupled `ResonantFlywheel` matches `f64` CPU oracle (`max_dq < 5e-3`, `|Δω/ω| < 1e-4`, First-Law residual `< 1e-3`); **1,000,000-rod** reversible fabric runs on Metal GPU with zero NaNs and live bit-wave propagation; `steric-app` displays live GPU `Heat`, `Contacts`, `Flywheel Scope`, and rod inspection on both **Mechanical SRAM (8×16)** and **100k-Rod GPU Fabric**.
+
+---
+
+## P3-B — Unified 8-Phase Streaming Programmable Computer & Live `rev_sram` Memory Bus
+
+**Problem solved:** Connects our autonomous 8-phase streaming reversible CPU and parameterized `rev_sram` bank into a single-clock programmable reversible computer with real physical load/store memory operations.
+
+1. **Bijective Fredkin Load/Store Port (`steric-eda/src/memory.rs`):**
+   - Add an addressable reversible `EXCH` (bijective swap) and `XOR_LOAD` memory port at Stage 0 of `rev_sram(words, bits)` using conservative Fredkin switches gated by a circulating word-index counter (`addr == slot`).
+2. **Programmable Streaming 8-Phase Reversible Core (`streaming_rev_risc16` / `pendulum_asm`):**
+   - Extend `pendulum_asm` with reversible memory instructions (`EXCH Rd, [Ra]`, `XORL Rd, [Ra]`) and lower user programs onto a unified 8-phase `ReversiblePipelined` 2-Tier 3D Mirror fabric coupled directly to `rev_sram` under one shared `Q = 1e6` resonant flywheel.
+   - Support optional TMR entropy-scrub checkpoints across both architectural registers and SRAM word ports.
+3. **Verification Gate (P3-B):**
+   - A multi-instruction Pendulum program performing in-memory array accumulation (`EXCH`/`ADD`) executes forward N cycles and reverses N cycles across the live coupled CPU + SRAM fabric back to exact initial register AND SRAM word state with `0` DRC errors/warnings and `< 0.50 kT/gate-op`.
+
+---
+
+## P3-C — Printable Hand-Crank "Desktop Fab" Kit & Real `PolymerMm` Bench Calibration
+
+**Problem solved:** Closes Phase 2 P3 Item 3 by making `--split-plates` models genuinely print-and-crank ready out of the box and closing the empirical macro-friction calibration loop.
+
+1. **Complete Printable Mechanism Generator (`steric-eda/src/export.rs`):**
+   - Generate printable eccentric camshafts, crank handles, snap-fit housing alignment dowels, elephant-foot bottom chamfers, and a companion `0.15 / 0.25 / 0.35 mm` rod-clearance calibration coupon alongside `--split-plates` STL beds for `rev_fredkin` and `cuccaro1`.
+2. **Incline-Plane Macro Friction Calibration (`steric-sim/src/calibrate.rs`, `steric-calibrate`):**
+   - Add `fit_incline_friction` and `steric-calibrate --incline` to convert measured static breakaway and constant-velocity slide angles directly into calibrated `MaterialPreset::PolymerMm` parameters (`mu_s`, `mu_k`, `sleeve_preload_n`) with archived JSON provenance under `data/calibration/`.
+3. **Verification Gate (P3-C):**
+   - Exported `--split-plates` STL kits pass watertight manifold mesh & bounding-box checks with printable camshaft/crank parts included; `steric-calibrate --incline` recovers synthetic and measured friction parameters within `< 1%` in CI.
+
+---
+
+## P3-D — `PDK-2` Silicon MEMS Flexure Regime (`~1 μm`) & Polished Browser WebGPU Showcase
+
+**Problem solved:** Bridges the six-order-of-magnitude gap between `0.4 nm` diamondoid and `3 mm` 3D-printed PLA with a lithographically manufacturable silicon MEMS flexure technology, and turns the `web/` WebGPU target into a polished public showcase.
+
+1. **`PDK-2` Silicon MEMS Flexure Technology (`steric-sim`, `steric-eda`):**
+   - Add `MaterialPreset::SiliconMemsUm` (`L0 = 2.0 μm`, `M0 = 1.0e-12 kg`, `T0 = 1.0 μs`, monolithic Si compliant flexure springs replacing sliding guides, squeeze-film air/vacuum damping, MHz comb-drive resonant clocks).
+   - Provide DRC rules (`Pdk2MemsRules`) enforcing minimum flexure beam aspect ratios, etch-release clearances, and zero sliding-contact assumptions.
+2. **Production WebGPU Demo (`web/`, `steric-app`):**
+   - Optimize `wasm32` bundle size, verify live in-browser WebGPU compute (`100k` rods + `Flywheel Scope` + `Pendulum ASM`), and add a guided one-click tour switcher in the browser landing shell.
+3. **Verification Gate (P3-D):**
+   - `PDK-2` silicon MEMS reversible adder & shift register pass DRC and simulate cleanly in MHz resonant regime with First-Law energy closure; `web/` release bundle builds cleanly and passes automated WebGPU smoke checks.
