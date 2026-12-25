@@ -7,6 +7,7 @@ pub mod netlist;
 pub mod pdk;
 pub mod place_route;
 pub mod sequential;
+pub mod verilog;
 
 pub use drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
 pub use export::{
@@ -24,6 +25,10 @@ pub use sequential::{
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_mini_risc_4bit_netlist,
     lower_and_balance_sequential, place_and_route_sequential, place_and_route_sequential_pdk1,
     place_and_route_sequential_with_pdk,
+};
+pub use verilog::{
+    CompiledVerilog, VERILOG_TEMPLATES, VerilogCompileError, VerilogCompileOptions,
+    VerilogTemplate, compile_verilog_to_circuit, compile_verilog_to_netlist,
 };
 
 use steric_sim::{CircuitSpec, MaterialPreset};

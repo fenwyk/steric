@@ -4,7 +4,9 @@ mod camera;
 mod drawer;
 mod icons;
 mod mesh;
+mod pins;
 mod renderer;
+mod verilog_ui;
 
 use std::cell::RefCell;
 use std::env;
@@ -20,19 +22,21 @@ use lumina::{
 };
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
-use lumina_ui::overlay::{ToastLayerExt, Tooltip};
+use lumina_ui::overlay::{Alignment, Dropdown, ToastLayerExt, Tooltip};
 use lumina_ui::prelude::*;
 use lumina_ui::theme::{FrostedTheme, ObsidianTheme, ThemeContext, accessible_ink, tinted_surface};
 use lumina_ui::widgets::{
-    AlertVariant, BadgeVariant, ButtonVariant, ControlSize, ScrollController, TextFieldState,
-    ToastHost, ToolbarItem, ToolbarOverflow, ToolbarPriority, alert, badge, button, chip,
-    disclosure_group, icon_button, interactive_surface, menu_item, menu_separator, scroll_view,
-    segmented_control, slider, split_view, status_bar, text_input, toolbar, with_control_size,
+    AlertVariant, BadgeVariant, ButtonVariant, CodeEditorState, ControlSize, DiagnosticSeverity,
+    EditorDiagnostic, ScrollController, TextFieldState, ToastHost, ToolbarItem, ToolbarOverflow,
+    ToolbarPriority, alert, badge, button, chip, disclosure_group, icon_button,
+    interactive_surface, menu, menu_item, menu_separator, scroll_view, segmented_control, slider,
+    split_view, status_bar, text_input, toolbar, with_control_size,
 };
 use steric_eda::{
-    DrcSeverity, SequentialPdk, StlExportOptions, compute_layout_stats,
-    export_printable_assembly_stl, export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit,
-    synthesize_counter_2bit, synthesize_counter_2bit_pdk1, synthesize_full_adder,
+    DrcSeverity, SequentialPdk, StlExportOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
+    compile_verilog_to_circuit, compute_layout_stats, export_printable_assembly_stl,
+    export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit,
+    synthesize_counter_2bit_pdk1, synthesize_full_adder,
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole,
@@ -42,8 +46,19 @@ use steric_sim::{
     run_thermal_sweep, thermal_sweep_to_csv,
 };
 
-use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
+use crate::drawer::{
+    DrawerActions, DrawerData, RibbonSample, build_analysis_tab, build_drawer_mode_badge,
+    build_drawer_shell,
+};
+use crate::pins::CircuitPinMap;
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
+use crate::verilog_ui::{
+    VerilogCompileStatus, VerilogTabProps, build_verilog_tab, install_verilog_highlighter,
+    line_col_to_byte_range,
+};
+
+/// Default starter Verilog template index (`3` = Programmable 4-Bit Accumulator).
+const DEFAULT_VERILOG_TEMPLATE: usize = 3;
 
 /// Workbench circuit choices (PDK-0 linear, PDK-1 Merkle rotary, reversible sub-kT, and synthesized circuits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,16 +157,12 @@ impl WorkbenchCircuit {
 /// Shared simulation + viewport controller state owned on the UI thread.
 struct WorkbenchState {
     world: SimWorld,
+    pins: CircuitPinMap,
     preset: WorkbenchCircuit,
     material: MaterialPreset,
     playing: bool,
     /// Target visual clock cycles per real wall-clock second.
     cycles_per_sec: f64,
-    input_a: bool,
-    input_b: bool,
-    input_cin: bool,
-    alu_op: u8,
-    alu_imm: u8,
     custom_circuit_label: Option<String>,
     custom_circuit_spec: Option<CircuitSpec>,
 
@@ -231,6 +242,7 @@ impl WorkbenchState {
             .filter(|i| i.severity == DrcSeverity::Warning)
             .count();
 
+        let pins = CircuitPinMap::from_spec(&spec);
         let (cached_footprint_dims, cached_footprint_dofs) =
             format_footprint_parts(&spec, material);
         let mut world = SimWorld::new(spec, 2026)?;
@@ -241,15 +253,11 @@ impl WorkbenchState {
         let now = Instant::now();
         Ok(Self {
             world,
+            pins,
             preset,
             material,
             playing: true,
             cycles_per_sec: 0.45,
-            input_a: false,
-            input_b: false,
-            input_cin: false,
-            alu_op: 0,
-            alu_imm: 1,
             custom_circuit_label,
             custom_circuit_spec,
             renderer: None,
@@ -276,7 +284,40 @@ impl WorkbenchState {
         })
     }
 
-    fn load_spec_into_world(&mut self, spec: CircuitSpec, reset_camera: bool) {
+    fn load_spec_into_world(
+        &mut self,
+        mut spec: CircuitSpec,
+        reset_camera: bool,
+        keep_inputs: bool,
+    ) {
+        let prev_inputs = if keep_inputs {
+            Some(self.pins.input_values.clone())
+        } else {
+            None
+        };
+        let mut new_pins = CircuitPinMap::from_spec(&spec);
+        if let Some(prev) = prev_inputs {
+            for bus in &new_pins.inputs {
+                for bit in &bus.bits {
+                    if let Some(&val) = prev.get(&bit.name) {
+                        bit.apply_to_spec(&mut spec, val);
+                        new_pins.input_values.insert(bit.name.clone(), val);
+                    }
+                }
+            }
+        } else if self.custom_circuit_spec.is_none() && self.preset == WorkbenchCircuit::AluCpu4Bit
+        {
+            // Seed ALU immediate to 1 so the accumulator actively counts on launch.
+            for bus in &new_pins.inputs {
+                if bus.name == "imm"
+                    && let Some(bit0) = bus.bits.first()
+                {
+                    bit0.apply_to_spec(&mut spec, true);
+                    new_pins.input_values.insert(bit0.name.clone(), true);
+                }
+            }
+        }
+
         let drc = run_basic_drc(&spec);
         self.drc_errors = drc
             .iter()
@@ -289,6 +330,7 @@ impl WorkbenchState {
         let (dims, dofs) = format_footprint_parts(&spec, self.material);
         self.cached_footprint_dims = dims;
         self.cached_footprint_dofs = dofs;
+        self.pins = new_pins;
         self.rod_list_page = 0;
 
         if let Some(r) = self.renderer.as_mut() {
@@ -320,102 +362,16 @@ impl WorkbenchState {
         };
         self.custom_circuit_label = Some(label);
         self.custom_circuit_spec = Some(spec.clone());
-        self.load_spec_into_world(spec, true);
+        self.load_spec_into_world(spec, true, false);
     }
 
-    fn set_dual_rail_input_live(&mut self, base: &str, value: bool) {
-        let p_name = format!("{base}_p");
-        let p_fo = format!("{base}_p_fo");
-        let n_name = format!("{base}_n");
-        let n_fo = format!("{base}_n_fo");
-        let mut p_indices = Vec::new();
-        let mut n_indices = Vec::new();
-        for (i, r) in self.world.spec().rods.iter().enumerate() {
-            if r.name == p_name || r.name.starts_with(&p_fo) {
-                p_indices.push(i);
-            } else if r.name == n_name || r.name.starts_with(&n_fo) {
-                n_indices.push(i);
-            }
-        }
-        let q_pos = if value { 1.0 } else { 0.0 };
-        for pi in p_indices {
-            self.world.set_constant_input(pi, q_pos);
-        }
-        for ni in n_indices {
-            self.world.set_constant_input(ni, 1.0 - q_pos);
-        }
-    }
-
-    fn reload_circuit(&mut self, reset_camera: bool) {
+    fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
         if let Some(custom) = self.custom_circuit_spec.clone() {
-            self.load_spec_into_world(custom, reset_camera);
+            self.load_spec_into_world(custom, reset_camera, keep_inputs);
             return;
         }
-        let mut spec = self.preset.build_spec(self.material);
-        let apply_input = |spec: &mut CircuitSpec, rod_idx: usize, val: bool| {
-            let q = if val { 1.0 } else { 0.0 };
-            if let Some(r) = spec.rods.get_mut(rod_idx) {
-                r.initial_q = q;
-            }
-            for d in &mut spec.drives {
-                if d.rod == rod_idx {
-                    d.constant_target = q;
-                }
-            }
-        };
-        let apply_dual_rail_by_name = |spec: &mut CircuitSpec, base: &str, val: bool| {
-            let p_name = format!("{base}_p");
-            let p_fo = format!("{base}_p_fo");
-            let n_name = format!("{base}_n");
-            let n_fo = format!("{base}_n_fo");
-            let p_indices: Vec<usize> = spec
-                .rods
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.name == p_name || r.name.starts_with(&p_fo))
-                .map(|(i, _)| i)
-                .collect();
-            let n_indices: Vec<usize> = spec
-                .rods
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.name == n_name || r.name.starts_with(&n_fo))
-                .map(|(i, _)| i)
-                .collect();
-            for pi in p_indices {
-                apply_input(spec, pi, val);
-            }
-            for ni in n_indices {
-                apply_input(spec, ni, !val);
-            }
-        };
-        match self.preset {
-            WorkbenchCircuit::AdiabaticInverter => {
-                apply_input(&mut spec, 0, self.input_a);
-            }
-            WorkbenchCircuit::NorGate => {
-                apply_input(&mut spec, 0, self.input_a);
-                apply_input(&mut spec, 1, self.input_b);
-            }
-            WorkbenchCircuit::SynthesizedFullAdder | WorkbenchCircuit::ReversibleFredkin => {
-                apply_input(&mut spec, 0, self.input_a);
-                apply_input(&mut spec, 1, self.input_b);
-                apply_input(&mut spec, 2, self.input_cin);
-            }
-            WorkbenchCircuit::AluCpu4Bit => {
-                apply_dual_rail_by_name(&mut spec, "op0", (self.alu_op & 1) != 0);
-                apply_dual_rail_by_name(&mut spec, "op1", (self.alu_op & 2) != 0);
-                apply_dual_rail_by_name(&mut spec, "imm0", (self.alu_imm & 1) != 0);
-                apply_dual_rail_by_name(&mut spec, "imm1", (self.alu_imm & 2) != 0);
-                apply_dual_rail_by_name(&mut spec, "imm2", (self.alu_imm & 4) != 0);
-                apply_dual_rail_by_name(&mut spec, "imm3", (self.alu_imm & 8) != 0);
-            }
-            WorkbenchCircuit::ShiftRegister4Bit
-            | WorkbenchCircuit::RotaryShiftRegisterPdk1
-            | WorkbenchCircuit::RotaryCounter2Bit
-            | WorkbenchCircuit::Counter2Bit => {}
-        }
-        self.load_spec_into_world(spec, reset_camera);
+        let spec = self.preset.build_spec(self.material);
+        self.load_spec_into_world(spec, reset_camera, keep_inputs);
     }
 
     fn reset_camera(&mut self) {
@@ -521,6 +477,7 @@ struct WorkbenchUi {
     circuit_rev: Signal<u64>,
     playing_sig: Signal<bool>,
     dark_mode: Signal<bool>,
+    file_menu_open: Signal<bool>,
     circuit_select: Signal<Option<usize>>,
     material_select: Signal<Option<usize>>,
     speed_select: Signal<Option<usize>>,
@@ -534,7 +491,7 @@ struct WorkbenchUi {
     right_split: Signal<f32>,
     drawer_open: Signal<bool>,
     drawer_tab: Signal<usize>,
-    drawer_split: Signal<f32>,
+    drawer_height: Signal<f32>,
     scrub_frac: Signal<f32>,
     viewport_res: Signal<String>,
     rod_filter: TextFieldState,
@@ -542,15 +499,27 @@ struct WorkbenchUi {
     inspector_scroll: ScrollController,
     toolbar_overflow: ToolbarOverflow,
     toasts: ToastHost,
+    verilog_editor: CodeEditorState,
+    verilog_template_idx: Signal<Option<usize>>,
+    verilog_template_open: Signal<bool>,
+    verilog_pdk_idx: Signal<usize>,
+    verilog_status: Signal<VerilogCompileStatus>,
 }
 
 impl WorkbenchUi {
     fn new(initial_mat_idx: usize) -> Self {
+        let initial_verilog = VERILOG_TEMPLATES
+            .get(DEFAULT_VERILOG_TEMPLATE)
+            .map_or("", |t| t.source);
+        let verilog_editor = CodeEditorState::new(initial_verilog);
+        install_verilog_highlighter(&verilog_editor);
+
         Self {
             hud_tick: Signal::new(0_u64),
             circuit_rev: Signal::new(0_u64),
             playing_sig: Signal::new(true),
             dark_mode: Signal::new(true),
+            file_menu_open: Signal::new(false),
             circuit_select: Signal::new(Some(0)),
             material_select: Signal::new(Some(initial_mat_idx)),
             speed_select: Signal::new(Some(1)),
@@ -564,7 +533,7 @@ impl WorkbenchUi {
             right_split: Signal::new(0.76_f32),
             drawer_open: Signal::new(false),
             drawer_tab: Signal::new(0_usize),
-            drawer_split: Signal::new(0.70_f32),
+            drawer_height: Signal::new(260.0_f32),
             scrub_frac: Signal::new(1.0_f32),
             viewport_res: Signal::new("—".to_owned()),
             rod_filter: TextFieldState::new(""),
@@ -572,6 +541,11 @@ impl WorkbenchUi {
             inspector_scroll: ScrollController::new(0.0, 0.0),
             toolbar_overflow: ToolbarOverflow::new(),
             toasts: ToastHost::new(),
+            verilog_editor,
+            verilog_template_idx: Signal::new(Some(DEFAULT_VERILOG_TEMPLATE)),
+            verilog_template_open: Signal::new(false),
+            verilog_pdk_idx: Signal::new(0_usize),
+            verilog_status: Signal::new(VerilogCompileStatus::Idle),
         }
     }
 
@@ -582,6 +556,97 @@ impl WorkbenchUi {
     fn bump_circuit(&self) {
         self.circuit_rev.update(|r| *r = r.wrapping_add(1));
         self.bump_hud();
+    }
+
+    fn open_verilog_editor(&self) {
+        self.drawer_tab.set(3);
+        if self.drawer_height.get_untracked() < 280.0 {
+            self.drawer_height.set(290.0);
+        }
+        self.drawer_open.set(true);
+    }
+}
+
+fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let source = ui.verilog_editor.snapshot().to_string();
+    let material = state.borrow().material;
+    let pdk = if ui.verilog_pdk_idx.get_untracked() == 1 {
+        SequentialPdk::Pdk0Linear
+    } else {
+        SequentialPdk::Pdk1Rotary
+    };
+    let opts = VerilogCompileOptions {
+        material,
+        pdk,
+        period_reduced: 200.0,
+    };
+
+    match compile_verilog_to_circuit(&source, opts) {
+        Ok(compiled) => {
+            ui.verilog_editor.set_diagnostics(Vec::new());
+            let drc_e = compiled.drc_errors();
+            let drc_w = compiled.drc_warnings();
+            let rods = compiled.spec.rods.len();
+            let kind = if compiled.is_sequential {
+                match pdk {
+                    SequentialPdk::Pdk1Rotary => "PDK-1 Rotary",
+                    SequentialPdk::Pdk0Linear => "PDK-0 Sequential",
+                }
+            } else {
+                "PDK-0 Retractile"
+            };
+            let drc_tag = if drc_e == 0 && drc_w == 0 {
+                "DRC Clean".to_owned()
+            } else {
+                format!("{drc_e}E/{drc_w}W DRC")
+            };
+            let title = format!("{} (Verilog)", compiled.module_name);
+            let summary = format!("{rods} rods · {kind} · {drc_tag}");
+
+            {
+                let mut st = state.borrow_mut();
+                st.load_custom_spec(compiled.spec, title.clone());
+                // Seed any 4-bit `inc` or `imm` bus to 1 so accumulators count right away.
+                let mut seed_pin = None;
+                for bus in &st.pins.inputs {
+                    if matches!(bus.name.as_str(), "inc" | "imm")
+                        && let Some(bit0) = bus.bits.first()
+                    {
+                        seed_pin = Some(bit0.name.clone());
+                    }
+                }
+                if let Some(pin_name) = seed_pin {
+                    let st_ref = &mut *st;
+                    st_ref
+                        .pins
+                        .set_input_live(&mut st_ref.world, &pin_name, true);
+                }
+            }
+
+            ui.circuit_select.set(None);
+            ui.scrub_frac.set(1.0);
+            ui.rod_filter.set("");
+            ui.verilog_status
+                .set(VerilogCompileStatus::Success(summary.clone()));
+            ui.toasts.success(format!(
+                "Synthesized {title} via {} ({summary})",
+                compiled.backend
+            ));
+            ui.bump_circuit();
+        }
+        Err(err) => {
+            let range = line_col_to_byte_range(&source, err.line, err.col);
+            ui.verilog_editor
+                .set_diagnostics(vec![EditorDiagnostic::new(
+                    range,
+                    DiagnosticSeverity::Error,
+                    err.message.clone(),
+                )]);
+            let short = format!("Line {}: {}", err.line, err.message);
+            ui.verilog_status
+                .set(VerilogCompileStatus::Error(short.clone()));
+            ui.toasts.error(format!("Verilog compile error — {short}"));
+        }
     }
 }
 
@@ -602,6 +667,7 @@ fn open_circuit_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
                     .map_or_else(|| spec.name.clone(), |f| format!("{} ({f})", spec.name));
                 let mat_i = usize::from(spec.scale.length_m >= 1.0e-6);
                 state.borrow_mut().load_custom_spec(spec, title.clone());
+                ui.circuit_select.set(None);
                 ui.material_select.set(Some(mat_i));
                 ui.scrub_frac.set(1.0);
                 ui.rod_filter.set("");
@@ -703,7 +769,7 @@ fn step_simulation_5deg(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
 }
 
 fn reset_simulation(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    state.borrow_mut().reload_circuit(false);
+    state.borrow_mut().reload_circuit(false, true);
     ui.scrub_frac.set(1.0);
     ui.toasts.info("Simulation reset");
     ui.bump_hud();
@@ -756,7 +822,7 @@ fn main() {
         .size(1360, 840)
         .min_size(960, 600)
         .continuous_redraw()
-        // App-level shortcuts (suppressed automatically when a text field has focus).
+        // App-level shortcuts (suppressed automatically when a text field or code editor has focus).
         .shortcut(
             Shortcut::key_only(Key::Space),
             "Play / Pause",
@@ -779,11 +845,20 @@ fn main() {
                 ui.drawer_open.set(!ui.drawer_open.get_untracked());
             }),
         )
+        .shortcut(
+            Shortcut::key_only(Key::V),
+            "Open Verilog RTL Editor",
+            clone!([ui], move || ui.open_verilog_editor()),
+        )
         // Escape steps back cleanly (never kills the app!).
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
             "Exit Scrub / Clear Selection",
             clone!([state, ui], move || {
+                if ui.file_menu_open.get_untracked() {
+                    ui.file_menu_open.set(false);
+                    return;
+                }
                 if !ui.rod_filter.get_untracked().is_empty() {
                     ui.rod_filter.set("");
                     ui.bump_hud();
@@ -907,23 +982,31 @@ fn build_workbench_shell(
         .with_style(|s| s.flex_grow(1.0).min_height(0.0))
         .fill_width();
 
-    let workspace_body = if is_drawer_open {
-        let drawer_comp = component(
-            "steric-drawer",
-            clone!([state, ui], move || build_drawer_component(&state, &ui)),
-        );
-        split_view(main_area, drawer_comp)
-            .key("steric-drawer-split")
-            .vertical()
-            .ratio(&ui.drawer_split)
-            .min_size(150.0)
-            .divider_width(1.0)
-            .build()
-            .with_style(|s| s.flex_grow(1.0).min_height(0.0))
-            .fill_width()
-    } else {
-        main_area
-    };
+    // Persistent vertical SplitView with `.second_size` + `.second_collapsed` so the drawer
+    // smoothly spring-animates open/closed while the 3D viewport grows/shrinks with it
+    // (identical pattern to `lumina-builder`'s accessibility drawer).
+    let drawer_comp = component(
+        "steric-drawer",
+        clone!([state, ui], move || {
+            if !ui.drawer_open.get() {
+                return View::new().key("steric-drawer-closed");
+            }
+            build_drawer_container(&state, &ui)
+        }),
+    );
+
+    let workspace_body = split_view(main_area, drawer_comp)
+        .key("steric-drawer-split")
+        .vertical()
+        .second_size(&ui.drawer_height)
+        .second_collapsed(!is_drawer_open)
+        .min_first(220.0)
+        .min_second(160.0)
+        .max_second(460.0)
+        .divider_width(1.0)
+        .build()
+        .with_style(|s| s.flex_grow(1.0).min_height(0.0))
+        .fill_width();
 
     let footer = build_status_footer(state, ui);
 
@@ -936,6 +1019,79 @@ fn build_workbench_shell(
         .toasts(&ui.toasts)
 }
 
+/// Custom File menu trigger matching toolbar button metrics, with tooltip explicitly placed
+/// `Alignment::Bottom` so it opens below the button like every sibling toolbar control.
+fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    component(
+        "toolbar-file-menu",
+        clone!([state, ui], move || {
+            let is_open = ui.file_menu_open.get();
+            let trigger_btn = icon_button(icons::FOLDER, "File")
+                .no_tooltip()
+                .size(18.0)
+                .active(is_open)
+                .on_click(clone!([ui], move || {
+                    ui.file_menu_open.set(!ui.file_menu_open.get_untracked());
+                }))
+                .build()
+                .with_style(|s| s.width(32.0).height(32.0));
+
+            let menu_btn = Dropdown::new(&ui.file_menu_open)
+                .key("steric-file-dropdown")
+                .placement(Alignment::BottomStart)
+                .trigger(trigger_btn)
+                .content(clone!([state, ui], move || {
+                    let entries = vec![
+                        menu_item("New / Compile Verilog…")
+                            .shortcut(Shortcut::key_only(Key::V))
+                            .action(clone!([ui], move || ui.open_verilog_editor()))
+                            .into(),
+                        menu_item("Open Circuit JSON…")
+                            .action(clone!([state, ui], move || {
+                                open_circuit_dialog(&state, &ui);
+                            }))
+                            .into(),
+                        menu_separator(),
+                        menu_item("Export Printable STL…")
+                            .action(clone!([state, ui], move || {
+                                export_stl_dialog(&state, &ui, false);
+                            }))
+                            .into(),
+                        menu_item("Export Flat-Bed Split-Plate STL…")
+                            .action(clone!([state, ui], move || {
+                                export_stl_dialog(&state, &ui, true);
+                            }))
+                            .into(),
+                        menu_separator(),
+                        menu_item("Reset Camera")
+                            .shortcut(Shortcut::key_only(Key::R))
+                            .action(clone!([state, ui], move || {
+                                reset_camera_action(&state, &ui);
+                            }))
+                            .into(),
+                        menu_item("Reset Simulation")
+                            .action(clone!([state, ui], move || {
+                                reset_simulation(&state, &ui);
+                            }))
+                            .into(),
+                    ];
+                    menu(entries).close_signal(&ui.file_menu_open).build()
+                }))
+                .build();
+
+            if is_open {
+                menu_btn
+            } else {
+                Tooltip::new("File: Verilog RTL, open JSON, or export STL")
+                    .key("tb-file-menu-tip")
+                    .placement(Alignment::Bottom)
+                    .trigger(menu_btn)
+                    .build()
+            }
+        }),
+    )
+}
+
 fn build_top_toolbar(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
@@ -946,34 +1102,6 @@ fn build_top_toolbar(
         .iter()
         .map(|c| c.menu_label())
         .collect();
-
-    let file_entries = vec![
-        menu_item("Open Circuit JSON…")
-            .action(clone!([state, ui], move || open_circuit_dialog(
-                &state, &ui
-            )))
-            .into(),
-        menu_item("Export Printable STL…")
-            .action(clone!([state, ui], move || export_stl_dialog(
-                &state, &ui, false
-            )))
-            .into(),
-        menu_item("Export Flat-Bed Split-Plate STL…")
-            .action(clone!([state, ui], move || export_stl_dialog(
-                &state, &ui, true
-            )))
-            .into(),
-        menu_separator(),
-        menu_item("Reset Camera")
-            .shortcut(Shortcut::key_only(Key::R))
-            .action(clone!([state, ui], move || reset_camera_action(
-                &state, &ui
-            )))
-            .into(),
-        menu_item("Reset Simulation")
-            .action(clone!([state, ui], move || reset_simulation(&state, &ui)))
-            .into(),
-    ];
 
     // Single primary CTA in the toolbar, isolated in its own reactive component so Space/click
     // swaps Play <-> Pause without rebuilding sibling dropdown menus.
@@ -990,6 +1118,7 @@ fn build_top_toolbar(
             };
             with_control_size(ControlSize::Small, || {
                 Tooltip::new(tip_text)
+                    .placement(Alignment::Bottom)
                     .shortcut(Shortcut::key_only(Key::Space).display())
                     .trigger(
                         button(text_lbl)
@@ -1009,6 +1138,10 @@ fn build_top_toolbar(
         "Step clock forward 5° ({})",
         Shortcut::key_only(Key::S).display()
     );
+    let verilog_tip = format!(
+        "New / Compile Verilog RTL ({})",
+        Shortcut::key_only(Key::V).display()
+    );
     let drawer_tip = format!(
         "Toggle analysis drawer ({})",
         Shortcut::key_only(Key::D).display()
@@ -1018,11 +1151,10 @@ fn build_top_toolbar(
     } else {
         "Switch to Dark mode"
     };
+    let is_verilog_open = is_drawer_open && ui.drawer_tab.get_untracked() == 3;
 
     let items = vec![
-        ToolbarItem::menu(icons::FOLDER, "File", file_entries)
-            .with_tooltip("Open circuit, export STL, or reset view")
-            .priority(ToolbarPriority::High),
+        ToolbarItem::custom(build_file_menu_button(state, ui)),
         ToolbarItem::select("Circuit", circuit_names, &ui.circuit_select)
             .on_change(clone!([state, ui], move |idx| {
                 let target = WorkbenchCircuit::ALL
@@ -1035,8 +1167,9 @@ fn build_top_toolbar(
                     st.custom_circuit_label = None;
                     st.custom_circuit_spec = None;
                     st.preset = target;
-                    st.reload_circuit(reset_cam);
+                    st.reload_circuit(reset_cam, false);
                 }
+                ui.alu_op_sig.set(0);
                 ui.scrub_frac.set(1.0);
                 ui.rod_filter.set("");
                 ui.bump_circuit();
@@ -1076,7 +1209,7 @@ fn build_top_toolbar(
                     st.material = target_mat;
                     st.custom_circuit_label = None;
                     st.custom_circuit_spec = None;
-                    st.reload_circuit(false);
+                    st.reload_circuit(false, true);
                 }
             }
             ui.scrub_frac.set(1.0);
@@ -1103,6 +1236,20 @@ fn build_top_toolbar(
             }))
             .priority(ToolbarPriority::Low),
         ToolbarItem::Spacer,
+        ToolbarItem::icon(
+            icons::CODE,
+            "Verilog RTL",
+            clone!([ui], move || {
+                if ui.drawer_open.get_untracked() && ui.drawer_tab.get_untracked() == 3 {
+                    ui.drawer_open.set(false);
+                } else {
+                    ui.open_verilog_editor();
+                }
+            }),
+        )
+        .toggled(is_verilog_open)
+        .with_tooltip(verilog_tip)
+        .priority(ToolbarPriority::High),
         ToolbarItem::icon(
             icons::DRAWER,
             "Analysis Drawer",
@@ -1301,224 +1448,150 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     .fill_height()
 }
 
+/// Auto-generated Input toggles & Output bus readouts discovered from any active [`CircuitSpec`].
 fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let _tick = ui.hud_tick.get();
     let cur_alu_op = ui.alu_op_sig.get();
 
-    // Sync ALU opcode segmented control if changed.
+    // Sync ALU opcode segmented control onto the discovered `op[1:0]` bus when on the ALU preset.
     {
         let mut st = state.borrow_mut();
-        if st.preset == WorkbenchCircuit::AluCpu4Bit
-            && st.custom_circuit_spec.is_none()
-            && usize::from(st.alu_op) != cur_alu_op
-        {
-            st.alu_op = cur_alu_op as u8;
-            st.set_dual_rail_input_live("op0", (cur_alu_op & 1) != 0);
-            st.set_dual_rail_input_live("op1", (cur_alu_op & 2) != 0);
+        if st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit {
+            let cur_b0 = st.pins.input_value("op0");
+            let cur_b1 = st.pins.input_value("op1");
+            let cur_code = usize::from(cur_b0) | (usize::from(cur_b1) << 1);
+            if cur_code != cur_alu_op {
+                let st_ref = &mut *st;
+                st_ref
+                    .pins
+                    .set_input_live(&mut st_ref.world, "op0", (cur_alu_op & 1) != 0);
+                st_ref
+                    .pins
+                    .set_input_live(&mut st_ref.world, "op1", (cur_alu_op & 2) != 0);
+            }
         }
     }
 
-    let (is_custom, preset, input_a, input_b, input_cin, alu_imm, counter_state, alu_state) = {
+    // Snapshot discovered output readouts and input buses without holding borrow while building views.
+    let (is_builtin_alu, is_builtin_fredkin, output_buses, scalar_outputs, input_buses, input_vals) = {
         let st = state.borrow();
-        let decode_dual_rail = |base: &str| -> Option<bool> {
-            let p_name = format!("{base}_p");
-            let n_name = format!("{base}_n");
-            let p_idx = st.world.spec().rods.iter().position(|r| r.name == p_name)?;
-            let n_idx = st.world.spec().rods.iter().position(|r| r.name == n_name)?;
-            let qp = st.snap_for_rod(p_idx)?.q;
-            let qn = st.snap_for_rod(n_idx)?.q;
-            if qp > 0.6 && qn < 0.4 {
-                Some(true)
-            } else if qp < 0.4 && qn > 0.6 {
-                Some(false)
-            } else {
-                None
-            }
-        };
+        let snap_fn = |idx: usize| st.snap_for_rod(idx);
+        let mut multi_out: Vec<(String, bool)> = Vec::new();
+        let mut single_out: Vec<(String, Option<bool>)> = Vec::new();
 
-        let counter_state = if st.custom_circuit_spec.is_none()
-            && matches!(
-                st.preset,
-                WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
-            ) {
-            match (decode_dual_rail("q1"), decode_dual_rail("q0")) {
-                (Some(b1), Some(b0)) => {
-                    let val = (usize::from(b1) << 1) | usize::from(b0);
-                    (
-                        format!("Counter Q = {val} ({}{})", usize::from(b1), usize::from(b0)),
-                        AlertVariant::Success,
-                    )
-                }
-                _ => (
-                    "Counter shifting (between clock phases)".to_owned(),
-                    AlertVariant::Warning,
-                ),
+        for bus in &st.pins.outputs {
+            if bus.width() > 1 {
+                multi_out.push(bus.format_readout(&snap_fn));
+            } else if let Some(bit) = bus.bits.first() {
+                single_out.push((bus.name.clone(), bit.decode(&snap_fn)));
             }
-        } else {
-            (String::new(), AlertVariant::Info)
-        };
+        }
 
-        let alu_state =
-            if st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit {
-                let bits = [
-                    decode_dual_rail("q0"),
-                    decode_dual_rail("q1"),
-                    decode_dual_rail("q2"),
-                    decode_dual_rail("q3"),
-                ];
-                if bits.iter().all(Option::is_some) {
-                    let mut val = 0u8;
-                    for (i, b) in bits.iter().enumerate() {
-                        if b.unwrap_or(false) {
-                            val |= 1 << i;
-                        }
-                    }
-                    (
-                        format!("Accumulator = {val} (0b{val:04b})"),
-                        AlertVariant::Success,
-                    )
-                } else {
-                    (
-                        "Accumulator resetting (phase φ0)".to_owned(),
-                        AlertVariant::Warning,
-                    )
-                }
-            } else {
-                (String::new(), AlertVariant::Info)
-            };
+        let mut in_vals = std::collections::HashMap::new();
+        for bus in &st.pins.inputs {
+            for bit in &bus.bits {
+                in_vals.insert(bit.name.clone(), st.pins.input_value(&bit.name));
+            }
+        }
 
         (
-            st.custom_circuit_spec.is_some(),
-            st.preset,
-            st.input_a,
-            st.input_b,
-            st.input_cin,
-            st.alu_imm,
-            counter_state,
-            alu_state,
+            st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit,
+            st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::ReversibleFredkin,
+            multi_out,
+            single_out,
+            st.pins.inputs.clone(),
+            in_vals,
         )
     };
 
-    if is_custom {
+    if output_buses.is_empty() && scalar_outputs.is_empty() && input_buses.is_empty() {
         return View::new();
     }
 
-    match preset {
-        WorkbenchCircuit::AdiabaticInverter
-        | WorkbenchCircuit::NorGate
-        | WorkbenchCircuit::SynthesizedFullAdder
-        | WorkbenchCircuit::ReversibleFredkin => {
-            let is_fredkin = preset == WorkbenchCircuit::ReversibleFredkin;
-            let (l0, l1, l2) = if is_fredkin {
-                ("C", "A", "B")
-            } else {
-                ("A", "B", "Cin")
-            };
-            let mut chips = vec![
-                Tooltip::new(format!("Toggle input {l0}"))
-                    .trigger(
-                        chip(format!("{l0} = {}", usize::from(input_a)))
-                            .size(ControlSize::Small)
-                            .selected(input_a)
-                            .on_click(clone!([state, ui], move || {
-                                let mut st = state.borrow_mut();
-                                st.input_a = !st.input_a;
-                                let v = if st.input_a { 1.0 } else { 0.0 };
-                                st.world.set_constant_input(0, v);
-                                drop(st);
-                                ui.bump_hud();
-                            }))
-                            .build(),
-                    )
-                    .build(),
-            ];
-            if matches!(
-                preset,
-                WorkbenchCircuit::NorGate
-                    | WorkbenchCircuit::SynthesizedFullAdder
-                    | WorkbenchCircuit::ReversibleFredkin
-            ) {
-                chips.push(
-                    Tooltip::new(format!("Toggle input {l1}"))
-                        .trigger(
-                            chip(format!("{l1} = {}", usize::from(input_b)))
-                                .size(ControlSize::Small)
-                                .selected(input_b)
-                                .on_click(clone!([state, ui], move || {
-                                    let mut st = state.borrow_mut();
-                                    st.input_b = !st.input_b;
-                                    let v = if st.input_b { 1.0 } else { 0.0 };
-                                    st.world.set_constant_input(1, v);
-                                    drop(st);
-                                    ui.bump_hud();
-                                }))
-                                .build(),
-                        )
-                        .build(),
-                );
-            }
-            if matches!(
-                preset,
-                WorkbenchCircuit::SynthesizedFullAdder | WorkbenchCircuit::ReversibleFredkin
-            ) {
-                chips.push(
-                    Tooltip::new(format!("Toggle input {l2}"))
-                        .trigger(
-                            chip(format!("{l2} = {}", usize::from(input_cin)))
-                                .size(ControlSize::Small)
-                                .selected(input_cin)
-                                .on_click(clone!([state, ui], move || {
-                                    let mut st = state.borrow_mut();
-                                    st.input_cin = !st.input_cin;
-                                    let v = if st.input_cin { 1.0 } else { 0.0 };
-                                    st.world.set_constant_input(2, v);
-                                    drop(st);
-                                    ui.bump_hud();
-                                }))
-                                .build(),
-                        )
-                        .build(),
-                );
-            }
+    let mut sections: Vec<View> = Vec::new();
 
-            let mut items = vec![
-                label("Inputs").caption().secondary().build(),
-                hstack(chips).gap(Space::Xs).build(),
-            ];
-            if is_fredkin {
-                let (msg, variant) = if input_a {
-                    ("Swap active (C = 1): P ↔ Q", BadgeVariant::Success)
+    // 1. Live Output Bus Readouts (multi-bit alerts + scalar badges).
+    for (readout, settled) in output_buses {
+        sections.push(
+            alert(readout)
+                .variant(if settled {
+                    AlertVariant::Success
                 } else {
-                    ("Pass-through (C = 0): P = A, Q = B", BadgeVariant::Default)
-                };
-                items.push(badge(msg).variant(variant).build());
-            }
-            vstack(items).gap(Space::Xs).build()
-        }
-        WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit => {
-            alert(counter_state.0)
-                .variant(counter_state.1)
+                    AlertVariant::Warning
+                })
                 .compact()
-                .build()
+                .build(),
+        );
+    }
+    if !scalar_outputs.is_empty() {
+        let mut out_badges = Vec::with_capacity(scalar_outputs.len());
+        for (name, val) in scalar_outputs.into_iter().take(6) {
+            let (txt, variant) = match val {
+                Some(true) => (format!("{name} = 1"), BadgeVariant::Success),
+                Some(false) => (format!("{name} = 0"), BadgeVariant::Default),
+                None => (format!("{name} = X"), BadgeVariant::Warning),
+            };
+            out_badges.push(badge(txt).variant(variant).build());
         }
-        WorkbenchCircuit::AluCpu4Bit => {
-            let mut imm_chips = Vec::with_capacity(4);
-            for bit in (0..4u8).rev() {
-                let on = ((alu_imm >> bit) & 1) != 0;
-                let weight = 1u8 << bit;
-                imm_chips.push(
-                    Tooltip::new(format!("Toggle immediate bit {bit} (value +{weight})"))
+        sections.push(
+            hstack(out_badges)
+                .align(AlignItems::Center)
+                .gap(Space::Xs)
+                .build(),
+        );
+    }
+
+    // 2. Interactive Input Controls (auto-generated for every loaded CircuitSpec).
+    let mut scalar_input_chips: Vec<View> = Vec::new();
+
+    for bus in &input_buses {
+        // Built-in 4-bit ALU keeps the readable ADD/SUB/NOR/XOR segmented control for `op[1:0]`.
+        if is_builtin_alu && bus.name == "op" && bus.width() == 2 {
+            sections.push(with_control_size(ControlSize::Small, || {
+                segmented_control(&["ADD", "SUB", "NOR", "XOR"], &ui.alu_op_sig)
+                    .size(ControlSize::Small)
+                    .build()
+            }));
+            continue;
+        }
+
+        if bus.width() > 1 {
+            let mut val = 0u64;
+            for (i, bit) in bus.bits.iter().enumerate() {
+                if input_vals.get(&bit.name).copied().unwrap_or(false) && i < 64 {
+                    val |= 1u64 << i;
+                }
+            }
+            let w = bus.width();
+            let mut chips = Vec::with_capacity(w);
+            for bit in bus.bits.iter().rev() {
+                let on = input_vals.get(&bit.name).copied().unwrap_or(false);
+                let pin_name = bit.name.clone();
+                let weight = 1u64.checked_shl(bit.bit_index as u32);
+                let chip_lbl = if w <= 4 {
+                    format!("{}", weight.unwrap_or(0))
+                } else {
+                    format!("b{}", bit.bit_index)
+                };
+                let tip = if let Some(wt) = weight
+                    && w <= 4
+                {
+                    format!("Toggle {}[{}] (+{wt})", bus.name, bit.bit_index)
+                } else {
+                    format!("Toggle {}[{}]", bus.name, bit.bit_index)
+                };
+                chips.push(
+                    Tooltip::new(tip)
                         .trigger(
-                            chip(format!("{weight}"))
+                            chip(chip_lbl)
                                 .size(ControlSize::Small)
                                 .selected(on)
-                                .on_click(clone!([state, ui], move || {
-                                    let mut st = state.borrow_mut();
-                                    st.alu_imm ^= 1 << bit;
-                                    let is_on = ((st.alu_imm >> bit) & 1) != 0;
-                                    let name = format!("imm{bit}");
-                                    st.set_dual_rail_input_live(&name, is_on);
-                                    drop(st);
+                                .on_click(clone!([state, ui, pin_name], move || {
+                                    {
+                                        let mut st = state.borrow_mut();
+                                        let st_ref = &mut *st;
+                                        st_ref.pins.toggle_input_live(&mut st_ref.world, &pin_name);
+                                    }
                                     ui.bump_hud();
                                 }))
                                 .build(),
@@ -1527,20 +1600,16 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 );
             }
 
-            with_control_size(ControlSize::Small, || {
+            sections.push(
                 vstack([
-                    alert(alu_state.0).variant(alu_state.1).compact().build(),
-                    segmented_control(&["ADD", "SUB", "NOR", "XOR"], &ui.alu_op_sig)
-                        .size(ControlSize::Small)
-                        .build(),
                     hstack([
-                        label("Immediate")
+                        label(bus.display_name())
                             .caption()
                             .secondary()
                             .build()
                             .with_style(|s| s.flex_shrink(0.0)),
                         spacer().into(),
-                        label(format!("{alu_imm} (0b{alu_imm:04b})"))
+                        label(format!("{val} (0b{val:0w$b})"))
                             .caption()
                             .monospace()
                             .tabular_nums()
@@ -1550,20 +1619,66 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .align(AlignItems::Center)
                     .build()
                     .fill_width(),
-                    hstack(imm_chips)
+                    hstack(chips)
                         .align(AlignItems::Center)
                         .gap(Space::Xs)
                         .build(),
                 ])
                 .gap(Space::Xs)
                 .build()
-                .fill_width()
-            })
-        }
-        WorkbenchCircuit::ShiftRegister4Bit | WorkbenchCircuit::RotaryShiftRegisterPdk1 => {
-            View::new()
+                .fill_width(),
+            );
+        } else if let Some(bit) = bus.bits.first() {
+            let on = input_vals.get(&bit.name).copied().unwrap_or(false);
+            let pin_name = bit.name.clone();
+            let short_name = bus.name.strip_prefix("in_").unwrap_or(&bus.name).to_owned();
+            scalar_input_chips.push(
+                Tooltip::new(format!("Toggle input {}", bus.name))
+                    .trigger(
+                        chip(format!("{short_name} = {}", usize::from(on)))
+                            .size(ControlSize::Small)
+                            .selected(on)
+                            .on_click(clone!([state, ui, pin_name], move || {
+                                {
+                                    let mut st = state.borrow_mut();
+                                    let st_ref = &mut *st;
+                                    st_ref.pins.toggle_input_live(&mut st_ref.world, &pin_name);
+                                }
+                                ui.bump_hud();
+                            }))
+                            .build(),
+                    )
+                    .build(),
+            );
         }
     }
+
+    if !scalar_input_chips.is_empty() {
+        let mut iter = scalar_input_chips.into_iter();
+        loop {
+            let row: Vec<View> = iter.by_ref().take(3).collect();
+            if row.is_empty() {
+                break;
+            }
+            sections.push(hstack(row).align(AlignItems::Center).gap(Space::Xs).build());
+        }
+    }
+
+    if is_builtin_fredkin {
+        let ctrl_on = input_vals
+            .get("in_c")
+            .or_else(|| input_vals.get("c"))
+            .copied()
+            .unwrap_or(false);
+        let (msg, variant) = if ctrl_on {
+            ("Swap active (C = 1): P ↔ Q", BadgeVariant::Success)
+        } else {
+            ("Pass-through (C = 0): P = A, Q = B", BadgeVariant::Default)
+        };
+        sections.push(badge(msg).variant(variant).build());
+    }
+
+    vstack(sections).gap(Space::Xs).build().fill_width()
 }
 
 fn build_phase_meters(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -1685,6 +1800,8 @@ fn build_rod_list(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View
                         || r.name.starts_with("q3_")
                         || r.name.starts_with("op")
                         || r.name.starts_with("imm")
+                        || r.name.starts_with("inc")
+                        || r.name.starts_with("acc")
                 })
                 .map(|(i, _)| i)
                 .take(ROD_PAGE_SIZE)
@@ -2537,9 +2654,74 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .fill_width()
 }
 
-fn build_drawer_component(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+/// Builds the bottom drawer shell. Keeps the Verilog RTL tab completely isolated from 10 Hz
+/// `hud_tick` updates so typing in `CodeEditor` has zero rebuild churn.
+fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let tab = ui.drawer_tab.get();
+
+    let mode_badge = component(
+        "drawer-mode-badge",
+        clone!([state, ui], move || {
+            let _tick = ui.hud_tick.get();
+            let is_scrub = state.borrow().scrub_index.is_some();
+            build_drawer_mode_badge(is_scrub)
+        }),
+    );
+
+    let body = if tab == 3 {
+        // Verilog RTL tab — NEVER tracks `hud_tick`.
+        View::new()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+            .fill_width()
+            .child(component(
+                "drawer-verilog-tab",
+                clone!([state, ui], move || {
+                    let on_compile: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+                        compile_and_load_verilog(&state, &ui);
+                    }));
+                    build_verilog_tab(VerilogTabProps {
+                        editor: &ui.verilog_editor,
+                        template_idx: &ui.verilog_template_idx,
+                        template_open: &ui.verilog_template_open,
+                        pdk_idx: &ui.verilog_pdk_idx,
+                        status: &ui.verilog_status,
+                        on_select_template: Box::new(clone!([ui], move |idx| {
+                            if let Some(tpl) = VERILOG_TEMPLATES.get(idx) {
+                                ui.verilog_editor.set_text(tpl.source);
+                                ui.verilog_editor.set_diagnostics(Vec::new());
+                                ui.verilog_status.set(VerilogCompileStatus::Idle);
+                            }
+                        })),
+                        on_compile,
+                    })
+                }),
+            ))
+    } else {
+        View::new()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+            .fill_width()
+            .child(component(
+                "drawer-analysis-body",
+                clone!([state, ui], move || build_drawer_analysis_body(
+                    tab, &state, &ui
+                )),
+            ))
+    };
+
+    build_drawer_shell(
+        &ui.drawer_tab,
+        mode_badge,
+        clone!([ui], move || ui.drawer_open.set(false)),
+        body,
+    )
+}
+
+fn build_drawer_analysis_body(
+    tab: usize,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> View {
     let _tick = ui.hud_tick.get();
-    let _tab = ui.drawer_tab.get();
     let cur_scrub_frac = ui.scrub_frac.get();
 
     // Detect user dragging the timeline scrubber slider.
@@ -2630,9 +2812,9 @@ fn build_drawer_component(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         }
     };
 
-    build_drawer(
-        drawer_data,
-        &ui.drawer_tab,
+    build_analysis_tab(
+        tab,
+        &drawer_data,
         &ui.scrub_frac,
         DrawerActions {
             on_step_frame: Box::new(clone!([state, ui], move |delta: isize| {
@@ -2787,19 +2969,17 @@ fn build_drawer_component(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     }
                 }
             })),
-            on_close: Box::new(clone!([ui], move || {
-                ui.drawer_open.set(false);
-            })),
         },
     )
 }
 
 fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let hint = format!(
-        "Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · {}: Play/Pause · {}: Step · {}: Reset View · {}: Drawer",
+        "Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · {}: Play/Pause · {}: Step · {}: Reset View · {}: Verilog · {}: Drawer",
         Shortcut::key_only(Key::Space).display(),
         Shortcut::key_only(Key::S).display(),
         Shortcut::key_only(Key::R).display(),
+        Shortcut::key_only(Key::V).display(),
         Shortcut::key_only(Key::D).display(),
     );
 
@@ -2945,13 +3125,18 @@ mod tests {
     use lumina::ViewTree;
     use lumina_ui::theme::{with_dark_theme, with_light_theme};
 
-    fn assert_workbench_layout(width: f32, height: f32, dark: bool, drawer_open: bool) {
+    fn assert_workbench_layout(width: f32, height: f32, dark: bool, drawer_tab: Option<usize>) {
         let state = Rc::new(RefCell::new(
             WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
         ));
         let ui = WorkbenchUi::new(0);
         ui.dark_mode.set(dark);
-        ui.drawer_open.set(drawer_open);
+        if let Some(tab) = drawer_tab {
+            ui.drawer_tab.set(tab);
+            ui.drawer_open.set(true);
+        } else {
+            ui.drawer_open.set(false);
+        }
 
         let build = || {
             let placeholder = View::new().fill_width().fill_height();
@@ -2968,7 +3153,7 @@ mod tests {
         let layout_res = tree.compute_layout(width, height);
         assert!(
             layout_res.is_ok(),
-            "layout failed at {width}x{height} (dark={dark}, drawer={drawer_open}): {layout_res:?}"
+            "layout failed at {width}x{height} (dark={dark}, drawer={drawer_tab:?}): {layout_res:?}"
         );
         let root_bounds = tree.get_bounds(tree.root().id());
         assert!(
@@ -2991,18 +3176,18 @@ mod tests {
 
     #[test]
     fn workbench_layout_min_size_dark_and_light() {
-        assert_workbench_layout(960.0, 600.0, true, false);
-        assert_workbench_layout(960.0, 600.0, false, false);
-        assert_workbench_layout(960.0, 600.0, true, true);
-        assert_workbench_layout(960.0, 600.0, false, true);
+        assert_workbench_layout(960.0, 600.0, true, None);
+        assert_workbench_layout(960.0, 600.0, false, None);
+        assert_workbench_layout(960.0, 600.0, true, Some(0));
+        assert_workbench_layout(960.0, 600.0, false, Some(3));
     }
 
     #[test]
     fn workbench_layout_default_size_dark_and_light() {
-        assert_workbench_layout(1360.0, 840.0, true, false);
-        assert_workbench_layout(1360.0, 840.0, false, false);
-        assert_workbench_layout(1360.0, 840.0, true, true);
-        assert_workbench_layout(1360.0, 840.0, false, true);
+        assert_workbench_layout(1360.0, 840.0, true, None);
+        assert_workbench_layout(1360.0, 840.0, false, None);
+        assert_workbench_layout(1360.0, 840.0, true, Some(0));
+        assert_workbench_layout(1360.0, 840.0, true, Some(3));
     }
 
     #[test]

@@ -1,12 +1,14 @@
-//! Collapsible bottom analysis drawer for `steric-app`.
+//! Collapsible bottom analysis & RTL workbench drawer for `steric-app`.
 //!
-//! Hosts three studio-grade diagnostic views:
+//! Hosts four studio-grade diagnostic & authoring tabs:
 //! 1. **Timeline Scrubber**: historical rod stroke waveform, steric contact markers, frame stepping,
 //!    and a direct pointer exit back to live simulation.
 //! 2. **Adiabatic Sweep**: dissipation `Q_diss(f)` scaling across clock periods with Landauer
 //!    (`kT ln 2`) reference and CSV export.
 //! 3. **Thermal Stability**: stochastic Langevin thermal jitter and bit-error rate (BER) sweep
 //!    across temperatures with CSV export.
+//! 4. **Verilog RTL**: live syntax-highlighted Verilog editor with starter templates, PDK choice,
+//!    inline diagnostics, and one-click synthesis into the 3D mechanical viewport.
 
 use lumina::{AlignItems, Color, JustifyContent, Overflow, Radius, Role, Signal, Space, View};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
@@ -33,7 +35,7 @@ pub struct RibbonSample {
     pub is_playhead: bool,
 }
 
-/// Snapshot of state required to render the collapsible bottom drawer.
+/// Snapshot of state required to render the timeline & sweep tabs.
 #[derive(Debug, Clone)]
 pub struct DrawerData {
     /// Total frames currently stored in the trace ring buffer.
@@ -50,7 +52,7 @@ pub struct DrawerData {
     pub selected_rod_name: String,
     /// Active material preset for physical-unit formatting.
     pub material: MaterialPreset,
-    /// Downsampled timeline ribbon columns (`<= 72` bars).
+    /// Downsampled timeline ribbon columns (`<= 64` bars).
     pub ribbon: Vec<RibbonSample>,
     /// Cached results from the last adiabatic sweep.
     pub adiabatic_points: Vec<AdiabaticPoint>,
@@ -58,7 +60,7 @@ pub struct DrawerData {
     pub thermal_points: Vec<ThermalPoint>,
 }
 
-/// Action callbacks wired from the workbench into the drawer UI.
+/// Action callbacks wired from the workbench into the timeline & sweep tabs.
 pub struct DrawerActions {
     /// Step scrub frame by signed delta (`-5`, `-1`, `+1`, `+5`).
     pub on_step_frame: Box<dyn Fn(isize)>,
@@ -74,38 +76,36 @@ pub struct DrawerActions {
     pub on_run_thermal: Box<dyn Fn()>,
     /// Export the cached thermal stability sweep points to a user-chosen CSV path.
     pub on_export_thermal: Box<dyn Fn()>,
-    /// Collapse the drawer.
-    pub on_close: Box<dyn Fn()>,
 }
 
-/// Builds the bottom analysis drawer view using Lumina semantic tokens and responsive layout.
-pub fn build_drawer(
-    data: DrawerData,
+/// Builds the persistent drawer shell (tab bar + close button + supplied active tab body).
+///
+/// Keeping the header shell separate from the 10 Hz timeline body ensures that editing Verilog RTL
+/// or reading sweep tables is never interrupted by live physics ticks.
+pub fn build_drawer_shell(
     drawer_tab: &Signal<usize>,
-    scrub_frac: &Signal<f32>,
-    actions: DrawerActions,
+    mode_badge: View,
+    on_close: impl Fn() + 'static,
+    body: View,
 ) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
-    let tab = drawer_tab.get();
-    let is_scrubbing = data.scrub_index.is_some();
-
-    let mode_badge = if is_scrubbing {
-        badge("SCRUB").variant(BadgeVariant::Warning).build()
-    } else {
-        badge("LIVE").variant(BadgeVariant::Success).build()
-    };
 
     let close_btn = icon_button(icons::CLOSE, "Hide analysis drawer")
         .control_size(ControlSize::Small)
         .tooltip("Hide analysis drawer (D)")
-        .on_click(move || (actions.on_close)())
+        .on_click(on_close)
         .build();
 
     let header = with_control_size(ControlSize::Small, || {
         hstack([
             segmented_control(
-                &["Timeline Scrubber", "Adiabatic Sweep", "Thermal Stability"],
+                &[
+                    "Timeline Scrubber",
+                    "Adiabatic Sweep",
+                    "Thermal Stability",
+                    "Verilog RTL",
+                ],
                 drawer_tab,
             )
             .size(ControlSize::Small)
@@ -126,18 +126,6 @@ pub fn build_drawer(
         })
     });
 
-    let body = match tab {
-        1 => build_adiabatic_tab(&data, actions.on_run_adiabatic, actions.on_export_adiabatic),
-        2 => build_thermal_tab(&data, actions.on_run_thermal, actions.on_export_thermal),
-        _ => build_timeline_tab(
-            &data,
-            scrub_frac,
-            actions.on_step_frame,
-            actions.on_jump_frame,
-            actions.on_return_live,
-        ),
-    };
-
     vstack([header, body])
         .gap(Space::None)
         .build()
@@ -148,6 +136,35 @@ pub fn build_drawer(
         })
         .fill_width()
         .fill_height()
+}
+
+/// Builds the live/scrub mode badge for the drawer header.
+pub fn build_drawer_mode_badge(is_scrubbing: bool) -> View {
+    if is_scrubbing {
+        badge("SCRUB").variant(BadgeVariant::Warning).build()
+    } else {
+        badge("LIVE").variant(BadgeVariant::Success).build()
+    }
+}
+
+/// Builds the Timeline Scrubber, Adiabatic Sweep, or Thermal Stability tab body.
+pub fn build_analysis_tab(
+    tab: usize,
+    data: &DrawerData,
+    scrub_frac: &Signal<f32>,
+    actions: DrawerActions,
+) -> View {
+    match tab {
+        1 => build_adiabatic_tab(data, actions.on_run_adiabatic, actions.on_export_adiabatic),
+        2 => build_thermal_tab(data, actions.on_run_thermal, actions.on_export_thermal),
+        _ => build_timeline_tab(
+            data,
+            scrub_frac,
+            actions.on_step_frame,
+            actions.on_jump_frame,
+            actions.on_return_live,
+        ),
+    }
 }
 
 fn build_timeline_tab(
@@ -281,7 +298,6 @@ fn build_timeline_tab(
         .build()
         .with_style(|s| s.min_height(20.0).flex_shrink(0.0));
 
-    // Accessible clickable waveform ribbon with semantic stroke colors and contact dots.
     let ribbon_view = if data.ribbon.is_empty() {
         hstack([label(
             "Collecting physics trace frames — play or step the simulation to populate.",
