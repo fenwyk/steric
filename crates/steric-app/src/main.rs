@@ -1389,7 +1389,12 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     .with_style(|s| s.flex_shrink(0.0));
 
     let circuit_controls = View::new()
-        .with_style(|s| s.flex_shrink(0.0).min_width(0.0).overflow(Overflow::Hidden))
+        .with_style(|s| {
+            s.column()
+                .flex_shrink(0.0)
+                .min_width(0.0)
+                .overflow(Overflow::Hidden)
+        })
         .fill_width()
         .child(component(
             "left-circuit-controls",
@@ -1403,10 +1408,13 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             // Wrap `component(...)` in a static container so `disclosure_group`'s body padding
             // attaches to the wrapper rather than the component root (preventing padding snap/jitter
             // between `blink_tick` full rebuilds and 10 Hz `patch_subtree` updates).
-            View::new().fill_width().child(component(
-                "left-phase-meters",
-                clone!([state, ui], move || build_phase_meters(&state, &ui)),
-            ))
+            View::new()
+                .with_style(|s| s.column())
+                .fill_width()
+                .child(component(
+                    "left-phase-meters",
+                    clone!([state, ui], move || build_phase_meters(&state, &ui)),
+                ))
         }),
     )
     .key("disc-clock-phases")
@@ -1417,24 +1425,27 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         "3D Cutaway & Guides",
         &ui.cutaway_open,
         clone!([state, ui], move || {
-            View::new().fill_width().child(component(
-                "left-cutaway-sliders",
-                clone!([state, ui], move || {
-                    let cur_tier = ui.tier_cutaway.get();
-                    let cur_z = ui.slice_z.get();
-                    let cur_g = ui.guide_alpha.get();
-                    let (eff_z_min, eff_z_max) = match cur_tier {
-                        1 => (0.0_f32, 0.48_f32),
-                        2 => (0.48_f32, 1.0_f32),
-                        _ => (0.0_f32, cur_z),
-                    };
-                    {
-                        let mut st = state.borrow_mut();
-                        st.settings.slice_z_min = eff_z_min;
-                        st.settings.slice_z = eff_z_max;
-                        st.settings.guide_alpha = cur_g;
-                    }
-                    vstack([
+            View::new()
+                .with_style(|s| s.column())
+                .fill_width()
+                .child(component(
+                    "left-cutaway-sliders",
+                    clone!([state, ui], move || {
+                        let cur_tier = ui.tier_cutaway.get();
+                        let cur_z = ui.slice_z.get();
+                        let cur_g = ui.guide_alpha.get();
+                        let (eff_z_min, eff_z_max) = match cur_tier {
+                            1 => (0.0_f32, 0.48_f32),
+                            2 => (0.48_f32, 1.0_f32),
+                            _ => (0.0_f32, cur_z),
+                        };
+                        {
+                            let mut st = state.borrow_mut();
+                            st.settings.slice_z_min = eff_z_min;
+                            st.settings.slice_z = eff_z_max;
+                            st.settings.guide_alpha = cur_g;
+                        }
+                        vstack([
                         label("3D Tier Cutaway").caption().secondary().build(),
                         with_control_size(ControlSize::Small, || {
                             segmented_control(
@@ -1442,6 +1453,7 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                                 &ui.tier_cutaway,
                             )
                             .size(ControlSize::Small)
+                            .full_width(true)
                             .build()
                         }),
                         hstack([
@@ -1489,8 +1501,9 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                     ])
                     .gap(Space::Xs)
                     .build()
-                }),
-            ))
+                    .fill_width()
+                    }),
+                ))
         }),
     )
     .key("disc-cutaway")
@@ -1672,6 +1685,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     with_control_size(ControlSize::Small, || {
                         segmented_control(&["Forward (+1)", "Reverse (-1)"], &ui.rev_dir_sig)
                             .size(ControlSize::Small)
+                            .full_width(true)
                             .build()
                     }),
                 ])
@@ -1686,6 +1700,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             sections.push(with_control_size(ControlSize::Small, || {
                 segmented_control(&["ADD", "SUB", "NOR", "XOR"], &ui.alu_op_sig)
                     .size(ControlSize::Small)
+                    .full_width(true)
                     .build()
             }));
             continue;
@@ -1694,6 +1709,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             sections.push(with_control_size(ControlSize::Small, || {
                 segmented_control(&["ADD", "SUB", "XOR", "ROTL"], &ui.alu_op_sig)
                     .size(ControlSize::Small)
+                    .full_width(true)
                     .build()
             }));
             continue;
@@ -1917,7 +1933,7 @@ fn build_phase_meters(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         );
     }
 
-    vstack(rows).gap(Space::Xs).build()
+    vstack(rows).gap(Space::Xs).build().fill_width()
 }
 
 fn build_rod_list(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -2494,12 +2510,15 @@ fn build_right_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let content = View::new().fill_width().child(component(
-        "right-inspector-body",
-        clone!([state, ui], move || build_right_inspector_content(
-            &state, &ui
-        )),
-    ));
+    let content = View::new()
+        .with_style(|s| s.column())
+        .fill_width()
+        .child(component(
+            "right-inspector-body",
+            clone!([state, ui], move || build_right_inspector_content(
+                &state, &ui
+            )),
+        ));
 
     let scroller = scroll_view(content)
         .controller(&ui.inspector_scroll)
