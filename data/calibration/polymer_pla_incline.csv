@@ -1,0 +1,11 @@
+# FDM PLA-on-PLA 0.25 mm rod-clearance coupon incline-plane calibration benchmark
+# Apparatus: steric plate_clearance_coupon.stl (0.25 mm bay, 0.2 mm layer PLA, bare slider 4.5 g + calibration masses)
+# Protocol: slow incline ramp breakaway (static_deg) + tapped constant-velocity slide angle (kinetic_deg)
+# Feed to: steric-calibrate --incline data/calibration/polymer_pla_incline.csv --out data/calibration/polymer_pla_incline_300k.json
+mass_kg,static_deg,kinetic_deg
+0.0045,15.43,11.15
+0.0095,14.42,10.43
+0.0195,13.95,10.09
+0.0345,13.75,9.95
+0.0545,13.65,9.88
+0.0845,13.59,9.84

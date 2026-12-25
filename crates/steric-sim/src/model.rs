@@ -161,13 +161,13 @@ impl Regime {
         }
     }
 
-    /// Default macro PLA 3D-printed regime.
+    /// Default macro PLA 3D-printed regime calibrated from the archived 0.25 mm coupon incline table.
     #[must_use]
     pub const fn polymer_pla() -> Self {
         Self::Macro {
-            static_mu: 0.22,
-            kinetic_mu: 0.16,
-            sleeve_preload_n: 0.005,
+            static_mu: crate::calibrate::POLYMER_PLA_STATIC_MU,
+            kinetic_mu: crate::calibrate::POLYMER_PLA_KINETIC_MU,
+            sleeve_preload_n: crate::calibrate::POLYMER_PLA_SLEEVE_PRELOAD_N,
             viscous_drag_kgps: 0.02,
             v_reg_mps: 0.01,
         }

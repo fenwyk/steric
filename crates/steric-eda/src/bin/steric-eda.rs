@@ -8,16 +8,16 @@ use std::path::PathBuf;
 use steric_eda::{
     DrcSeverity, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, PebbleSchedule, RevSramOptions,
     SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
-    assemble_pendulum, bennett_compile_netlist, build_accumulator_4bit_netlist,
-    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
-    build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
-    build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
-    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
-    lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib,
-    parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
-    run_full_drc, run_reversible_drc, synthesize_rev_risc16_with_sram, synthesize_rev_sram,
-    synthesize_rev_sram_with_port, synthesize_streaming_computer, synthesize_streaming_rev_risc4,
-    synthesize_streaming_rev_risc16,
+    assemble_pendulum, audit_ascii_stl_mesh, bennett_compile_netlist,
+    build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist, build_counter_2bit_netlist,
+    build_cuccaro_adder_rev, build_fredkin_rev, build_full_adder_netlist,
+    build_mini_risc_4bit_netlist, build_pendulum_risc4_rev, build_rev_alu4_rev,
+    build_rev_alu16_rev, build_rev_risc16_rev, compute_layout_stats, export_printable_assembly_stl,
+    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, lower_rev_netlist,
+    parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
+    place_and_route_sequential_with_pdk, run_full_drc, run_reversible_drc,
+    synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
+    synthesize_streaming_computer, synthesize_streaming_rev_risc4, synthesize_streaming_rev_risc16,
 };
 use steric_sim::MaterialPreset;
 
@@ -37,7 +37,9 @@ fn main() {
     let mut out_json: Option<PathBuf> = None;
     let mut stl_scale_mm: Option<f32> = None;
     let mut stl_clearance_mm = 0.25_f32;
+    let mut stl_chamfer_mm = 0.30_f32;
     let mut include_frame = true;
+    let mut include_coupon = true;
 
     let mut i = 0;
     while i < args.len() {
@@ -124,8 +126,19 @@ fn main() {
                     stl_clearance_mm = v;
                 }
             }
+            "--stl-chamfer" => {
+                i += 1;
+                if let Some(p) = args.get(i)
+                    && let Ok(v) = p.parse::<f32>()
+                {
+                    stl_chamfer_mm = v.max(0.0);
+                }
+            }
             "--no-frame" => {
                 include_frame = false;
+            }
+            "--no-coupon" => {
+                include_coupon = false;
             }
             "--circuit" => {
                 i += 1;
@@ -139,7 +152,7 @@ fn main() {
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
-                     \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
+                     \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
                      and reversible targets (--real, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, cuccaro*) to 2-Tier 3D Mirror P&R."
                 );
@@ -559,18 +572,32 @@ fn main() {
                 include_carrier_frame: include_frame,
                 include_camshaft_clock: include_frame,
                 clearance_mm: stl_clearance_mm,
+                elephant_foot_chamfer_mm: stl_chamfer_mm,
+                include_clearance_coupon: include_coupon,
                 ..StlExportOptions::default()
             },
         );
+        let audit = audit_ascii_stl_mesh(&stl);
         if let Err(err) = fs::write(&path, stl) {
             eprintln!("Failed to write {}: {err}", path.display());
             std::process::exit(1);
         }
+        let dims = audit.extents_mm();
         println!(
-            "Wrote printable ASCII STL ({:.1} mm/stroke, {:.2} mm clearance, frame={include_frame}): {}",
+            "Wrote printable ASCII STL ({:.1} mm/stroke, {:.2} mm clearance, {:.2} mm chamfer, frame={include_frame}): {} ({} tris, {:.1} x {:.1} x {:.1} mm, {})",
             mm,
             stl_clearance_mm,
-            path.display()
+            stl_chamfer_mm,
+            path.display(),
+            audit.triangle_count,
+            dims[0],
+            dims[1],
+            dims[2],
+            if audit.is_watertight_manifold() {
+                "watertight manifold"
+            } else {
+                "non-manifold!"
+            }
         );
     }
 
@@ -591,22 +618,42 @@ fn main() {
                 include_carrier_frame: include_frame,
                 include_camshaft_clock: include_frame,
                 clearance_mm: stl_clearance_mm,
+                elephant_foot_chamfer_mm: stl_chamfer_mm,
+                include_clearance_coupon: include_coupon,
                 ..StlExportOptions::default()
             },
         );
+        println!(
+            "Wrote {} ready-to-slice STL build plate(s) to {} ({:.1} mm/stroke, {:.2} mm clearance, {:.2} mm chamfer):",
+            plates.len(),
+            dir.display(),
+            mm,
+            stl_clearance_mm,
+            stl_chamfer_mm
+        );
         for (fname, content) in &plates {
             let p = dir.join(fname);
+            let audit = audit_ascii_stl_mesh(content);
             if let Err(err) = fs::write(&p, content) {
                 eprintln!("Failed to write {}: {err}", p.display());
                 std::process::exit(1);
             }
+            let dims = audit.extents_mm();
+            println!(
+                "  {:<28} {:>6} tris | {:>5.1} x {:>5.1} x {:>4.1} mm | z_min={:.2} mm | {}",
+                fname,
+                audit.triangle_count,
+                dims[0],
+                dims[1],
+                dims[2],
+                audit.min_mm[2],
+                if audit.is_watertight_manifold() {
+                    "watertight manifold"
+                } else {
+                    "NON-MANIFOLD"
+                }
+            );
         }
-        println!(
-            "Wrote {} ready-to-slice STL build plate(s) to {} ({:.1} mm/stroke)",
-            plates.len(),
-            dir.display(),
-            mm
-        );
     }
 
     if errors > 0 {

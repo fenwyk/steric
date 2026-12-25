@@ -1,6 +1,6 @@
 # `steric` — Phase 3 Roadmap (Programmable Mechanical Silicon)
 
-> **Status:** Active — **P3-A & P3-B Complete**, ready for **P3-C** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
+> **Status:** Active — **P3-A, P3-B & P3-C Complete**, ready for **P3-D** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
 > **Baseline:** `steric` ships a LAMMPS AIREBO–calibrated reduced-order BAOAB + Coulomb engine (`steric-sim`) with coupled $Q = 10^6$ resonant flywheels, entropy-scrub checkpoints, and a `198.7 M rod-steps/s` WGSL zero-scatter CSR GPU compute backend (`100k+` rods); a full reversible mechanical EDA pipeline (`steric-eda`) spanning Verilog RTL, Yosys, RevLib `.real`, Pendulum ASM, autonomous 8-phase streaming `rev_risc4` (single & TMR), parameterized 2-Tier 3D Mirror mechanical SRAM (`rev_sram(words, bits)` up to 1 Kbit), and `rev_risc16_soc`; and a native + `wasm32` WebGPU 3D CAD workbench (`steric-app`) with animated 3D flywheels/camshafts and zero-copy GPU compute rendering.
 
 ---
@@ -63,7 +63,14 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 
 ---
 
-## P3-C — Printable Hand-Crank "Desktop Fab" Kit & Real `PolymerMm` Bench Calibration
+## P3-C — Printable Hand-Crank "Desktop Fab" Kit & Real `PolymerMm` Bench Calibration ✅ Complete
+
+**Shipped Results:**
+- **Complete Printable Hand-Crank "Desktop Fab" Kit (`crates/steric-eda/src/export.rs`, `steric-eda` CLI):**
+  - Added `StlMeshAudit` + `audit_ascii_stl_mesh` (exact half-edge watertight 2-manifold & millimeter bounds verification), `45°` bottom elephant-foot chamfers (`elephant_foot_chamfer_mm = 0.30 mm` default, `--stl-chamfer`), octagonal keyed camshafts, ergonomic offset hand-crank arm + knurled finger-grip handle, phase-offset eccentric cam lobes with raised keying bosses, `-X` camshaft bearing journal cradles, 4 stepped tapered snap-fit housing alignment dowels + matching top retaining cap frame, compact 2D shelf bed packing, and companion `plate_clearance_coupon.stl` (`0.15 / 0.25 / 0.35 mm` tactile-pipped slotted gauge block + `45 mm` test slider rod, toggleable via `--no-coupon`).
+  - Verified all plates of both `rev_fredkin` (`plate_frame` `68.2×135.5×9.7 mm`, `plate_rods` `197.0×14.8×2.0 mm`, `plate_camshaft` `25.4×70.6×11.0 mm`, `plate_clearance_coupon` `45.0×19.9×5.1 mm`) and `cuccaro1` (`plate_frame` `202.1×167.3×14.5 mm`, `plate_rods` `196.5×86.8×2.0 mm`, `plate_camshaft` `69.8×86.5×11.0 mm`, `plate_clearance_coupon` `45.0×19.9×5.1 mm`) fit cleanly within a standard `220×220 mm` desktop FDM build plate, sit at `z_min = 0.00 mm`, and pass exact watertight 2-manifold auditing (`0` open edges, `0` non-manifold edges, `0` degenerate triangles).
+- **Incline-Plane Macro Friction Calibration (`crates/steric-sim/src/calibrate.rs`, `steric-calibrate --incline`, `data/calibration/`):**
+  - Added `InclineSample`, `InclineFrictionFit`, `parse_incline_csv`, `fit_incline_friction`, `calibrate_polymer_incline_profile`, `CalibratedMaterial::polymer_pla_incline()`, and `steric-calibrate --incline FILE.csv`, wiring calibrated FDM PLA-on-PLA 0.25 mm coupon constants (`mu_s = 0.2398`, `mu_k = 0.1721`, `sleeve_preload_n = 6.55 mN`, `R² = 1.00000`, `static RMSE = 0.023 mN`, `kinetic RMSE = 0.036 mN`) into `Regime::polymer_pla()` and `MaterialPreset::PolymerMm.calibration_provenance()`, with archived CSV + JSON provenance under `data/calibration/polymer_pla_incline.{csv,_300k.json}` and `< 1%` synthetic + archived recovery verified in CI.
 
 **Problem solved:** Closes Phase 2 P3 Item 3 by making `--split-plates` models genuinely print-and-crank ready out of the box and closing the empirical macro-friction calibration loop.
 

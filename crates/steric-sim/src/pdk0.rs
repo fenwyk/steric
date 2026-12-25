@@ -65,9 +65,7 @@ impl MaterialPreset {
     pub const fn calibration_provenance(self) -> &'static str {
         match self {
             Self::DiamondNm => crate::calibrate::DIAMOND_100_AIREBO_PROVENANCE,
-            Self::PolymerMm => {
-                "Nominal 3D-printed PLA rod-sleeve macro preset (mu_s=0.22, mu_k=0.16)"
-            }
+            Self::PolymerMm => crate::calibrate::POLYMER_PLA_PROVENANCE,
         }
     }
 }

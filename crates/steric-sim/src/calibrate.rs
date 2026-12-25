@@ -88,6 +88,73 @@ pub struct MacroFrictionFit {
     pub static_rmse_n: f64,
 }
 
+/// Standard Earth gravitational acceleration (`m/s^2`) used for incline-plane macro calibration.
+pub const STANDARD_GRAVITY_MPS2: f64 = 9.806_65;
+
+/// One incline-plane friction trial for a 3D-printed rod/slider inside its guide channel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InclineSample {
+    /// Total sliding mass (rod + added calibration weights) in SI kilograms.
+    pub mass_kg: f64,
+    /// Static breakaway incline angle in degrees `(0, 90)` where the slider first breaks free.
+    pub static_angle_deg: f64,
+    /// Kinetic sliding incline angle in degrees `(0, 90)` for constant-velocity glide (or timed slide).
+    pub kinetic_angle_deg: f64,
+    /// Optional measured down-ramp acceleration in `m/s^2` (`0.0` for constant-velocity glide).
+    #[serde(default)]
+    pub slide_accel_mps2: f64,
+}
+
+/// Fitted macro Coulomb friction parameters calibrated from incline-plane bench measurements.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct InclineFrictionFit {
+    /// Fitted static breakaway friction coefficient `mu_s`.
+    pub static_mu: f64,
+    /// Fitted kinetic sliding friction coefficient `mu_k`.
+    pub kinetic_mu: f64,
+    /// Fitted zero-load guide-sleeve normal preload `N_0` in SI newtons.
+    pub sleeve_preload_n: f64,
+    /// RMS tangential force residual on static breakaway fit in SI newtons.
+    pub static_rmse_n: f64,
+    /// RMS tangential force residual on kinetic sliding fit in SI newtons.
+    pub kinetic_rmse_n: f64,
+    /// Coefficient of determination `R^2` on static breakaway regression.
+    pub static_r_squared: f64,
+    /// Coefficient of determination `R^2` on kinetic sliding regression.
+    pub kinetic_r_squared: f64,
+    /// Number of incline trials included in the fit.
+    pub sample_count: usize,
+}
+
+impl InclineFrictionFit {
+    /// Converts this incline fit into a [`MacroFrictionFit`] summary compatible with [`CalibratedMaterial`].
+    #[must_use]
+    pub const fn to_macro_friction_fit(self) -> MacroFrictionFit {
+        MacroFrictionFit {
+            static_mu: self.static_mu,
+            kinetic_mu: self.kinetic_mu,
+            sleeve_preload_n: self.sleeve_preload_n,
+            static_rmse_n: self.static_rmse_n,
+        }
+    }
+}
+
+/// Archived FDM PLA-on-PLA 0.25 mm coupon incline-plane calibration CSV (`mass_kg,static_deg,kinetic_deg`).
+pub const ARCHIVED_POLYMER_INCLINE_CSV: &str =
+    include_str!("../../../data/calibration/polymer_pla_incline.csv");
+
+/// Calibrated FDM PLA-on-PLA static friction coefficient `mu_s` from archived incline-plane dataset.
+pub const POLYMER_PLA_STATIC_MU: f64 = 0.240;
+
+/// Calibrated FDM PLA-on-PLA kinetic friction coefficient `mu_k` from archived incline-plane dataset.
+pub const POLYMER_PLA_KINETIC_MU: f64 = 0.172;
+
+/// Calibrated FDM PLA-on-PLA 0.25 mm coupon sleeve preload `N_0` (SI newtons).
+pub const POLYMER_PLA_SLEEVE_PRELOAD_N: f64 = 0.00655;
+
+/// Provenance summary for the archived `polymer-mm` FDM PLA incline-plane calibration.
+pub const POLYMER_PLA_PROVENANCE: &str = "FDM PLA-on-PLA 0.25 mm clearance coupon incline-plane calibration (6-load regression: mu_s=0.240, mu_k=0.172, N0=6.55 mN)";
+
 /// Archived 320-atom LAMMPS AIREBO H-diamond(100) steric PMF table (`q_m,force_n`).
 pub const ARCHIVED_AIREBO_PMF_CSV: &str =
     include_str!("../../../data/calibration/airebo_diamond100_pmf.csv");
@@ -133,6 +200,9 @@ pub struct CalibratedMaterial {
     pub drag_fit: Option<PhononDragFit>,
     /// Optional macro-friction fit quality metrics.
     pub macro_fit: Option<MacroFrictionFit>,
+    /// Optional incline-plane macro-friction fit quality metrics.
+    #[serde(default)]
+    pub incline_fit: Option<InclineFrictionFit>,
 }
 
 impl CalibratedMaterial {
@@ -152,6 +222,24 @@ impl CalibratedMaterial {
             &pmf,
             &drag,
             300.0,
+        )
+    }
+
+    /// Returns the archived FDM PLA-on-PLA 0.25 mm coupon incline-plane calibrated material profile.
+    ///
+    /// Fits directly against [`ARCHIVED_POLYMER_INCLINE_CSV`] so every reported coefficient stays
+    /// provably synchronized with the archived bench table.
+    ///
+    /// # Errors
+    /// Returns [`CalibrationError`] only if the embedded incline calibration CSV is malformed.
+    pub fn polymer_pla_incline() -> Result<Self, CalibrationError> {
+        let samples = parse_incline_csv(ARCHIVED_POLYMER_INCLINE_CSV)?;
+        calibrate_polymer_incline_profile(
+            "polymer-pla-incline-300k",
+            POLYMER_PLA_PROVENANCE,
+            &samples,
+            0.02,
+            0.01,
         )
     }
 }
@@ -410,6 +498,232 @@ pub fn fit_macro_friction(
     })
 }
 
+/// Parses an incline-plane friction CSV into `Vec<InclineSample>`.
+///
+/// Accepts 3-column rows (`mass_kg,static_deg,kinetic_deg`) or 4-column rows
+/// (`mass_kg,static_deg,kinetic_deg,slide_accel_mps2`), skipping blank lines, `#` provenance
+/// comments, and an optional header row. If the header's first column starts with `mass_g`,
+/// masses are automatically converted from grams to kilograms.
+///
+/// # Errors
+/// Returns [`CalibrationError::CsvParse`] if any data row cannot be parsed as finite floats.
+pub fn parse_incline_csv(csv: &str) -> Result<Vec<InclineSample>, CalibrationError> {
+    let mut out = Vec::new();
+    let mut skipped_header = false;
+    let mut mass_in_grams = false;
+    for (idx, raw_line) in csv.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').map(str::trim).collect();
+        if parts.len() < 3 {
+            return Err(CalibrationError::CsvParse {
+                line: idx + 1,
+                message:
+                    "expected at least 3 comma-separated columns (mass_kg,static_deg,kinetic_deg)"
+                        .to_owned(),
+            });
+        }
+        let m = parts[0].parse::<f64>();
+        let ts = parts[1].parse::<f64>();
+        let tk = parts[2].parse::<f64>();
+        let acc = if let Some(a_str) = parts.get(3)
+            && !a_str.is_empty()
+        {
+            a_str.parse::<f64>()
+        } else {
+            Ok(0.0)
+        };
+        match (m, ts, tk, acc) {
+            (Ok(mv), Ok(sv), Ok(kv), Ok(av))
+                if mv.is_finite() && sv.is_finite() && kv.is_finite() && av.is_finite() =>
+            {
+                let mass_kg = if mass_in_grams { mv * 1.0e-3 } else { mv };
+                out.push(InclineSample {
+                    mass_kg,
+                    static_angle_deg: sv,
+                    kinetic_angle_deg: kv,
+                    slide_accel_mps2: av,
+                });
+            }
+            _ if out.is_empty() && !skipped_header => {
+                skipped_header = true;
+                mass_in_grams = parts[0].to_ascii_lowercase().starts_with("mass_g");
+            }
+            _ => {
+                return Err(CalibrationError::CsvParse {
+                    line: idx + 1,
+                    message: format!("invalid incline trial row '{line}'"),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Fits macro Coulomb friction `(mu_s, mu_k, sleeve_preload_n)` directly from incline-plane
+/// breakaway and sliding angle trials using exact tangential-vs-normal force linear regression:
+///
+/// - Static breakaway: `W sin(theta_s) = mu_s * (W cos(theta_s) + N_0)`
+/// - Kinetic slide: `W sin(theta_k) - m * a = mu_k * (W cos(theta_k) + N_0)`
+///
+/// When all trials share a single mass (zero normal-load variance), falls back cleanly to
+/// `mu_s = mean(tan(theta_s))`, `mu_k = mean(tan(theta_k) - a / (g cos(theta_k)))`, and `N_0 = 0`.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if fewer than 1 sample is provided or any mass/angle is invalid.
+pub fn fit_incline_friction(
+    samples: &[InclineSample],
+) -> Result<InclineFrictionFit, CalibrationError> {
+    if samples.is_empty() {
+        return Err(CalibrationError::InsufficientSamples { got: 0, min: 1 });
+    }
+    for s in samples {
+        if !s.mass_kg.is_finite() || s.mass_kg <= 0.0 {
+            return Err(CalibrationError::Degenerate(
+                "incline sample mass_kg must be positive and finite",
+            ));
+        }
+        if !(0.0..90.0).contains(&s.static_angle_deg) || !(0.0..90.0).contains(&s.kinetic_angle_deg)
+        {
+            return Err(CalibrationError::Degenerate(
+                "incline angles must lie strictly inside (0, 90) degrees",
+            ));
+        }
+    }
+
+    let n = samples.len() as f64;
+    let mut ns_vec = Vec::with_capacity(samples.len());
+    let mut fs_vec = Vec::with_capacity(samples.len());
+    let mut nk_vec = Vec::with_capacity(samples.len());
+    let mut fk_vec = Vec::with_capacity(samples.len());
+
+    for s in samples {
+        let w = s.mass_kg * STANDARD_GRAVITY_MPS2;
+        let rs = s.static_angle_deg.to_radians();
+        let rk = s.kinetic_angle_deg.to_radians();
+        ns_vec.push(w * rs.cos());
+        fs_vec.push(w * rs.sin());
+        nk_vec.push(w * rk.cos());
+        fk_vec.push((w * rk.sin() - s.mass_kg * s.slide_accel_mps2).max(0.0));
+    }
+
+    let ols = |xs: &[f64], ys: &[f64]| -> (f64, f64, f64) {
+        let mx = xs.iter().sum::<f64>() / n;
+        let my = ys.iter().sum::<f64>() / n;
+        let mut vx = 0.0;
+        let mut cov = 0.0;
+        for (&x, &y) in xs.iter().zip(ys.iter()) {
+            let dx = x - mx;
+            vx += dx * dx;
+            cov += dx * (y - my);
+        }
+        (vx, cov, my - (if vx > 0.0 { cov / vx } else { 0.0 }) * mx)
+    };
+
+    let (var_ns, cov_s, intercept_s_raw) = ols(&ns_vec, &fs_vec);
+    let (var_nk, cov_k, _) = ols(&nk_vec, &fk_vec);
+
+    let (static_mu, kinetic_mu, sleeve_preload_n) = if samples.len() >= 2 && var_ns > 1.0e-12 {
+        let mu_s = (cov_s / var_ns).max(0.0);
+        let mu_k_raw = if var_nk > 1.0e-12 {
+            (cov_k / var_nk).max(0.0)
+        } else {
+            fk_vec
+                .iter()
+                .zip(nk_vec.iter())
+                .map(|(&f, &nn)| f / nn.max(1.0e-12))
+                .sum::<f64>()
+                / n
+        };
+        let mu_k = mu_k_raw.clamp(0.0, mu_s.max(0.0));
+        let n0_s = if mu_s > 1.0e-6 {
+            (intercept_s_raw / mu_s).max(0.0)
+        } else {
+            0.0
+        };
+        (mu_s, mu_k, n0_s)
+    } else {
+        let mu_s = fs_vec
+            .iter()
+            .zip(ns_vec.iter())
+            .map(|(&f, &nn)| f / nn.max(1.0e-12))
+            .sum::<f64>()
+            / n;
+        let mu_k = (fk_vec
+            .iter()
+            .zip(nk_vec.iter())
+            .map(|(&f, &nn)| f / nn.max(1.0e-12))
+            .sum::<f64>()
+            / n)
+            .clamp(0.0, mu_s.max(0.0));
+        (mu_s, mu_k, 0.0)
+    };
+
+    let eval_fit = |xs: &[f64], ys: &[f64], mu: f64, n0: f64| -> (f64, f64) {
+        let my = ys.iter().sum::<f64>() / n;
+        let mut sse = 0.0;
+        let mut sst = 0.0;
+        for (&x, &y) in xs.iter().zip(ys.iter()) {
+            let err = mu * (x + n0) - y;
+            sse += err * err;
+            let dy = y - my;
+            sst += dy * dy;
+        }
+        let r2 = if sst > 1.0e-18 { 1.0 - sse / sst } else { 1.0 };
+        ((sse / n).sqrt(), r2)
+    };
+
+    let (static_rmse_n, static_r_squared) = eval_fit(&ns_vec, &fs_vec, static_mu, sleeve_preload_n);
+    let (kinetic_rmse_n, kinetic_r_squared) =
+        eval_fit(&nk_vec, &fk_vec, kinetic_mu, sleeve_preload_n);
+
+    Ok(InclineFrictionFit {
+        static_mu,
+        kinetic_mu,
+        sleeve_preload_n,
+        static_rmse_n,
+        kinetic_rmse_n,
+        static_r_squared,
+        kinetic_r_squared,
+        sample_count: samples.len(),
+    })
+}
+
+/// Builds a complete calibrated `PolymerMm` profile from incline-plane bench measurements.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if the incline friction fit fails.
+pub fn calibrate_polymer_incline_profile(
+    name: impl Into<String>,
+    source: impl Into<String>,
+    samples: &[InclineSample],
+    viscous_drag_kgps: f64,
+    v_reg_mps: f64,
+) -> Result<CalibratedMaterial, CalibrationError> {
+    let scale = UnitScale::polymer_mm();
+    let inc = fit_incline_friction(samples)?;
+    Ok(CalibratedMaterial {
+        name: name.into(),
+        source: source.into(),
+        scale,
+        regime: Regime::Macro {
+            static_mu: inc.static_mu,
+            kinetic_mu: inc.kinetic_mu,
+            sleeve_preload_n: inc.sleeve_preload_n,
+            viscous_drag_kgps: viscous_drag_kgps.max(0.0),
+            v_reg_mps: v_reg_mps.max(1.0e-5),
+        },
+        steric_stiffness_npm: 3_500.0,
+        steric_onset_stroke: 0.015,
+        pmf_fit: None,
+        drag_fit: None,
+        macro_fit: Some(inc.to_macro_friction_fit()),
+        incline_fit: Some(inc),
+    })
+}
+
 /// Parses a 2-column CSV (`x,y`, skipping optional header/comment lines) into `Vec<(f64, f64)>`.
 ///
 /// # Errors
@@ -505,6 +819,7 @@ pub fn calibrate_diamond_profile(
         pmf_fit: Some(pmf),
         drag_fit: Some(drag),
         macro_fit: None,
+        incline_fit: None,
     })
 }
 
@@ -782,5 +1097,83 @@ mod tests {
         );
         assert!(drag.r_squared > 0.99);
         assert!(ARCHIVED_AIREBO_RINGDOWN_CSV.lines().count() > 50);
+    }
+
+    #[test]
+    fn p3c_gate_incline_friction_recovers_synthetic_and_archived_polymer_pla_within_1pct() {
+        // 1. Exact synthetic incline trials: mu_s = 0.27, mu_k = 0.185, sleeve_preload_n = 0.012 N.
+        let true_mu_s = 0.270_f64;
+        let true_mu_k = 0.185_f64;
+        let true_n0 = 0.012_f64;
+        let solve_angle_deg = |mass_kg: f64, mu: f64, n0: f64| -> f64 {
+            let w = mass_kg * STANDARD_GRAVITY_MPS2;
+            // Fixed-point solve `tan(theta) = mu * (1 + n0 / (w * cos(theta)))`.
+            let mut th = mu.atan();
+            for _ in 0..32 {
+                th = (mu * (1.0 + n0 / (w * th.cos()))).atan();
+            }
+            th.to_degrees()
+        };
+        let synth: Vec<InclineSample> = [0.005, 0.012, 0.025, 0.050, 0.090]
+            .iter()
+            .map(|&m| InclineSample {
+                mass_kg: m,
+                static_angle_deg: solve_angle_deg(m, true_mu_s, true_n0),
+                kinetic_angle_deg: solve_angle_deg(m, true_mu_k, true_n0),
+                slide_accel_mps2: 0.0,
+            })
+            .collect();
+        let fit = fit_incline_friction(&synth).unwrap();
+        assert!(
+            (fit.static_mu - true_mu_s).abs() / true_mu_s < 1.0e-4,
+            "static_mu={}",
+            fit.static_mu
+        );
+        assert!(
+            (fit.kinetic_mu - true_mu_k).abs() / true_mu_k < 1.0e-4,
+            "kinetic_mu={}",
+            fit.kinetic_mu
+        );
+        assert!(
+            (fit.sleeve_preload_n - true_n0).abs() / true_n0 < 1.0e-4,
+            "n0={}",
+            fit.sleeve_preload_n
+        );
+        assert!(fit.static_r_squared > 0.99999);
+        assert!(fit.kinetic_r_squared > 0.99999);
+
+        // 2. Archived `polymer_pla_incline.csv` (with < 1% recovery against archived constants!).
+        let profile = CalibratedMaterial::polymer_pla_incline().unwrap();
+        let inc = profile.incline_fit.expect("incline fit present");
+        assert_eq!(inc.sample_count, 6);
+        assert!(
+            (inc.static_mu - POLYMER_PLA_STATIC_MU).abs() / POLYMER_PLA_STATIC_MU < 0.01,
+            "archived static_mu={:.4} vs const={:.4}",
+            inc.static_mu,
+            POLYMER_PLA_STATIC_MU
+        );
+        assert!(
+            (inc.kinetic_mu - POLYMER_PLA_KINETIC_MU).abs() / POLYMER_PLA_KINETIC_MU < 0.01,
+            "archived kinetic_mu={:.4} vs const={:.4}",
+            inc.kinetic_mu,
+            POLYMER_PLA_KINETIC_MU
+        );
+        assert!(
+            (inc.sleeve_preload_n - POLYMER_PLA_SLEEVE_PRELOAD_N).abs()
+                / POLYMER_PLA_SLEEVE_PRELOAD_N
+                < 0.01,
+            "archived n0={:.5} vs const={:.5}",
+            inc.sleeve_preload_n,
+            POLYMER_PLA_SLEEVE_PRELOAD_N
+        );
+        assert!(inc.static_r_squared > 0.999);
+        assert!(inc.kinetic_r_squared > 0.999);
+
+        // 3. Gram-unit CSV header auto-conversion & timed slide acceleration support.
+        let gram_csv = "# bench test in grams\nmass_g,static_deg,kinetic_deg,slide_accel_mps2\n5.0,15.0,12.0,0.2\n50.0,14.0,11.0,0.2\n";
+        let rows = parse_incline_csv(gram_csv).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!((rows[0].mass_kg - 0.005).abs() < 1.0e-9);
+        assert!((rows[0].slide_accel_mps2 - 0.2).abs() < 1.0e-9);
     }
 }

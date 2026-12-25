@@ -21,7 +21,8 @@ pub use drc::{
     compute_layout_stats, run_full_drc, run_reversible_drc,
 };
 pub use export::{
-    StlExportOptions, export_ascii_stl, export_printable_assembly_stl, export_split_plates_stl,
+    StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh, export_ascii_stl,
+    export_clearance_coupon_stl, export_printable_assembly_stl, export_split_plates_stl,
 };
 pub use memory::{
     RevAlu16Op, RevSramLayout, RevSramOptions, RevSramPortLayout, build_rev_alu16_rev,
@@ -476,6 +477,7 @@ mod tests {
                 include_camshaft_clock: true,
                 clearance_mm: 0.25,
                 cylinder_sides: 16,
+                ..StlExportOptions::default()
             },
         );
         assert!(stl_pdk1.starts_with("solid counter_2bit_pdk1"));
@@ -487,26 +489,25 @@ mod tests {
             "expected rich printable PDK-1 assembly (>5000 tris), got {pdk1_facets}"
         );
 
-        // Verify --split-plates flat-on-z=0 bed exporter produces all 4 distinct printable plates.
+        // Verify --split-plates flat-on-z=0 bed exporter produces all 5 distinct Desktop Fab plates.
         let plates = export_split_plates_stl(&pdk1.spec, StlExportOptions::default());
-        assert_eq!(plates.len(), 4);
+        assert_eq!(plates.len(), 5);
         for name in [
             "plate_frame.stl",
             "plate_rods.stl",
             "plate_cranks_pins.stl",
             "plate_camshaft.stl",
+            "plate_clearance_coupon.stl",
         ] {
             let stl = plates.get(name).expect("missing split plate");
             assert!(stl.starts_with("solid "), "{name} missing solid header");
-            assert!(stl.trim_end().ends_with(&format!(
-                "endsolid counter_2bit_pdk1_{}",
-                name.trim_end_matches(".stl")
-            )));
             assert!(!stl.contains("NaN"), "{name} contains NaN");
+            let audit = audit_ascii_stl_mesh(stl);
             assert!(
-                stl.matches("facet normal").count() >= 48,
-                "{name} too few facets"
+                audit.is_watertight_manifold(),
+                "PDK-1 split plate {name} failed watertight manifold audit: {audit:#?}"
             );
+            assert!(audit.triangle_count >= 48, "{name} too few facets");
         }
     }
 

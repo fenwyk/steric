@@ -1,0 +1,38 @@
+{
+  "name": "polymer-pla-incline-300k",
+  "source": "Incline-plane CSV (data/calibration/polymer_pla_incline.csv)",
+  "scale": {
+    "length_m": 0.003,
+    "mass_kg": 0.00034,
+    "time_s": 0.001
+  },
+  "regime": {
+    "Macro": {
+      "static_mu": 0.23981334353090872,
+      "kinetic_mu": 0.1721097488703833,
+      "sleeve_preload_n": 0.006554095852801956,
+      "viscous_drag_kgps": 0.02,
+      "v_reg_mps": 0.01
+    }
+  },
+  "steric_stiffness_npm": 3500.0,
+  "steric_onset_stroke": 0.015,
+  "pmf_fit": null,
+  "drag_fit": null,
+  "macro_fit": {
+    "static_mu": 0.23981334353090872,
+    "kinetic_mu": 0.1721097488703833,
+    "sleeve_preload_n": 0.006554095852801956,
+    "static_rmse_n": 0.000022849773268165324
+  },
+  "incline_fit": {
+    "static_mu": 0.23981334353090872,
+    "kinetic_mu": 0.1721097488703833,
+    "sleeve_preload_n": 0.006554095852801956,
+    "static_rmse_n": 0.000022849773268165324,
+    "kinetic_rmse_n": 0.000035623834656050933,
+    "static_r_squared": 0.9999998711932594,
+    "kinetic_r_squared": 0.999999408172842,
+    "sample_count": 6
+  }
+}

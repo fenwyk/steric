@@ -1,5 +1,6 @@
 //! `steric-calibrate` CLI: export runnable LAMMPS AIREBO calibration decks and fit compact
-//! `steric-sim` parameters from MD PMF / drag CSV files (or analytical diamondoid reference).
+//! `steric-sim` parameters from MD PMF / drag CSV files, analytical diamondoid reference, or
+//! macro 3D-printed incline-plane friction trials (`--incline`).
 
 use std::env;
 use std::fs;
@@ -7,8 +8,8 @@ use std::path::PathBuf;
 
 use steric_sim::UnitScale;
 use steric_sim::calibrate::{
-    calibrate_diamond_profile, export_lammps_diamond_deck, parse_two_col_csv,
-    synthetic_diamond_lj_pmf,
+    calibrate_diamond_profile, calibrate_polymer_incline_profile, export_lammps_diamond_deck,
+    parse_incline_csv, parse_two_col_csv, synthetic_diamond_lj_pmf,
 };
 
 fn main() {
@@ -16,8 +17,11 @@ fn main() {
     let mut export_dir: Option<PathBuf> = None;
     let mut pmf_csv: Option<PathBuf> = None;
     let mut drag_csv: Option<PathBuf> = None;
+    let mut incline_csv: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
     let mut temp_k = 300.0_f64;
+    let mut viscous_drag_kgps = 0.02_f64;
+    let mut v_reg_mps = 0.01_f64;
 
     let mut i = 0;
     while i < args.len() {
@@ -40,6 +44,28 @@ fn main() {
                     drag_csv = Some(PathBuf::from(p));
                 }
             }
+            "--incline" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    incline_csv = Some(PathBuf::from(p));
+                }
+            }
+            "--viscous-drag" => {
+                i += 1;
+                if let Some(v) = args.get(i)
+                    && let Ok(val) = v.parse::<f64>()
+                {
+                    viscous_drag_kgps = val;
+                }
+            }
+            "--v-reg" => {
+                i += 1;
+                if let Some(v) = args.get(i)
+                    && let Ok(val) = v.parse::<f64>()
+                {
+                    v_reg_mps = val;
+                }
+            }
             "--out" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -57,8 +83,11 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-calibrate [--export-lammps DIR] [--pmf pmf.csv] [--drag drag.csv]\n\
+                     \x20                       [--incline incline.csv] [--viscous-drag 0.02] [--v-reg 0.01]\n\
                      \x20                       [--temp-k 300] [--out calibrated.json]\n\
-                     Without --pmf/--drag, calibrates against the built-in analytical diamondoid LJ reference."
+                     With --incline, fits macro PolymerMm Coulomb friction (mu_s, mu_k, sleeve preload N0)\n\
+                     from incline-plane bench measurements (mass_kg,static_deg,kinetic_deg[,slide_accel_mps2]).\n\
+                     Without --incline/--pmf/--drag, calibrates against the built-in analytical diamondoid LJ reference."
                 );
                 return;
             }
@@ -89,8 +118,7 @@ fn main() {
         );
     }
 
-    let scale = UnitScale::diamond_nm();
-    let (pmf_samples, source_pmf) = if let Some(path) = pmf_csv {
+    let profile = if let Some(path) = incline_csv {
         let raw = match fs::read_to_string(&path) {
             Ok(s) => s,
             Err(err) => {
@@ -98,56 +126,87 @@ fn main() {
                 std::process::exit(1);
             }
         };
-        match parse_two_col_csv(&raw) {
-            Ok(rows) => (rows, format!("LAMMPS CSV ({})", path.display())),
-            Err(err) => {
-                eprintln!("PMF CSV error: {err}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        (
-            synthetic_diamond_lj_pmf(scale),
-            "Analytical H-diamond(100) 12-6 LJ steric wall".to_owned(),
-        )
-    };
-
-    let drag_samples = if let Some(path) = drag_csv {
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Failed to read {}: {err}", path.display());
-                std::process::exit(1);
-            }
-        };
-        match parse_two_col_csv(&raw) {
+        let samples = match parse_incline_csv(&raw) {
             Ok(rows) => rows,
             Err(err) => {
-                eprintln!("Drag CSV error: {err}");
+                eprintln!("Incline CSV error: {err}");
+                std::process::exit(1);
+            }
+        };
+        match calibrate_polymer_incline_profile(
+            "polymer-pla-incline-300k",
+            format!("Incline-plane CSV ({})", path.display()),
+            &samples,
+            viscous_drag_kgps,
+            v_reg_mps,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Incline calibration failed: {err}");
                 std::process::exit(1);
             }
         }
     } else {
-        // Default Drexler diamondoid phonon-drag calibration points (tau ~ 100 ps).
-        vec![
-            (2.0, 7.0e-13),
-            (10.0, 3.5e-12),
-            (25.0, 8.75e-12),
-            (50.0, 1.75e-11),
-        ]
-    };
+        let scale = UnitScale::diamond_nm();
+        let (pmf_samples, source_pmf) = if let Some(path) = pmf_csv {
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            match parse_two_col_csv(&raw) {
+                Ok(rows) => (rows, format!("LAMMPS CSV ({})", path.display())),
+                Err(err) => {
+                    eprintln!("PMF CSV error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            (
+                synthetic_diamond_lj_pmf(scale),
+                "Analytical H-diamond(100) 12-6 LJ steric wall".to_owned(),
+            )
+        };
 
-    let profile = match calibrate_diamond_profile(
-        "diamond-100-calibrated",
-        source_pmf,
-        &pmf_samples,
-        &drag_samples,
-        temp_k,
-    ) {
-        Ok(p) => p,
-        Err(err) => {
-            eprintln!("Calibration failed: {err}");
-            std::process::exit(1);
+        let drag_samples = if let Some(path) = drag_csv {
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            match parse_two_col_csv(&raw) {
+                Ok(rows) => rows,
+                Err(err) => {
+                    eprintln!("Drag CSV error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            // Default Drexler diamondoid phonon-drag calibration points (tau ~ 100 ps).
+            vec![
+                (2.0, 7.0e-13),
+                (10.0, 3.5e-12),
+                (25.0, 8.75e-12),
+                (50.0, 1.75e-11),
+            ]
+        };
+
+        match calibrate_diamond_profile(
+            "diamond-100-calibrated",
+            source_pmf,
+            &pmf_samples,
+            &drag_samples,
+            temp_k,
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("Calibration failed: {err}");
+                std::process::exit(1);
+            }
         }
     };
 
@@ -170,6 +229,22 @@ fn main() {
             drag.drag_kgps,
             drag.damping_time_s * 1e12,
             drag.r_squared
+        );
+    }
+    if let Some(inc) = profile.incline_fit {
+        println!(
+            "Incline Fit: mu_s = {:.4} | mu_k = {:.4} | N0 = {:.2} mN ({} samples)",
+            inc.static_mu,
+            inc.kinetic_mu,
+            inc.sleeve_preload_n * 1e3,
+            inc.sample_count
+        );
+        println!(
+            "Residuals:   static RMSE = {:.3} mN (R^2 = {:.5}) | kinetic RMSE = {:.3} mN (R^2 = {:.5})",
+            inc.static_rmse_n * 1e3,
+            inc.static_r_squared,
+            inc.kinetic_rmse_n * 1e3,
+            inc.kinetic_r_squared
         );
     }
 

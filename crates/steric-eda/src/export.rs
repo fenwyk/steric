@@ -4,7 +4,7 @@
 //! Merkle rotary linkages (with true oriented crank arms, watertight polygonal cylindrical pivot
 //! and wrist pins, snap-fit perimeter carrier frames, and a 4-phase side camshaft clock driver).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
 use std::fmt::Write;
 
@@ -19,12 +19,19 @@ pub struct StlExportOptions {
     pub include_guides: bool,
     /// Include bottom carrier plate, corner standoff pillars, and perimeter retaining rails.
     pub include_carrier_frame: bool,
-    /// Include 4-phase side camshaft, eccentric cam lobes, hand-crank boss, and clock-bus bars.
+    /// Include side camshaft, eccentric cam lobes, offset hand-crank arm + handle, and clock-bus bars.
     pub include_camshaft_clock: bool,
     /// Print-tolerance channel clearance in millimeters (default `0.25` mm for FDM/resin).
     pub clearance_mm: f32,
     /// Radial facet count for cylindrical pins, standoffs, and camshafts (default `16`).
     pub cylinder_sides: usize,
+    /// 45° bottom elephant-foot compensation chamfer in millimeters applied to `z = 0` build-plate
+    /// footprints on `--split-plates` parts so first-layer FDM squish never binds sliding rods
+    /// (default `0.30` mm; set `0.0` to disable).
+    pub elephant_foot_chamfer_mm: f32,
+    /// Emit a companion `plate_clearance_coupon.stl` (`0.15 / 0.25 / 0.35 mm` rod-clearance gauge
+    /// block + matching test slider) alongside `--split-plates` kits (default `true`).
+    pub include_clearance_coupon: bool,
 }
 
 impl Default for StlExportOptions {
@@ -36,7 +43,132 @@ impl Default for StlExportOptions {
             include_camshaft_clock: true,
             clearance_mm: 0.25,
             cylinder_sides: 16,
+            elephant_foot_chamfer_mm: 0.30,
+            include_clearance_coupon: true,
         }
+    }
+}
+
+/// Watertight manifold and bounding-box verification report for an exported ASCII STL plate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StlMeshAudit {
+    /// Total triangles parsed from the ASCII STL.
+    pub triangle_count: usize,
+    /// Minimum XYZ coordinates in millimeters.
+    pub min_mm: [f32; 3],
+    /// Maximum XYZ coordinates in millimeters.
+    pub max_mm: [f32; 3],
+    /// Count of directed half-edges missing an oppositely oriented partner (must be `0`).
+    pub open_edges: usize,
+    /// Count of directed half-edges appearing more than once with the same orientation (must be `0`).
+    pub non_manifold_edges: usize,
+    /// Count of zero-area or non-finite triangles (must be `0`).
+    pub degenerate_triangles: usize,
+}
+
+impl StlMeshAudit {
+    /// Returns true when the mesh is non-empty, watertight, manifold, and has finite geometry.
+    #[must_use]
+    pub fn is_watertight_manifold(self) -> bool {
+        self.triangle_count > 0
+            && self.open_edges == 0
+            && self.non_manifold_edges == 0
+            && self.degenerate_triangles == 0
+            && self.min_mm.iter().all(|v| v.is_finite())
+            && self.max_mm.iter().all(|v| v.is_finite())
+    }
+
+    /// Bounding-box dimensions `[dx, dy, dz]` in millimeters.
+    #[must_use]
+    pub fn extents_mm(self) -> [f32; 3] {
+        [
+            self.max_mm[0] - self.min_mm[0],
+            self.max_mm[1] - self.min_mm[1],
+            self.max_mm[2] - self.min_mm[2],
+        ]
+    }
+}
+
+/// Parses an ASCII STL string and verifies watertight 2-manifold topology and millimeter bounds.
+#[must_use]
+pub fn audit_ascii_stl_mesh(stl: &str) -> StlMeshAudit {
+    let mut triangle_count = 0usize;
+    let mut degenerate_triangles = 0usize;
+    let mut min_mm = [f32::INFINITY; 3];
+    let mut max_mm = [f32::NEG_INFINITY; 3];
+    let mut half_edges: HashMap<([i64; 3], [i64; 3]), usize> = HashMap::new();
+    let mut tri_verts: Vec<[f32; 3]> = Vec::with_capacity(3);
+
+    let quant = |p: [f32; 3]| -> [i64; 3] {
+        [
+            (f64::from(p[0]) * 1.0e4).round() as i64,
+            (f64::from(p[1]) * 1.0e4).round() as i64,
+            (f64::from(p[2]) * 1.0e4).round() as i64,
+        ]
+    };
+
+    for raw in stl.lines() {
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("vertex ") {
+            let mut it = rest.split_whitespace();
+            if let (Some(xs), Some(ys), Some(zs)) = (it.next(), it.next(), it.next())
+                && let (Ok(x), Ok(y), Ok(z)) =
+                    (xs.parse::<f32>(), ys.parse::<f32>(), zs.parse::<f32>())
+            {
+                let p = [x, y, z];
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    for ax in 0..3 {
+                        min_mm[ax] = min_mm[ax].min(p[ax]);
+                        max_mm[ax] = max_mm[ax].max(p[ax]);
+                    }
+                }
+                tri_verts.push(p);
+                if tri_verts.len() == 3 {
+                    triangle_count += 1;
+                    let (a, b, c) = (tri_verts[0], tri_verts[1], tri_verts[2]);
+                    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                    let cr = [
+                        ab[1] * ac[2] - ab[2] * ac[1],
+                        ab[2] * ac[0] - ab[0] * ac[2],
+                        ab[0] * ac[1] - ab[1] * ac[0],
+                    ];
+                    let area2 = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+                    let qa = quant(a);
+                    let qb = quant(b);
+                    let qc = quant(c);
+                    if !area2.is_finite() || area2 < 1.0e-6 || qa == qb || qb == qc || qc == qa {
+                        degenerate_triangles += 1;
+                    } else {
+                        *half_edges.entry((qa, qb)).or_insert(0) += 1;
+                        *half_edges.entry((qb, qc)).or_insert(0) += 1;
+                        *half_edges.entry((qc, qa)).or_insert(0) += 1;
+                    }
+                    tri_verts.clear();
+                }
+            }
+        }
+    }
+
+    let mut open_edges = 0usize;
+    let mut non_manifold_edges = 0usize;
+    for (&(u, v), &count) in &half_edges {
+        let opp = half_edges.get(&(v, u)).copied().unwrap_or(0);
+        if count != opp {
+            open_edges += count.abs_diff(opp);
+        }
+        if count > 1 {
+            non_manifold_edges += count - 1;
+        }
+    }
+
+    StlMeshAudit {
+        triangle_count,
+        min_mm,
+        max_mm,
+        open_edges,
+        non_manifold_edges,
+        degenerate_triangles,
     }
 }
 
@@ -432,13 +564,120 @@ pub fn export_printable_assembly_stl(
     out
 }
 
-/// Exports a [`CircuitSpec`] split into separate ready-to-slice 3D-print build plates laid flat
-/// on `z = 0.0 mm` with zero overhanging knobs or fused clearances:
-/// - `plate_frame.stl`: open-window carrier frame, corner standoffs, retaining rails & guides
-/// - `plate_rods.stl`: every moving rod / coupler bar + attached interlock knobs pointing `+Z`
-/// - `plate_cranks_pins.stl` (`PDK-1` only): swinging crank arms + cylindrical pivot & wrist pins
-/// - `plate_camshaft.stl`: 4-phase drive shaft, hand-crank boss, eccentric cams & follower bars
+/// Exports a standalone `0.15 / 0.25 / 0.35 mm` FDM/resin rod-clearance calibration coupon
+/// (`plate_clearance_coupon.stl`) laid flat on `z = 0.0 mm` with elephant-foot bottom chamfers,
+/// tactile 1/2/3-pip clearance index markers, and a companion `45 mm` test slider rod ready for
+/// both fit verification and incline-plane friction calibration (`steric-calibrate --incline`).
 #[must_use]
+pub fn export_clearance_coupon_stl(opts: StlExportOptions) -> String {
+    let s = opts.mm_per_stroke.max(0.01);
+    let chamfer = opts.elephant_foot_chamfer_mm.max(0.0);
+    let rod_w = (0.45 * s).max(1.2);
+    let rod_h = (0.38 * s).max(1.0);
+    let wall_t = 2.0_f32;
+    let floor_t = 2.0_f32;
+    let bay_len = 36.0_f32;
+    let clearances = [0.15_f32, 0.25, 0.35];
+
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(out, "solid steric_clearance_coupon_015_025_035mm");
+
+    // Compute total Y width of the 3-bay coupon block so all 3 channels share one rigid baseplate.
+    let mut bay_widths = [0.0_f32; 3];
+    let mut total_w = wall_t;
+    for (i, &clr) in clearances.iter().enumerate() {
+        let slot_w = rod_w + 2.0 * clr;
+        bay_widths[i] = slot_w;
+        total_w += slot_w + wall_t;
+    }
+
+    // 1. Rigid baseplate with 45° elephant-foot bottom chamfer on `z = 0`.
+    write_chamfered_box_stl(
+        &mut out,
+        [0.5 * bay_len, 0.5 * total_w, 0.5 * floor_t],
+        [bay_len, total_w, floor_t],
+        chamfer,
+    );
+
+    // 2. Four longitudinal channel divider walls forming the 0.15 / 0.25 / 0.35 mm bays, embedded
+    //    0.20 mm into the baseplate for clean slicer boolean union with zero coplanar edges.
+    let wall_h = rod_h + 1.2;
+    let wall_embed = 0.20_f32;
+    let wall_cz = floor_t - wall_embed + 0.5 * (wall_h + wall_embed);
+    let mut cur_y = 0.0_f32;
+    for (wall_i, &bay_w) in bay_widths.iter().enumerate() {
+        write_box_stl(
+            &mut out,
+            [0.5 * bay_len, cur_y + 0.5 * wall_t, wall_cz],
+            [bay_len, wall_t, wall_h + wall_embed],
+        );
+        // Tactile embossed index pips on the top of each bay's left wall (`1 pip = 0.15 mm`,
+        // `2 pips = 0.25 mm`, `3 pips = 0.35 mm`) so clearance is readable right off the bed.
+        let pip_count = wall_i + 1;
+        let pip_d = 1.2_f32;
+        let pip_h = 0.8_f32;
+        let pip_embed = 0.15_f32;
+        for pip_k in 0..pip_count {
+            let px = 4.0 + (pip_k as f32) * 2.4;
+            write_box_stl(
+                &mut out,
+                [
+                    px,
+                    cur_y + 0.5 * wall_t,
+                    floor_t + wall_h - pip_embed + 0.5 * (pip_h + pip_embed),
+                ],
+                [pip_d, pip_d, pip_h + pip_embed],
+            );
+        }
+        cur_y += wall_t + bay_w;
+    }
+    // Closing outer wall on the +Y edge of the 0.35 mm bay.
+    write_box_stl(
+        &mut out,
+        [0.5 * bay_len, cur_y + 0.5 * wall_t, wall_cz],
+        [bay_len, wall_t, wall_h + wall_embed],
+    );
+
+    // 3. Companion test slider rod (`45 mm` long + ergonomic finger grip lug) printed beside the
+    //    coupon block at `z = 0` with bottom elephant-foot chamfer.
+    let slider_len = 45.0_f32;
+    let slider_y = total_w + 5.0 + 0.5 * rod_w;
+    write_chamfered_box_stl(
+        &mut out,
+        [0.5 * slider_len, slider_y, 0.5 * rod_h],
+        [slider_len, rod_w, rod_h],
+        chamfer,
+    );
+    // Raised finger grip tab at the +X end of the test slider (embedded 0.15 mm for clean union).
+    let tab_len = 6.0_f32;
+    let tab_h = rod_h + 2.2;
+    let tab_embed = 0.15_f32;
+    write_box_stl(
+        &mut out,
+        [
+            slider_len - 0.5 * tab_len,
+            slider_y,
+            rod_h - tab_embed + 0.5 * (tab_h + tab_embed),
+        ],
+        [tab_len, rod_w, tab_h + tab_embed],
+    );
+
+    let _ = writeln!(out, "endsolid steric_clearance_coupon_015_025_035mm");
+    out
+}
+
+/// Exports a [`CircuitSpec`] split into separate ready-to-slice 3D-print build plates laid flat
+/// on `z = 0.0 mm` with elephant-foot bottom chamfers and zero overhanging knobs or fused clearances:
+/// - `plate_frame.stl`: open-window bottom carrier frame, slotted U-channel guides, camshaft journal
+///   cradles, stepped snap-fit alignment dowels, and matching top retaining cap frame
+/// - `plate_rods.stl`: every moving rod / coupler bar (bottom-chamfered) + interlock knobs pointing `+Z`
+/// - `plate_cranks_pins.stl` (`PDK-1` only): swinging crank arms + cylindrical pivot & wrist pins
+/// - `plate_camshaft.stl`: keyed multi-phase camshaft, offset hand-crank arm + finger handle,
+///   phase-offset eccentric cam lobes, and follower bus bars
+/// - `plate_clearance_coupon.stl` (when `opts.include_clearance_coupon`): `0.15 / 0.25 / 0.35 mm`
+///   rod-clearance calibration gauge block + companion test slider rod
+#[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn export_split_plates_stl(
     spec: &CircuitSpec,
     opts: StlExportOptions,
@@ -446,7 +685,8 @@ pub fn export_split_plates_stl(
     let s = opts.mm_per_stroke.max(0.01);
     let sides = opts.cylinder_sides.clamp(8, 64);
     let clearance_stroke = (opts.clearance_mm / s).clamp(0.0, 0.35);
-    let bed_gap_mm = 2.5_f32;
+    let chamfer = opts.elephant_foot_chamfer_mm.max(0.0);
+    let bed_gap_mm = 3.0_f32;
     let mut plates = BTreeMap::new();
 
     // --- Plate 1: Moving rods / coupler bars + attached knobs pointing strictly +Z (support-free!) ---
@@ -454,16 +694,27 @@ pub fn export_split_plates_stl(
     let rods_solid = format!("{}_plate_rods", sanitize_stl_name(&spec.name));
     let _ = writeln!(rods_stl, "solid {rods_solid}");
 
+    // Pack rods onto a compact 2D build-plate shelf (<= 200 mm wide where possible) so desktop
+    // kits like `cuccaro1` fit on standard 220x220 mm FDM print beds without wasted column space.
+    let max_rod_bed_w = 200.0_f32;
+    let mut cur_x_mm = 0.0_f32;
     let mut cur_y_mm = 0.0_f32;
+    let mut row_h_mm = 0.0_f32;
     for (idx, r) in spec.rods.iter().enumerate() {
         let len_mm = r.length * s;
         let w_mm = r.cross_section[0] * s;
         let h_mm = r.cross_section[1] * s;
-        let bar_center = [0.5 * len_mm, cur_y_mm + 0.5 * w_mm, 0.5 * h_mm];
-        write_box_stl(&mut rods_stl, bar_center, [len_mm, w_mm, h_mm]);
+        if cur_x_mm > 0.0 && cur_x_mm + len_mm > max_rod_bed_w {
+            cur_x_mm = 0.0;
+            cur_y_mm += row_h_mm + bed_gap_mm;
+            row_h_mm = 0.0;
+        }
+        let bar_center = [cur_x_mm + 0.5 * len_mm, cur_y_mm + 0.5 * w_mm, 0.5 * h_mm];
+        write_chamfered_box_stl(&mut rods_stl, bar_center, [len_mm, w_mm, h_mm], chamfer);
 
         // Attach all interlock knobs belonging to this rod, flipping -Z knobs to +Z so every rod
         // prints flat on its smooth back with zero overhangs!
+        let mut rod_lat_extent = w_mm.max(0.5 * s);
         for k in spec.knobs.iter().filter(|k| k.rod == idx) {
             let axial_stroke = match r.axis {
                 Axis::X => k.local_offset[0],
@@ -484,14 +735,17 @@ pub fn export_split_plates_stl(
             };
             let knob_z_mm = h_mm + 0.5 * kh - 0.15 * h_mm;
             let kc = [
-                axial_stroke * s,
+                cur_x_mm + axial_stroke * s,
                 cur_y_mm + 0.5 * w_mm + lateral_stroke * s,
                 knob_z_mm,
             ];
             write_box_stl(&mut rods_stl, kc, [k_ax_size, k_lat_size, kh]);
+            rod_lat_extent =
+                rod_lat_extent.max(0.5 * w_mm + lateral_stroke.abs() * s + 0.5 * k_lat_size);
         }
 
-        cur_y_mm += w_mm.max(0.5 * s) + bed_gap_mm;
+        cur_x_mm += len_mm + bed_gap_mm;
+        row_h_mm = row_h_mm.max(rod_lat_extent);
     }
     let _ = writeln!(rods_stl, "endsolid {rods_solid}");
     plates.insert("plate_rods.stl".to_owned(), rods_stl);
@@ -522,12 +776,14 @@ pub fn export_split_plates_stl(
                         y_mm += row_h + bed_gap_mm;
                         row_h = 0.0;
                     }
-                    write_cylinder_z_stl(
+                    write_chamfered_cylinder_z_stl(
                         &mut cranks_stl,
                         [x_mm + rad, y_mm + rad, 0.5 * h],
                         rad,
                         h,
                         sides,
+                        chamfer * 0.5,
+                        chamfer * 0.5,
                     );
                     x_mm += cell;
                     row_h = row_h.max(2.0 * rad);
@@ -542,21 +798,22 @@ pub fn export_split_plates_stl(
                     let arm_h = 0.16 * s;
                     let bar_z = r.origin[2];
                     for pv in pivots {
-                        // Crank arm laid flat on z = 0.
+                        // Crank arm laid flat on z = 0 with bottom elephant-foot chamfer.
                         if x_mm + arm_l > max_row_w {
                             x_mm = 0.0;
                             y_mm += row_h + bed_gap_mm;
                             row_h = 0.0;
                         }
-                        write_box_stl(
+                        write_chamfered_box_stl(
                             &mut cranks_stl,
                             [x_mm + 0.5 * arm_l, y_mm + 0.5 * arm_w, 0.5 * arm_h],
                             [arm_l, arm_w, arm_h],
+                            chamfer * 0.5,
                         );
                         x_mm += arm_l + bed_gap_mm;
                         row_h = row_h.max(arm_w);
 
-                        // Base pivot pin + wrist pin standing upright on z = 0.
+                        // Base pivot pin + wrist pin standing upright on z = 0 with lead-in chamfers.
                         let pins = [
                             (0.13 * s, 0.42 * s),
                             (0.11 * s, ((bar_z - pv[2]).abs() + 0.16) * s),
@@ -568,12 +825,14 @@ pub fn export_split_plates_stl(
                                 y_mm += row_h + bed_gap_mm;
                                 row_h = 0.0;
                             }
-                            write_cylinder_z_stl(
+                            write_chamfered_cylinder_z_stl(
                                 &mut cranks_stl,
                                 [x_mm + rad, y_mm + rad, 0.5 * h],
                                 rad,
                                 h,
                                 sides,
+                                chamfer * 0.4,
+                                chamfer * 0.4,
                             );
                             x_mm += d + bed_gap_mm;
                             row_h = row_h.max(d);
@@ -587,7 +846,7 @@ pub fn export_split_plates_stl(
         plates.insert("plate_cranks_pins.stl".to_owned(), cranks_stl);
     }
 
-    // --- Plate 3: Perimeter carrier frame, standoffs & slotted U-channel guides seated at z = 0 ---
+    // --- Plate 3: Bottom carrier frame + snap-fit alignment dowels + top cap frame seated at z = 0 ---
     let mut min_b = [f32::INFINITY; 3];
     let mut max_b = [f32::NEG_INFINITY; 3];
     for r in &spec.rods {
@@ -635,60 +894,165 @@ pub fn export_split_plates_stl(
     let z_top = max_b[2] + 0.36;
     let z_shift = -(z_bot - 0.5 * plate_t);
 
-    let mut frame_stl = String::with_capacity(8192);
+    let mut frame_stl = String::with_capacity(12_288);
     let frame_solid = format!("{}_plate_frame", sanitize_stl_name(&spec.name));
     let _ = writeln!(frame_stl, "solid {frame_solid}");
 
     let rail_w = 0.85_f32;
     let zb = z_bot + z_shift;
     let zt = z_top + z_shift;
-    write_box_stl(
+    // Bottom open-window perimeter frame with 45° elephant-foot bottom chamfer (side rails tucked
+    // cleanly inside front/rear rails so zero corner edges duplicate).
+    let inner_fh = (fh - 2.0 * rail_w).max(0.2);
+    write_chamfered_box_stl(
         &mut frame_stl,
         scale3([fcx, fy0 + 0.5 * rail_w, zb], s),
         scale3([fw, rail_w, plate_t], s),
+        chamfer,
     );
-    write_box_stl(
+    write_chamfered_box_stl(
         &mut frame_stl,
         scale3([fcx, fy1 - 0.5 * rail_w, zb], s),
         scale3([fw, rail_w, plate_t], s),
+        chamfer,
     );
-    write_box_stl(
+    write_chamfered_box_stl(
         &mut frame_stl,
         scale3([fx0 + 0.5 * rail_w, fcy, zb], s),
-        scale3([rail_w, fh, plate_t], s),
+        scale3([rail_w, inner_fh + 0.08, plate_t], s),
+        chamfer,
     );
-    write_box_stl(
+    write_chamfered_box_stl(
         &mut frame_stl,
         scale3([fx1 - 0.5 * rail_w, fcy, zb], s),
-        scale3([rail_w, fh, plate_t], s),
+        scale3([rail_w, inner_fh + 0.08, plate_t], s),
+        chamfer,
     );
 
-    // Corner standoff posts rising cleanly from z = 0.
+    // Side camshaft bearing journal cradles on the `-X` perimeter rail (front & rear ends).
+    let cradle_w = 0.85 * s;
+    let cradle_t = 0.55 * s;
+    let cradle_h = (zt - zb + plate_t) * s;
+    for cy_pos in [fy0 + 0.65, fy1 - 0.65] {
+        write_chamfered_box_stl(
+            &mut frame_stl,
+            [(fx0 - 0.45) * s, cy_pos * s, 0.5 * cradle_h],
+            [cradle_w, cradle_t, cradle_h],
+            chamfer,
+        );
+    }
+
+    // Four corner standoffs + stepped snap-fit housing alignment dowels with tapered lead-in tips!
     let post_h = (zt - zb) + plate_t;
-    let post_z = 0.5 * (zb + zt);
-    for [px, py] in [
+    let dowel_h = 0.42 * s;
+    let dowel_r = (0.20 * s - 0.5 * opts.clearance_mm).max(0.45);
+    let corner_pts = [
         [fx0 + 0.42, fy0 + 0.42],
         [fx1 - 0.42, fy0 + 0.42],
         [fx0 + 0.42, fy1 - 0.42],
         [fx1 - 0.42, fy1 - 0.42],
-    ] {
-        write_cylinder_z_stl(
+    ];
+    for [px, py] in corner_pts {
+        write_chamfered_cylinder_z_stl(
             &mut frame_stl,
-            scale3([px, py, post_z], s),
+            [px * s, py * s, 0.5 * post_h * s],
             0.34 * s,
             post_h * s,
             sides,
+            chamfer,
+            0.0,
+        );
+        // Stepped snap-fit alignment dowel rising cleanly from the top of each corner standoff
+        // (embedded 0.15 mm into standoff for clean slicer union).
+        write_chamfered_cylinder_z_stl(
+            &mut frame_stl,
+            [px * s, py * s, post_h * s - 0.15 + 0.5 * (dowel_h + 0.15)],
+            dowel_r,
+            dowel_h + 0.15,
+            sides,
+            0.0,
+            0.35 * dowel_r,
         );
     }
 
-    // Slotted guide floors / anchor pads seated onto the frame coordinate system.
+    // Matching top snap-fit retaining cap frame laid flat beside the bottom frame on `z = 0`,
+    // offset along the shorter frame axis so long circuits stay within standard 220x220 mm beds.
+    let (cap_offset_x, cap_offset_y) = if fw > fh {
+        (0.0_f32, (fh + 2.5) * s)
+    } else {
+        ((fw + 2.5) * s, 0.0_f32)
+    };
+    let cap_t = plate_t * s;
+    write_chamfered_box_stl(
+        &mut frame_stl,
+        [
+            cap_offset_x + fcx * s,
+            cap_offset_y + (fy0 + 0.5 * rail_w) * s,
+            0.5 * cap_t,
+        ],
+        [fw * s, rail_w * s, cap_t],
+        chamfer,
+    );
+    write_chamfered_box_stl(
+        &mut frame_stl,
+        [
+            cap_offset_x + fcx * s,
+            cap_offset_y + (fy1 - 0.5 * rail_w) * s,
+            0.5 * cap_t,
+        ],
+        [fw * s, rail_w * s, cap_t],
+        chamfer,
+    );
+    write_chamfered_box_stl(
+        &mut frame_stl,
+        [
+            cap_offset_x + (fx0 + 0.5 * rail_w) * s,
+            cap_offset_y + fcy * s,
+            0.5 * cap_t,
+        ],
+        [rail_w * s, (inner_fh + 0.08) * s, cap_t],
+        chamfer,
+    );
+    write_chamfered_box_stl(
+        &mut frame_stl,
+        [
+            cap_offset_x + (fx1 - 0.5 * rail_w) * s,
+            cap_offset_y + fcy * s,
+            0.5 * cap_t,
+        ],
+        [rail_w * s, (inner_fh + 0.08) * s, cap_t],
+        chamfer,
+    );
+    // Corner snap-fit locating collars on the top cap frame (mate cleanly around the 4 dowels).
+    for [px, py] in corner_pts {
+        write_chamfered_cylinder_z_stl(
+            &mut frame_stl,
+            [
+                cap_offset_x + px * s,
+                cap_offset_y + py * s,
+                cap_t - 0.15 + 0.5 * (0.44 * s + 0.15),
+            ],
+            0.34 * s,
+            0.44 * s + 0.15,
+            sides,
+            0.0,
+            chamfer * 0.5,
+        );
+    }
+
+    // Slotted guide floors + side guide rails / anchor pads seated onto the bottom frame.
     if has_rotary {
         for g in &spec.guides {
             let gz = (g.center[2] + z_shift).max(0.5 * g.size[2]);
-            write_box_stl(
+            write_chamfered_box_stl(
                 &mut frame_stl,
                 scale3([g.center[0], g.center[1], gz], s),
                 scale3(g.size, s),
+                if (gz - 0.5 * g.size[2]).abs() < 0.05 {
+                    chamfer
+                } else {
+                    0.0
+                },
             );
         }
     } else {
@@ -697,24 +1061,55 @@ pub fn export_split_plates_stl(
             let floor_t = 0.14_f32;
             let half_gap = 0.5 * r.cross_section[0] + clearance_stroke;
             let total_w = 2.0 * (half_gap + wall_t);
+            let wall_h = r.cross_section[1];
             let fz = (r.origin[2] + z_shift - 0.5 * r.cross_section[1] - clearance_stroke)
                 .max(0.5 * floor_t);
+            let wall_embed = 0.04_f32;
+            let wz = fz + 0.5 * floor_t - wall_embed + 0.5 * (wall_h + wall_embed);
             match r.axis {
                 Axis::X => {
                     let cx = r.origin[0] + 0.5 * (r.length + 1.0);
-                    write_box_stl(
+                    let span = r.length + 1.0;
+                    write_chamfered_box_stl(
                         &mut frame_stl,
                         scale3([cx, r.origin[1], fz], s),
-                        scale3([r.length + 1.0, total_w, floor_t], s),
+                        scale3([span, total_w, floor_t], s),
+                        if (fz - 0.5 * floor_t).abs() < 0.05 {
+                            chamfer
+                        } else {
+                            0.0
+                        },
                     );
+                    for side in [-1.0_f32, 1.0] {
+                        let wy = r.origin[1] + side * (half_gap + 0.5 * wall_t);
+                        write_box_stl(
+                            &mut frame_stl,
+                            scale3([cx, wy, wz], s),
+                            scale3([span, wall_t, wall_h + wall_embed], s),
+                        );
+                    }
                 }
                 Axis::Y => {
                     let cy = r.origin[1] + 0.5 * (r.length + 1.0);
-                    write_box_stl(
+                    let span = r.length + 1.0;
+                    write_chamfered_box_stl(
                         &mut frame_stl,
                         scale3([r.origin[0], cy, fz], s),
-                        scale3([total_w, r.length + 1.0, floor_t], s),
+                        scale3([total_w, span, floor_t], s),
+                        if (fz - 0.5 * floor_t).abs() < 0.05 {
+                            chamfer
+                        } else {
+                            0.0
+                        },
                     );
+                    for side in [-1.0_f32, 1.0] {
+                        let wx = r.origin[0] + side * (half_gap + 0.5 * wall_t);
+                        write_box_stl(
+                            &mut frame_stl,
+                            scale3([wx, cy, wz], s),
+                            scale3([wall_t, span, wall_h + wall_embed], s),
+                        );
+                    }
                 }
                 Axis::Z => {}
             }
@@ -723,51 +1118,113 @@ pub fn export_split_plates_stl(
     let _ = writeln!(frame_stl, "endsolid {frame_solid}");
     plates.insert("plate_frame.stl".to_owned(), frame_stl);
 
-    // --- Plate 4: 4-Phase camshaft, eccentric cam lobes, hand-crank & clock-bus bars on z = 0 ---
-    let mut cam_stl = String::with_capacity(4096);
+    // --- Plate 4: Keyed camshaft, offset hand-crank arm + finger handle, eccentric cams & bars ---
+    let mut cam_stl = String::with_capacity(8192);
     let cam_solid = format!("{}_plate_camshaft", sanitize_stl_name(&spec.name));
     let _ = writeln!(cam_stl, "solid {cam_solid}");
 
     let num_phases = spec.clock.num_phases().clamp(1, 8);
-    let shaft_r = 0.24 * s;
-    let shaft_len = (fh + 1.8) * s;
+    let shaft_r = (0.28 * s).max(1.2);
+    let shaft_len = ((fh + 2.2) * s).max(24.0);
+    // Octagonal keyed drive shaft laid flat along Y on `z = 0` (flat bottom prevents rolling!).
     write_cylinder_y_stl(
         &mut cam_stl,
         [shaft_r, 0.5 * shaft_len, shaft_r],
         shaft_r,
         shaft_len,
-        sides,
-    );
-
-    let crank_r = 0.55 * s;
-    write_cylinder_z_stl(
-        &mut cam_stl,
-        [2.0 * shaft_r + bed_gap_mm + crank_r, crank_r, 0.5 * crank_r],
-        crank_r,
-        crank_r,
         8,
     );
 
-    let cam_r = 0.46 * s;
-    let cam_h = 0.34 * s;
-    let mut cx_mm = 2.0 * shaft_r + 2.0 * crank_r + 2.0 * bed_gap_mm;
-    for _p in 0..num_phases {
-        write_cylinder_z_stl(
+    // Ergonomic offset Hand-Crank Arm + Hub Boss + Upright Knurled Finger Handle laid flat on `z = 0`!
+    let crank_x0 = 2.0 * shaft_r + bed_gap_mm;
+    let hub_r = (0.60 * s).max(2.6);
+    let arm_throw = (3.4 * s).max(14.0);
+    let arm_w = (0.75 * s).max(3.2);
+    let arm_h = (0.45 * s).max(2.2);
+    // Crank hub boss (octagonal drive socket exterior).
+    write_chamfered_cylinder_z_stl(
+        &mut cam_stl,
+        [crank_x0 + hub_r, hub_r, 0.5 * (arm_h + 1.8)],
+        hub_r,
+        arm_h + 1.8,
+        8,
+        chamfer,
+        chamfer * 0.5,
+    );
+    // Radial crank throw arm bridging hub to finger handle.
+    write_chamfered_box_stl(
+        &mut cam_stl,
+        [crank_x0 + hub_r, hub_r + 0.5 * arm_throw, 0.5 * arm_h],
+        [arm_w, arm_throw, arm_h],
+        chamfer,
+    );
+    // Upright ergonomic finger-grip handle knob at the tip of the crank arm.
+    let grip_r = (0.52 * s).max(2.4);
+    let grip_h = (2.6 * s).max(11.0);
+    write_chamfered_cylinder_z_stl(
+        &mut cam_stl,
+        [crank_x0 + hub_r, hub_r + arm_throw, 0.5 * grip_h],
+        grip_r,
+        grip_h,
+        12,
+        chamfer,
+        0.45 * grip_r,
+    );
+
+    // Phase-offset eccentric cam lobes (with raised phase-alignment keying boss) + follower bus bars.
+    let cam_r = (0.50 * s).max(2.2);
+    let cam_h = (0.40 * s).max(2.0);
+    let mut cx_mm = crank_x0 + 2.0 * hub_r + bed_gap_mm;
+    for p in 0..num_phases {
+        let phase_angle = (p as f32) * TAU / (num_phases as f32);
+        let ecc = 0.20 * cam_r;
+        write_chamfered_cylinder_z_stl(
             &mut cam_stl,
             [cx_mm + cam_r, cam_r, 0.5 * cam_h],
             cam_r,
             cam_h,
             sides,
+            chamfer,
+            0.0,
         );
-        write_box_stl(
+        // Offset octagonal keying boss marking exact phase eccentricity vector on each cam lobe
+        // (embedded 0.15 mm into cam lobe for clean slicer union).
+        write_chamfered_cylinder_z_stl(
             &mut cam_stl,
-            [cx_mm + cam_r, 2.0 * cam_r + bed_gap_mm + 0.75 * s, 0.11 * s],
-            [0.28 * s, 1.5 * s, 0.22 * s],
+            [
+                cx_mm + cam_r + ecc * phase_angle.cos(),
+                cam_r + ecc * phase_angle.sin(),
+                cam_h - 0.15 + 0.5 * (0.60 * cam_h + 0.15),
+            ],
+            0.42 * cam_r,
+            0.60 * cam_h + 0.15,
+            8,
+            0.0,
+            chamfer * 0.4,
+        );
+        // Matching follower bus bar laid flat on `z = 0` with bottom chamfer.
+        write_chamfered_box_stl(
+            &mut cam_stl,
+            [
+                cx_mm + cam_r,
+                2.0 * cam_r + bed_gap_mm + 0.85 * s,
+                0.5 * (0.26 * s).max(1.2),
+            ],
+            [(0.32 * s).max(1.4), (1.7 * s).max(6.0), (0.26 * s).max(1.2)],
+            chamfer,
         );
         cx_mm += 2.0 * cam_r + bed_gap_mm;
     }
     let _ = writeln!(cam_stl, "endsolid {cam_solid}");
     plates.insert("plate_camshaft.stl".to_owned(), cam_stl);
+
+    // --- Plate 5: Companion `0.15 / 0.25 / 0.35 mm` rod-clearance calibration coupon ---
+    if opts.include_clearance_coupon {
+        plates.insert(
+            "plate_clearance_coupon.stl".to_owned(),
+            export_clearance_coupon_stl(opts),
+        );
+    }
 
     plates
 }
@@ -790,6 +1247,141 @@ fn scale3(v: [f32; 3], s: f32) -> [f32; 3] {
 
 fn write_box_stl(out: &mut String, center: [f32; 3], size: [f32; 3]) {
     write_oriented_box_z_stl(out, center, size, 0.0);
+}
+
+fn write_chamfered_box_stl(
+    out: &mut String,
+    center: [f32; 3],
+    size: [f32; 3],
+    bottom_chamfer_mm: f32,
+) {
+    let c = bottom_chamfer_mm.clamp(
+        0.0,
+        (0.35 * size[0]).min(0.35 * size[1]).min(0.45 * size[2]),
+    );
+    if c < 0.02 {
+        write_box_stl(out, center, size);
+        return;
+    }
+    let hx = 0.5 * size[0];
+    let hy = 0.5 * size[1];
+    let bx = hx - c;
+    let by = hy - c;
+    let z0 = center[2] - 0.5 * size[2];
+    let zm = z0 + c;
+    let z1 = center[2] + 0.5 * size[2];
+
+    let ring = |rx: f32, ry: f32, z: f32| -> [[f32; 3]; 4] {
+        [
+            [center[0] - rx, center[1] - ry, z],
+            [center[0] + rx, center[1] - ry, z],
+            [center[0] + rx, center[1] + ry, z],
+            [center[0] - rx, center[1] + ry, z],
+        ]
+    };
+    let b = ring(bx, by, z0);
+    let m = ring(hx, hy, zm);
+    let t = ring(hx, hy, z1);
+
+    // Bottom cap (-Z) and top cap (+Z).
+    write_tri(out, [0.0, 0.0, -1.0], b[0], b[3], b[2]);
+    write_tri(out, [0.0, 0.0, -1.0], b[0], b[2], b[1]);
+    write_tri(out, [0.0, 0.0, 1.0], t[0], t[1], t[2]);
+    write_tri(out, [0.0, 0.0, 1.0], t[0], t[2], t[3]);
+
+    // 45° bottom elephant-foot chamfer skirt (`b -> m`) and vertical walls (`m -> t`).
+    for i in 0..4usize {
+        let j = (i + 1) % 4;
+        let cn = tri_normal(b[i], b[j], m[j]);
+        write_tri(out, cn, b[i], b[j], m[j]);
+        write_tri(out, cn, b[i], m[j], m[i]);
+
+        let wn = tri_normal(m[i], m[j], t[j]);
+        write_tri(out, wn, m[i], m[j], t[j]);
+        write_tri(out, wn, m[i], t[j], t[i]);
+    }
+}
+
+fn write_chamfered_cylinder_z_stl(
+    out: &mut String,
+    center: [f32; 3],
+    radius: f32,
+    height: f32,
+    sides: usize,
+    bottom_chamfer_mm: f32,
+    top_chamfer_mm: f32,
+) {
+    let cb = bottom_chamfer_mm.clamp(0.0, (0.45 * radius).min(0.40 * height));
+    let ct = top_chamfer_mm.clamp(0.0, (0.45 * radius).min(0.40 * height));
+    if cb < 0.02 && ct < 0.02 {
+        write_cylinder_z_stl(out, center, radius, height, sides);
+        return;
+    }
+
+    let z0 = center[2] - 0.5 * height;
+    let z1 = center[2] + 0.5 * height;
+    let mut rings: Vec<(f32, f32)> = Vec::with_capacity(4);
+    if cb >= 0.02 {
+        rings.push((z0, (radius - cb).max(0.2 * radius)));
+        rings.push((z0 + cb, radius));
+    } else {
+        rings.push((z0, radius));
+    }
+    if ct >= 0.02 {
+        if z1 - ct > rings.last().map_or(z0, |r| r.0) + 1.0e-3 {
+            rings.push((z1 - ct, radius));
+        }
+        rings.push((z1, (radius - ct).max(0.2 * radius)));
+    } else {
+        rings.push((z1, radius));
+    }
+
+    let bot_c = [center[0], center[1], z0];
+    let top_c = [center[0], center[1], z1];
+    let mut ring_pts: Vec<Vec<[f32; 3]>> = Vec::with_capacity(rings.len());
+    for &(z, r) in &rings {
+        let mut pts = Vec::with_capacity(sides);
+        for i in 0..sides {
+            let a = (i as f32) * TAU / (sides as f32);
+            let (sa, ca) = a.sin_cos();
+            pts.push([center[0] + r * ca, center[1] + r * sa, z]);
+        }
+        ring_pts.push(pts);
+    }
+
+    let first = &ring_pts[0];
+    let last = &ring_pts[ring_pts.len() - 1];
+    for i in 0..sides {
+        let j = (i + 1) % sides;
+        write_tri(out, [0.0, 0.0, -1.0], bot_c, first[j], first[i]);
+        write_tri(out, [0.0, 0.0, 1.0], top_c, last[i], last[j]);
+    }
+    for w in ring_pts.windows(2) {
+        let lo = &w[0];
+        let hi = &w[1];
+        for i in 0..sides {
+            let j = (i + 1) % sides;
+            let n = tri_normal(lo[i], lo[j], hi[j]);
+            write_tri(out, n, lo[i], lo[j], hi[j]);
+            write_tri(out, n, lo[i], hi[j], hi[i]);
+        }
+    }
+}
+
+fn tri_normal(a: [f32; 3], b: [f32; 3], c: [f32; 3]) -> [f32; 3] {
+    let ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    let ac = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    let cr = [
+        ab[1] * ac[2] - ab[2] * ac[1],
+        ab[2] * ac[0] - ab[0] * ac[2],
+        ab[0] * ac[1] - ab[1] * ac[0],
+    ];
+    let len = (cr[0] * cr[0] + cr[1] * cr[1] + cr[2] * cr[2]).sqrt();
+    if len > 1.0e-9 {
+        [cr[0] / len, cr[1] / len, cr[2] / len]
+    } else {
+        [0.0, 0.0, 1.0]
+    }
 }
 
 fn write_oriented_box_z_stl(out: &mut String, center: [f32; 3], size: [f32; 3], angle_z: f32) {
@@ -937,4 +1529,100 @@ fn write_tri(out: &mut String, n: [f32; 3], a: [f32; 3], b: [f32; 3], c: [f32; 3
     let _ = writeln!(out, "      vertex {:.6} {:.6} {:.6}", c[0], c[1], c[2]);
     let _ = writeln!(out, "    endloop");
     let _ = writeln!(out, "  endfacet");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mirror_pnr::{MirrorPnrOptions, place_and_route_mirror};
+    use crate::pdk::Pdk0Rules;
+    use crate::reversible_synth::{build_cuccaro_adder_rev, lower_rev_netlist};
+    use steric_sim::{MaterialPreset, build_reversible_fredkin_gate};
+
+    #[test]
+    fn clearance_coupon_is_watertight_manifold_and_grounded_on_build_plate() {
+        let opts = StlExportOptions::default();
+        let stl = export_clearance_coupon_stl(opts);
+        let audit = audit_ascii_stl_mesh(&stl);
+        assert!(
+            audit.is_watertight_manifold(),
+            "clearance coupon failed watertight manifold audit: {audit:#?}"
+        );
+        assert!(
+            audit.min_mm[2] >= -1.0e-3 && audit.min_mm[2] <= 1.0e-3,
+            "coupon must sit flat on z = 0, got min_z = {}",
+            audit.min_mm[2]
+        );
+        let ext = audit.extents_mm();
+        assert!(ext[0] >= 44.0 && ext[0] <= 50.0, "coupon X={}", ext[0]);
+        assert!(ext[1] >= 18.0 && ext[1] <= 45.0, "coupon Y={}", ext[1]);
+        assert!(ext[2] >= 3.0 && ext[2] <= 15.0, "coupon Z={}", ext[2]);
+    }
+
+    #[test]
+    fn p3c_gate_desktop_fab_split_plates_for_rev_fredkin_and_cuccaro1_are_watertight_manifolds() {
+        let opts = StlExportOptions::default();
+        let fredkin =
+            build_reversible_fredkin_gate(MaterialPreset::PolymerMm, [true, true, false], 300.0);
+        let cuccaro_graph = lower_rev_netlist(&build_cuccaro_adder_rev(1)).unwrap();
+        let cuccaro1 = place_and_route_mirror(
+            &cuccaro_graph,
+            Pdk0Rules::for_material(MaterialPreset::PolymerMm),
+            MirrorPnrOptions::retractile_pdk0(1_200.0),
+        )
+        .spec;
+
+        for (label, spec) in [("rev_fredkin", &fredkin), ("cuccaro1", &cuccaro1)] {
+            let plates = export_split_plates_stl(spec, opts);
+            for required in [
+                "plate_frame.stl",
+                "plate_rods.stl",
+                "plate_camshaft.stl",
+                "plate_clearance_coupon.stl",
+            ] {
+                assert!(
+                    plates.contains_key(required),
+                    "{label}: missing Desktop Fab plate '{required}'"
+                );
+            }
+            for (name, stl) in &plates {
+                let audit = audit_ascii_stl_mesh(stl);
+                assert!(
+                    audit.is_watertight_manifold(),
+                    "{label}/{name} failed watertight manifold audit: {audit:#?}"
+                );
+                assert!(
+                    audit.min_mm[2] >= -1.0e-3,
+                    "{label}/{name} extends below build plate z = 0: min_z = {}",
+                    audit.min_mm[2]
+                );
+                let ext = audit.extents_mm();
+                assert!(
+                    ext[0] > 5.0 && ext[1] > 5.0 && ext[2] > 1.0,
+                    "{label}/{name} degenerate bounding box: {ext:?}"
+                );
+                assert!(
+                    ext[0] <= 220.0 && ext[1] <= 220.0,
+                    "{label}/{name} exceeds standard 220x220 mm desktop FDM print bed: {ext:?}"
+                );
+            }
+
+            // Confirm elephant-foot bottom chamfers actually emit chamfer skirts vs chamfer = 0.0.
+            let unchamfered = export_split_plates_stl(
+                spec,
+                StlExportOptions {
+                    elephant_foot_chamfer_mm: 0.0,
+                    ..opts
+                },
+            );
+            let a_chamf = audit_ascii_stl_mesh(&plates["plate_rods.stl"]);
+            let a_plain = audit_ascii_stl_mesh(&unchamfered["plate_rods.stl"]);
+            assert!(
+                a_chamf.triangle_count > a_plain.triangle_count,
+                "{label}: expected elephant-foot chamfer triangles ({}) > unchamfered ({})",
+                a_chamf.triangle_count,
+                a_plain.triangle_count
+            );
+        }
+    }
 }
