@@ -6,8 +6,9 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, MirrorPnrOptions, Pdk0Rules, PebbleSchedule, RevSramOptions, SequentialPdk,
-    StlExportOptions, StreamingCpuOptions, bennett_compile_netlist, build_accumulator_4bit_netlist,
+    DrcSeverity, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, PebbleSchedule, RevSramOptions,
+    SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
+    assemble_pendulum, bennett_compile_netlist, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
     build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
     build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
@@ -15,7 +16,8 @@ use steric_eda::{
     lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib,
     parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
     run_full_drc, run_reversible_drc, synthesize_rev_risc16_with_sram, synthesize_rev_sram,
-    synthesize_streaming_rev_risc4,
+    synthesize_rev_sram_with_port, synthesize_streaming_computer, synthesize_streaming_rev_risc4,
+    synthesize_streaming_rev_risc16,
 };
 use steric_sim::MaterialPreset;
 
@@ -134,12 +136,12 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
-                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr]\n\
+                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
-                     and reversible targets (--real, --bennett, rev_alu*, rev_risc*, rev_sram, cuccaro*) to 2-Tier 3D Mirror P&R."
+                     and reversible targets (--real, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, cuccaro*) to 2-Tier 3D Mirror P&R."
                 );
                 return;
             }
@@ -168,7 +170,22 @@ fn main() {
 
     let is_sram_builtin = matches!(
         builtin_name.as_str(),
-        "rev_sram" | "rev-sram" | "rev_risc16_soc" | "rev-risc16-soc"
+        "rev_sram"
+            | "rev-sram"
+            | "rev_sram_port"
+            | "rev-sram-port"
+            | "rev_risc16_soc"
+            | "rev-risc16-soc"
+    );
+
+    let is_streaming_computer_builtin = matches!(
+        builtin_name.as_str(),
+        "streaming_computer"
+            | "streaming-computer"
+            | "streaming_computer_tmr"
+            | "streaming-computer-tmr"
+            | "streaming_rev_risc16"
+            | "streaming-rev-risc16"
     );
 
     let is_streaming_builtin = matches!(
@@ -181,8 +198,54 @@ fn main() {
 
     let (spec, drc, seq_summary) = if yosys_path.is_none()
         && real_path.is_none()
-        && is_streaming_builtin
+        && is_streaming_computer_builtin
     {
+        if !period_explicit {
+            period_reduced = 240.0;
+        }
+        let layout = if builtin_name.contains("16") {
+            match synthesize_streaming_rev_risc16(material, period_reduced) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("streaming_rev_risc16 synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            let prog = match assemble_pendulum(PENDULUM_TEMPLATES[4].source) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("Pendulum template error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let opts = if builtin_name.contains("tmr") {
+                StreamingComputerOptions::tmr_4bit(material, period_reduced)
+            } else {
+                StreamingComputerOptions::single_core_4bit(material, period_reduced)
+            };
+            match synthesize_streaming_computer(&prog, opts) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("streaming_computer synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        };
+        let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
+        let summary = format!(
+            "Unified 8-Phase Streaming Computer ({}-bit + {}x{} coupled rev_sram, {} replica(s)): {} Tier-0 rods, {} Z-couplers, {} Tier-1 rods, {} scrub groups",
+            layout.word_bits,
+            layout.sram_words,
+            layout.word_bits,
+            layout.replica_regs.len(),
+            layout.audit.tier0_rod_count,
+            layout.audit.z_coupler_count,
+            layout.audit.tier1_rod_count,
+            layout.scrub_groups.len()
+        );
+        (layout.spec, drc, Some(summary))
+    } else if yosys_path.is_none() && real_path.is_none() && is_streaming_builtin {
         if !period_explicit {
             period_reduced = 240.0;
         }
@@ -206,7 +269,29 @@ fn main() {
         if !period_explicit {
             period_reduced = 240.0;
         }
-        if builtin_name.contains("soc") {
+        if builtin_name.contains("port") {
+            let opts = RevSramOptions {
+                material,
+                period_reduced,
+                use_modulated_detents: true,
+                use_resonant_flywheel: true,
+            };
+            let layout = match synthesize_rev_sram_with_port(4, 4, &[3, 5, 2, 4], opts) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("rev_sram_port synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
+            let summary = format!(
+                "Addressable Mechanical SRAM (4x4, Fredkin EXCH/XORL Port): {} Tier-0 rods, {} Z-couplers, {} Tier-1 rods",
+                layout.audit.tier0_rod_count,
+                layout.audit.z_coupler_count,
+                layout.audit.tier1_rod_count
+            );
+            (layout.spec, drc, Some(summary))
+        } else if builtin_name.contains("soc") {
             let (spec, audit, core_rods, sram_rods) =
                 match synthesize_rev_risc16_with_sram(4, material, period_reduced) {
                     Ok(v) => v,

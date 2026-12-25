@@ -41,13 +41,13 @@ use lumina_ui::widgets::{
 use steric_eda::{
     DrcSeverity, MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl,
     PendulumProgram, PendulumState, RevSramOptions, SequentialPdk, StlExportOptions,
-    StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum,
-    compile_verilog_to_circuit, compute_layout_stats, disassemble_pendulum_instr,
-    export_printable_assembly_stl, export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit,
-    synthesize_counter_2bit, synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit,
-    synthesize_full_adder, synthesize_pendulum_program_core, synthesize_rev_alu4,
-    synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
-    synthesize_streaming_rev_risc4,
+    StreamingComputerOptions, StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
+    assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
+    disassemble_pendulum_instr, export_printable_assembly_stl, export_split_plates_stl,
+    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
+    synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
+    synthesize_rev_alu4, synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
+    synthesize_streaming_computer, synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, GpuWorldState,
@@ -87,6 +87,7 @@ enum WorkbenchCircuit {
     Counter2Bit,
     AluCpu4Bit,
     ReversibleRisc4,
+    StreamingComputerSram,
     StreamingReversibleRisc4,
     MechanicalSram8x16,
     ReversibleRisc16,
@@ -100,13 +101,14 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::AluCpu4Bit,
         Self::ReversibleRisc4,
+        Self::StreamingComputerSram,
         Self::StreamingReversibleRisc4,
         Self::MechanicalSram8x16,
         Self::ReversibleRisc16,
@@ -128,6 +130,7 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Counter",
             Self::AluCpu4Bit => "4-Bit ALU CPU",
             Self::ReversibleRisc4 => "Pendulum Reversible CPU",
+            Self::StreamingComputerSram => "Streaming Computer + SRAM",
             Self::StreamingReversibleRisc4 => "Streaming 8-Phase CPU",
             Self::MechanicalSram8x16 => "Mechanical SRAM (8×16)",
             Self::ReversibleRisc16 => "16-Bit Reversible RISC",
@@ -150,6 +153,9 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
             Self::ReversibleRisc4 => "Pendulum Bijective RISC CPU (2-Tier PDK-1)",
+            Self::StreamingComputerSram => {
+                "Unified 8-Phase Streaming Computer + Mechanical SRAM (2-Tier 3D)"
+            }
             Self::StreamingReversibleRisc4 => {
                 "Autonomous 8-Phase Streaming Reversible CPU (2-Tier 3D)"
             }
@@ -204,6 +210,22 @@ impl WorkbenchCircuit {
                         build_reversible_fredkin_gate(material, [true, true, false], 300.0)
                     })
             }
+            Self::StreamingComputerSram => assemble_pendulum(PENDULUM_TEMPLATES[4].source)
+                .ok()
+                .and_then(|prog| {
+                    synthesize_streaming_computer(
+                        &prog,
+                        StreamingComputerOptions::single_core_4bit(material, 240.0),
+                    )
+                    .ok()
+                })
+                .map(|l| l.spec)
+                .unwrap_or_else(|| {
+                    synthesize_streaming_rev_risc4(StreamingCpuOptions::single_core_flywheel(
+                        material, 240.0,
+                    ))
+                    .spec
+                }),
             Self::StreamingReversibleRisc4 => {
                 synthesize_streaming_rev_risc4(StreamingCpuOptions::single_core_flywheel(
                     material, 240.0,
@@ -311,6 +333,7 @@ impl PendulumSession {
         self.total_steps > 0
             && self.net_steps == 0
             && self.state.regs == self.initial_state.regs
+            && self.state.mem == self.initial_state.mem
             && self.state.pc == self.initial_state.pc
             && self.state.br == self.initial_state.br
     }
@@ -2085,8 +2108,18 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     if let Some(ro) = pendulum_readout {
         let st = ro.state;
         let summary = format!(
-            "R0={} R1={} R2={} R3={} · PC={}/{} BR={}",
-            st.regs[0], st.regs[1], st.regs[2], st.regs[3], st.pc, ro.program_len, st.br
+            "R0={} R1={} R2={} R3={} · M=[{},{},{},{}] · PC={}/{} BR={}",
+            st.regs[0],
+            st.regs[1],
+            st.regs[2],
+            st.regs[3],
+            st.mem[0],
+            st.mem[1],
+            st.mem[2],
+            st.mem[3],
+            st.pc,
+            ro.program_len,
+            st.br
         );
         let mut items: Vec<View> = vec![
             alert(summary)
@@ -2121,6 +2154,27 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             );
         }
         return vstack(items).gap(Space::Xs).build().fill_width();
+    }
+
+    // Clean plain-language card for the GPU-accelerated unified streaming computer + coupled SRAM
+    // (avoids flooding the sidebar with internal Beneš / zero-clamp control pins).
+    let is_streaming_computer_preset = {
+        let st = state.borrow();
+        st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::StreamingComputerSram
+    };
+    if is_streaming_computer_preset {
+        return vstack([
+            alert("Unified 8-phase CPU + 4×4 mechanical SRAM running on GPU under a shared Q=10⁶ flywheel.")
+                .variant(AlertVariant::Info)
+                .compact()
+                .build(),
+            badge("Press P to assemble & step EXCH / XORL programs")
+                .variant(BadgeVariant::Default)
+                .build(),
+        ])
+        .gap(Space::Xs)
+        .build()
+        .fill_width();
     }
 
     // Snapshot discovered output readouts and input buses without holding borrow while building views.

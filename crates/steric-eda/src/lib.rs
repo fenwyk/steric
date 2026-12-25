@@ -12,6 +12,7 @@ pub mod place_route;
 pub mod reversible_cpu;
 pub mod reversible_synth;
 pub mod sequential;
+pub mod streaming_computer;
 pub mod streaming_cpu;
 pub mod verilog;
 
@@ -23,9 +24,9 @@ pub use export::{
     StlExportOptions, export_ascii_stl, export_printable_assembly_stl, export_split_plates_stl,
 };
 pub use memory::{
-    RevAlu16Op, RevSramLayout, RevSramOptions, build_rev_alu16_rev, build_rev_risc16_rev,
-    eval_rev_risc16_step, synthesize_rev_risc16, synthesize_rev_risc16_with_sram,
-    synthesize_rev_sram,
+    RevAlu16Op, RevSramLayout, RevSramOptions, RevSramPortLayout, build_rev_alu16_rev,
+    build_rev_risc16_rev, eval_rev_risc16_step, synthesize_rev_risc16,
+    synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
 };
 pub use mirror_pnr::{
     MirrorClockMode, MirrorLayout, MirrorPnrOptions, RevCircuitAudit, TIER1_Z_OFFSET,
@@ -59,6 +60,11 @@ pub use sequential::{
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_mini_risc_4bit_netlist,
     lower_and_balance_sequential, place_and_route_sequential, place_and_route_sequential_pdk1,
     place_and_route_sequential_with_pdk,
+};
+pub use streaming_computer::{
+    StreamingComputerLayout, StreamingComputerOptions, StreamingControl, StreamingControlRods,
+    StreamingProgramReport, run_streaming_computer_forward_and_reverse,
+    synthesize_streaming_computer, synthesize_streaming_rev_risc16,
 };
 pub use streaming_cpu::{
     STREAMING_CPU_GATE_OPS_PER_CYCLE, STREAMING_CPU_STAGE_OPS_PER_CYCLE, STREAMING_CPU_STAGES,

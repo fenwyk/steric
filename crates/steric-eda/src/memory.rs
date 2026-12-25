@@ -28,6 +28,7 @@ use crate::pdk::Pdk0Rules;
 use crate::reversible_synth::{
     RevGate, RevNetlist, RevSynthError, WireRole, WireSpec, lower_rev_netlist,
 };
+use crate::streaming_computer::{Bijective3, MirrorGridBuilder};
 
 /// Configuration for [`synthesize_rev_sram`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -142,6 +143,675 @@ impl RevSramLayout {
     }
 }
 
+/// Parameterized 2-Tier 3D Mirror mechanical SRAM bank with a physical Stage-0 Bijective
+/// Fredkin `EXCH` / Toffoli `XORL` access port and circulating word-index slot counter
+/// (`addr == slot`) on [`ClockTopology::ReversiblePipelined`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevSramPortLayout {
+    /// Number of stored words circulating around the rotary shift-loop (`2..=4`).
+    pub words: usize,
+    /// Word width in bits (`>= 1`, up to 16).
+    pub bits: usize,
+    /// Number of address / circulating slot-counter bits (`1` for 2 words, `2` for 3–4 words).
+    pub addr_bits: usize,
+    /// Ready-to-simulate 3D [`CircuitSpec`] on [`ClockTopology::ReversiblePipelined`].
+    pub spec: CircuitSpec,
+    /// Per-word, per-bit `(pos, neg)` readout rod indices at phase `φ7` (`words` slots).
+    pub word_readout_rods: Vec<Vec<(usize, usize)>>,
+    /// Per-word circulating slot-counter `(pos, neg)` rod indices at phase `φ7`.
+    pub slot_counter_readout_rods: Vec<Vec<(usize, usize)>>,
+    /// All data lane stage rods `[bit][stage] -> (pos, neg)`.
+    pub lane_stage_rods: Vec<Vec<(usize, usize)>>,
+    /// All slot-counter stage rods `[addr_bit][stage] -> (pos, neg)`.
+    pub slot_stage_rods: Vec<Vec<(usize, usize)>>,
+    /// External per-bit `EXCH` enable input rod pairs `(pos, neg)`.
+    pub port_en_exch_rods: Vec<(usize, usize)>,
+    /// External per-bit `XORL` enable input rod pairs `(pos, neg)`.
+    pub port_en_xorl_rods: Vec<(usize, usize)>,
+    /// External target slot address input rod pairs `(pos, neg)` (`addr_bits` pairs).
+    pub port_addr_rods: Vec<(usize, usize)>,
+    /// External CPU write/operand data input rod pairs `(pos, neg)` entering Stage 0 (`bits` pairs).
+    pub port_data_in_rods: Vec<(usize, usize)>,
+    /// Live CPU data output rod pairs `(pos, neg)` exiting the Stage-4 `EXCH`/`XORL` port (`bits` pairs).
+    pub port_data_out_rods: Vec<(usize, usize)>,
+    /// Reversible DRC audit metadata.
+    pub audit: RevCircuitAudit,
+}
+
+impl RevSramPortLayout {
+    /// Loads `initial_words` into the rotary SRAM bank at `t = 0` so logical word `w` enters
+    /// Stage 0 on cycle `w` (`slot_id == w`), and seeds the circulating word-index counter.
+    pub fn initialize_words(&mut self, initial_words: &[u16]) {
+        let stages_per_lane = 8 * self.words;
+        for s in 0..stages_per_lane {
+            let phase = s % 8;
+            let ring_slot = s / 8;
+            // Ring slot `(words - 1 - w)` arrives at Stage 0 on cycle `w` (mod words).
+            let logical_w = self.words - 1 - ring_slot;
+            let val = initial_words.get(logical_w).copied().unwrap_or(0);
+            for b in 0..self.bits {
+                let (p_id, n_id) = self.lane_stage_rods[b][s];
+                let bit = ((val >> b) & 1) == 1;
+                let (qp, qn) = if phase >= 5 {
+                    if bit { (1.0, 0.0) } else { (0.0, 1.0) }
+                } else {
+                    (0.0, 0.0)
+                };
+                if let Some(rp) = self.spec.rods.get_mut(p_id) {
+                    rp.initial_q = qp;
+                }
+                if let Some(rn) = self.spec.rods.get_mut(n_id) {
+                    rn.initial_q = qn;
+                }
+            }
+            for a in 0..self.addr_bits {
+                let (p_id, n_id) = self.slot_stage_rods[a][s];
+                let bit = ((logical_w >> a) & 1) == 1;
+                let (qp, qn) = if phase >= 5 {
+                    if bit { (1.0, 0.0) } else { (0.0, 1.0) }
+                } else {
+                    (0.0, 0.0)
+                };
+                if let Some(rp) = self.spec.rods.get_mut(p_id) {
+                    rp.initial_q = qp;
+                }
+                if let Some(rn) = self.spec.rods.get_mut(n_id) {
+                    rn.initial_q = qn;
+                }
+            }
+        }
+    }
+
+    /// Advances `world` by one full 8-phase clock cycle (`period_reduced`) while adiabatically
+    /// ramping any changing external port controls strictly during each downstream phase's
+    /// retracted `0.0` rest window (preventing elastic ringing in ultra-high-Q diamond rods):
+    /// - `u = 0.00..0.10` (`φ1` rest): ramps `port_en_exch`
+    /// - `u = 0.25..0.35` (`φ3` rest): ramps `port_en_xorl` and `port_data_in`
+    /// - `u = 0.50..0.60` (`φ5` rest): ramps `port_addr`
+    pub fn step_cycle_with_port(
+        &self,
+        world: &mut SimWorld,
+        en_exch: bool,
+        en_xorl: bool,
+        addr: usize,
+        data_in: u16,
+    ) {
+        let base_rev = crate::streaming_computer::clock_revolutions(world).floor();
+
+        // u = 0.00..0.10: φ1 is at rest -> adiabatically ramp `port_en_exch` locked to flywheel θ.
+        let exch_targets: Vec<((usize, usize), bool)> = self
+            .port_en_exch_rods
+            .iter()
+            .map(|&p| (p, en_exch))
+            .collect();
+        crate::streaming_computer::ramp_pairs_until_rev(world, &exch_targets, base_rev + 0.25);
+
+        // u = 0.25..0.35: φ3 is at rest -> adiabatically ramp `port_en_xorl` & `port_data_in`.
+        let mut p3_targets: Vec<((usize, usize), bool)> = self
+            .port_en_xorl_rods
+            .iter()
+            .map(|&p| (p, en_xorl))
+            .collect();
+        for (b, &p) in self.port_data_in_rods.iter().enumerate() {
+            p3_targets.push((p, ((data_in >> b) & 1) == 1));
+        }
+        crate::streaming_computer::ramp_pairs_until_rev(world, &p3_targets, base_rev + 0.50);
+
+        // u = 0.50..0.60: φ5 is at rest -> adiabatically ramp `port_addr`.
+        let addr_targets: Vec<((usize, usize), bool)> = self
+            .port_addr_rods
+            .iter()
+            .enumerate()
+            .map(|(a, &p)| (p, ((addr >> a) & 1) == 1))
+            .collect();
+        crate::streaming_computer::ramp_pairs_until_rev(world, &addr_targets, base_rev + 0.75);
+
+        // u = 0.75 -> 1.02: land cleanly inside the overlap hold plateau of BOTH `φ6` and `φ7`!
+        crate::streaming_computer::step_until_rev(world, base_rev + 1.02);
+    }
+
+    fn decode_pair(world: &SimWorld, p_id: usize, n_id: usize) -> Option<bool> {
+        let qp = world.rod_snapshot(p_id)?.q;
+        let qn = world.rod_snapshot(n_id)?.q;
+        if qp > 0.65 && qn < 0.35 {
+            Some(true)
+        } else if qn > 0.65 && qp < 0.35 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// Reads the `bits`-wide word stored at ring slot `ring_slot` (`0..self.words`) at phase `φ7`.
+    #[must_use]
+    pub fn read_ring_word(&self, world: &SimWorld, ring_slot: usize) -> Option<u16> {
+        let bits = self.word_readout_rods.get(ring_slot)?;
+        let mut word = 0_u16;
+        for (b, &(p_id, n_id)) in bits.iter().enumerate() {
+            if b >= 16 {
+                break;
+            }
+            if Self::decode_pair(world, p_id, n_id)? {
+                word |= 1_u16 << b;
+            }
+        }
+        Some(word)
+    }
+
+    /// Reads the circulating slot-ID tag stored at `ring_slot` (`0..self.words`) at phase `φ7`.
+    #[must_use]
+    pub fn read_ring_slot_id(&self, world: &SimWorld, ring_slot: usize) -> Option<usize> {
+        let bits = self.slot_counter_readout_rods.get(ring_slot)?;
+        let mut id = 0usize;
+        for (a, &(p_id, n_id)) in bits.iter().enumerate() {
+            if Self::decode_pair(world, p_id, n_id)? {
+                id |= 1usize << a;
+            }
+        }
+        Some(id)
+    }
+
+    /// Reads all stored words indexed by their live circulating logical slot ID (`0..self.words`).
+    #[must_use]
+    pub fn read_logical_words(&self, world: &SimWorld) -> Option<Vec<u16>> {
+        let mut out = vec![0_u16; self.words];
+        let mut seen = vec![false; self.words];
+        for r in 0..self.words {
+            let slot_id = self.read_ring_slot_id(world, r)?;
+            if slot_id >= self.words || seen[slot_id] {
+                return None;
+            }
+            out[slot_id] = self.read_ring_word(world, r)?;
+            seen[slot_id] = true;
+        }
+        Some(out)
+    }
+
+    /// Reads the CPU data bus exiting the Stage-4 `EXCH` / `XORL` port (`φ4` hold window).
+    #[must_use]
+    pub fn read_port_data_out(&self, world: &SimWorld) -> Option<u16> {
+        let mut word = 0_u16;
+        for (b, &(p_id, n_id)) in self.port_data_out_rods.iter().enumerate() {
+            if b >= 16 {
+                break;
+            }
+            if Self::decode_pair(world, p_id, n_id)? {
+                word |= 1_u16 << b;
+            }
+        }
+        Some(word)
+    }
+}
+
+/// Synthesizes a parameterized 2-Tier 3D Mirror mechanical SRAM bank (`words × bits`, `words in 2..=4`)
+/// with a physical Stage-0 Bijective Fredkin `EXCH` / Toffoli `XORL` memory access port gated by
+/// a circulating word-index slot counter (`addr == slot`).
+///
+/// Every rod honors `max_fanout <= 6`, `0` DRC errors, and `0` DRC warnings.
+///
+/// # Errors
+/// Returns [`RevSynthError`] if `words < 2 || words > 4 || bits == 0 || bits > 16`.
+#[allow(clippy::too_many_lines)]
+pub fn synthesize_rev_sram_with_port(
+    words: usize,
+    bits: usize,
+    initial_words: &[u16],
+    options: RevSramOptions,
+) -> Result<RevSramPortLayout, RevSynthError> {
+    if !(2..=4).contains(&words) || bits == 0 || bits > 16 {
+        return Err(RevSynthError::InvalidGate {
+            gate_index: 0,
+            message: "synthesize_rev_sram_with_port requires words in 2..=4 and bits in 1..=16"
+                .to_owned(),
+        });
+    }
+
+    let addr_bits = if words <= 2 { 1 } else { 2 };
+    let stages_per_lane = 8 * words;
+    let half_stages = stages_per_lane / 2;
+    let mut g = MirrorGridBuilder::new(options.material, options.use_modulated_detents);
+
+    // 1. Allocate rotary data lanes & circulating word-index slot-counter lanes with exact
+    //    collision-free `t = 0` initialization for `initial_words`.
+    let mut lane_stage_rods: Vec<Vec<(usize, usize)>> = Vec::with_capacity(bits);
+    for b in 0..bits {
+        let mut st_vec = Vec::with_capacity(stages_per_lane);
+        for s in 0..stages_per_lane {
+            let phase = s % 8;
+            let axis = if s.is_multiple_of(2) {
+                Axis::X
+            } else {
+                Axis::Y
+            };
+            let tier1 = s >= half_stages;
+            let ring_slot = s / 8;
+            let logical_w = words - 1 - ring_slot;
+            let word_val = initial_words.get(logical_w).copied().unwrap_or(0);
+            let role = if phase == 7 && ring_slot == 0 {
+                RodRole::Output
+            } else {
+                RodRole::Logic
+            };
+            let init_val = if phase >= 5 {
+                Some(((word_val >> b) & 1) == 1)
+            } else {
+                None
+            };
+            st_vec.push(g.spawn_pair(
+                &format!("psram_b{b}_s{s}"),
+                role,
+                axis,
+                phase,
+                tier1,
+                init_val,
+                None,
+            ));
+        }
+        lane_stage_rods.push(st_vec);
+    }
+
+    let mut slot_stage_rods: Vec<Vec<(usize, usize)>> = Vec::with_capacity(addr_bits);
+    for a in 0..addr_bits {
+        let mut st_vec = Vec::with_capacity(stages_per_lane);
+        for s in 0..stages_per_lane {
+            let phase = s % 8;
+            let axis = if s.is_multiple_of(2) {
+                Axis::X
+            } else {
+                Axis::Y
+            };
+            let tier1 = s >= half_stages;
+            let ring_slot = s / 8;
+            let logical_w = words - 1 - ring_slot;
+            let init_val = if phase >= 5 {
+                Some(((logical_w >> a) & 1) == 1)
+            } else {
+                None
+            };
+            st_vec.push(g.spawn_pair(
+                &format!("psram_slot{a}_s{s}"),
+                RodRole::Logic,
+                axis,
+                phase,
+                tier1,
+                init_val,
+                None,
+            ));
+        }
+        slot_stage_rods.push(st_vec);
+    }
+
+    // Wire straight ring pass-through links for slot counter (all stages EXCEPT `s_cmp..s_cmp+2`
+    // which flow bijectively through the physical `port_eq` comparator!) and data lanes
+    // (stages `0..2` and `6..N`; stages `2..6` flow bijectively through Fredkin `EXCH` + Toffoli `XORL`).
+    let s_cmp = stages_per_lane - 4;
+    for slot_lane in slot_stage_rods.iter().take(addr_bits) {
+        for s in 0..stages_per_lane {
+            if s == s_cmp || s == s_cmp + 1 {
+                continue;
+            }
+            let nxt = (s + 1) % stages_per_lane;
+            let (pc, nc) = slot_lane[s];
+            let (pn, nn) = slot_lane[nxt];
+            g.connect(pc, nn);
+            g.connect(nc, pn);
+        }
+    }
+    for data_lane in lane_stage_rods.iter().take(bits) {
+        for s in 0..stages_per_lane {
+            if (2..6).contains(&s) {
+                continue;
+            }
+            let nxt = (s + 1) % stages_per_lane;
+            let (pc, nc) = data_lane[s];
+            let (pn, nn) = data_lane[nxt];
+            g.connect(pc, nn);
+            g.connect(nc, pn);
+        }
+    }
+
+    // 2. External port inputs & output data bus.
+    let port_addr_rods: Vec<(usize, usize)> = (0..addr_bits)
+        .map(|a| {
+            g.spawn_pair(
+                &format!("port_addr{a}"),
+                RodRole::Input,
+                Axis::X,
+                0,
+                true,
+                None,
+                Some(false),
+            )
+        })
+        .collect();
+    let mut port_en_exch_rods = Vec::with_capacity(bits);
+    let mut port_en_xorl_rods = Vec::with_capacity(bits);
+    let mut port_data_in_rods = Vec::with_capacity(bits);
+    let mut port_data_mid_rods = Vec::with_capacity(bits);
+    let mut port_data_out_rods = Vec::with_capacity(bits);
+
+    for b in 0..bits {
+        port_en_exch_rods.push(g.spawn_pair(
+            &format!("port_exch_b{b}"),
+            RodRole::Input,
+            Axis::X,
+            0,
+            false,
+            None,
+            Some(false),
+        ));
+        port_en_xorl_rods.push(g.spawn_pair(
+            &format!("port_xorl_b{b}"),
+            RodRole::Input,
+            Axis::X,
+            0,
+            false,
+            None,
+            Some(false),
+        ));
+        port_data_in_rods.push(g.spawn_pair(
+            &format!("port_din_b{b}"),
+            RodRole::Input,
+            Axis::X,
+            0,
+            false,
+            None,
+            Some(false),
+        ));
+        port_data_mid_rods.push(g.spawn_pair(
+            &format!("port_dmid_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            4,
+            false,
+            None,
+            None,
+        ));
+        port_data_out_rods.push(g.spawn_pair(
+            &format!("port_dout_b{b}"),
+            RodRole::Output,
+            Axis::X,
+            6,
+            false,
+            Some(false),
+            None,
+        ));
+    }
+
+    // 3. Strictly Bijective Physical Stage-(N-4 -> N-3 -> N-2 -> N-1 -> 0) Address Comparator (`addr == slot`).
+    //    Every clocked input is preserved onto `φ_{p+1}` so the backward handoff locks all non-active
+    //    minterms strictly at 0.0 when `φ_{p-1}` retracts!
+    let mut eq_x_rods = Vec::with_capacity(addr_bits);
+    for a in 0..addr_bits {
+        let eq = g.spawn_pair(
+            &format!("port_eq{a}"),
+            RodRole::Logic,
+            Axis::X,
+            6,
+            true,
+            Some(true),
+            None,
+        );
+        // Bijective 2-input XNOR preserving `slot_stage_rods[a][s_cmp] -> slot_stage_rods[a][s_cmp + 2]`.
+        let (ap, an) = port_addr_rods[a];
+        let (sp_in, sn_in) = slot_stage_rods[a][s_cmp];
+        let (sp_out, sn_out) = slot_stage_rods[a][s_cmp + 2];
+        let out_slot_bit = g.rods[sp_out].initial_q > 0.5;
+        for m in 0..4usize {
+            let b_addr = (m & 1) == 1;
+            let b_slot = ((m >> 1) & 1) == 1;
+            let is_eq = b_addr == b_slot;
+            let q0 = if !b_addr && b_slot == out_slot_bit {
+                1.0
+            } else {
+                0.0
+            };
+            let mid = g.spawn_rod(
+                format!("port_eq{a}_m{m}"),
+                RodRole::Logic,
+                Axis::Y,
+                5,
+                true,
+                q0,
+                None,
+            );
+            g.connect(if b_addr { an } else { ap }, mid);
+            g.connect(if b_slot { sn_in } else { sp_in }, mid);
+            g.connect(mid, if b_slot { sn_out } else { sp_out });
+            g.connect(mid, if is_eq { eq.1 } else { eq.0 });
+        }
+        eq_x_rods.push(eq);
+    }
+
+    let groups = bits.div_ceil(2);
+    let mut hit_x_groups = Vec::with_capacity(groups);
+    for grp in 0..groups {
+        hit_x_groups.push(g.spawn_pair(
+            &format!("port_hit_g{grp}"),
+            RodRole::Logic,
+            Axis::X,
+            0,
+            false,
+            None,
+            None,
+        ));
+    }
+    if addr_bits == 1 {
+        for (grp, &hg) in hit_x_groups.iter().enumerate() {
+            g.emit_pass(&format!("port_h1_g{grp}"), 7, true, eq_x_rods[0], hg);
+        }
+    } else {
+        let (e0p, e0n) = eq_x_rods[0];
+        let (e1p, e1n) = eq_x_rods[1];
+        for chunk_idx in 0..groups.div_ceil(4) {
+            let start = chunk_idx * 4;
+            let end = (start + 4).min(groups);
+            // Preserve `(eq0, eq1)` onto `φ0` sinks so `port_and` is strictly injective (`(eq0, eq1) -> (eq0', eq1', hit)`),
+            // locking all 3 non-active minterms at 0.0 when `φ6` retracts!
+            let e0_s0 = g.spawn_pair(
+                &format!("port_e0_c{chunk_idx}"),
+                RodRole::Logic,
+                Axis::X,
+                0,
+                false,
+                None,
+                None,
+            );
+            let e1_s0 = g.spawn_pair(
+                &format!("port_e1_c{chunk_idx}"),
+                RodRole::Logic,
+                Axis::X,
+                0,
+                false,
+                None,
+                None,
+            );
+            for m in 0..4usize {
+                let b0 = (m & 1) == 1;
+                let b1 = ((m >> 1) & 1) == 1;
+                let mid = g.spawn_rod(
+                    format!("port_and_c{chunk_idx}_m{m}"),
+                    RodRole::Logic,
+                    Axis::Y,
+                    7,
+                    true,
+                    if m == 3 { 1.0 } else { 0.0 },
+                    None,
+                );
+                g.connect(if b0 { e0n } else { e0p }, mid);
+                g.connect(if b1 { e1n } else { e1p }, mid);
+                g.connect(mid, if b0 { e0_s0.1 } else { e0_s0.0 });
+                g.connect(mid, if b1 { e1_s0.1 } else { e1_s0.0 });
+                let is_hit = b0 && b1;
+                for &(hp, hn) in &hit_x_groups[start..end] {
+                    g.connect(mid, if is_hit { hn } else { hp });
+                }
+            }
+        }
+    }
+
+    // 4. Strictly Bijective Per-bit Fredkin `EXCH` (Stage 2 -> 3 -> 4) & Toffoli `XORL` (Stage 4 -> 5 -> 6).
+    for b in 0..bits {
+        let hg = hit_x_groups[b / 2];
+        let exh = g.spawn_pair(
+            &format!("port_exh_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            2,
+            false,
+            None,
+            None,
+        );
+        let hs2 = g.spawn_pair(
+            &format!("port_hs2_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            2,
+            false,
+            None,
+            None,
+        );
+        // Bijective `hg -> (hs2 = hg, exh = en_exch & hg)` (`en_exch` is ConstantTarget!).
+        let (en_p, en_n) = port_en_exch_rods[b];
+        for m in 0..4usize {
+            let be = (m & 1) == 1;
+            let bh = ((m >> 1) & 1) == 1;
+            let mid = g.spawn_rod(
+                format!("port_exh_b{b}_m{m}"),
+                RodRole::Logic,
+                Axis::Y,
+                1,
+                false,
+                0.0,
+                None,
+            );
+            g.connect(if be { en_n } else { en_p }, mid);
+            g.connect(if bh { hg.1 } else { hg.0 }, mid);
+            g.connect(mid, if bh { hs2.1 } else { hs2.0 });
+            let out_on = be && bh;
+            g.connect(mid, if out_on { exh.1 } else { exh.0 });
+        }
+
+        let xoh = g.spawn_pair(
+            &format!("port_xoh_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            4,
+            false,
+            None,
+            None,
+        );
+        let hs4 = g.spawn_pair(
+            &format!("port_hs4_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            4,
+            false,
+            None,
+            None,
+        );
+        // Bijective `hs2 -> (hs4 = hs2, xoh = en_xorl & hs2)` (`en_xorl` is ConstantTarget!).
+        let (xo_p, xo_n) = port_en_xorl_rods[b];
+        for m in 0..4usize {
+            let bx = (m & 1) == 1;
+            let bh = ((m >> 1) & 1) == 1;
+            let mid = g.spawn_rod(
+                format!("port_xoh_b{b}_m{m}"),
+                RodRole::Logic,
+                Axis::Y,
+                3,
+                false,
+                0.0,
+                None,
+            );
+            g.connect(if bx { xo_n } else { xo_p }, mid);
+            g.connect(if bh { hs2.1 } else { hs2.0 }, mid);
+            g.connect(mid, if bh { hs4.1 } else { hs4.0 });
+            let out_on = bx && bh;
+            g.connect(mid, if out_on { xoh.1 } else { xoh.0 });
+        }
+
+        // Preserve `exh -> exh_s4` (`φ4`) so Fredkin `EXCH` is a strict 3-to-3 bijection!
+        let exh_s4 = g.spawn_pair(
+            &format!("port_exh4_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            4,
+            false,
+            None,
+            None,
+        );
+        g.emit_cell3(
+            &format!("port_fredkin_b{b}"),
+            3,
+            false,
+            Bijective3::Fredkin,
+            [exh, lane_stage_rods[b][2], port_data_in_rods[b]],
+            [
+                Some(exh_s4),
+                Some(lane_stage_rods[b][4]),
+                Some(port_data_mid_rods[b]),
+            ],
+        );
+
+        // Preserve `xoh -> xoh_s6` (`φ6`) so Toffoli `XORL` is a strict 3-to-3 bijection!
+        let xoh_s6 = g.spawn_pair(
+            &format!("port_xoh6_b{b}"),
+            RodRole::Logic,
+            Axis::X,
+            6,
+            false,
+            Some(false),
+            None,
+        );
+        g.emit_cell3(
+            &format!("port_xorl_b{b}"),
+            5,
+            false,
+            Bijective3::Toffoli,
+            [xoh, lane_stage_rods[b][4], port_data_mid_rods[b]],
+            [
+                Some(xoh_s6),
+                Some(lane_stage_rods[b][6]),
+                Some(port_data_out_rods[b]),
+            ],
+        );
+    }
+
+    let mut word_readout_rods = Vec::with_capacity(words);
+    let mut slot_counter_readout_rods = Vec::with_capacity(words);
+    for w in 0..words {
+        let stage = w * 8 + 7;
+        word_readout_rods.push((0..bits).map(|b| lane_stage_rods[b][stage]).collect());
+        slot_counter_readout_rods.push((0..addr_bits).map(|a| slot_stage_rods[a][stage]).collect());
+    }
+
+    let (spec, audit) = g.finish(
+        format!("Addressable Mechanical SRAM ({words}x{bits}, Fredkin EXCH/XORL Port)"),
+        format!(
+            "2-Tier 3D Mirror {words}-word x {bits}-bit reversible mechanical SRAM with physical Stage-0 Fredkin EXCH / Toffoli XORL port and circulating word-index slot counter."
+        ),
+        options.period_reduced,
+        options.use_resonant_flywheel,
+    );
+
+    Ok(RevSramPortLayout {
+        words,
+        bits,
+        addr_bits,
+        spec,
+        word_readout_rods,
+        slot_counter_readout_rods,
+        lane_stage_rods,
+        slot_stage_rods,
+        port_en_exch_rods,
+        port_en_xorl_rods,
+        port_addr_rods,
+        port_data_in_rods,
+        port_data_out_rods,
+        audit,
+    })
+}
 /// Synthesizes a parameterized reversible dual-rail rotary shift-loop mechanical SRAM bank
 /// (`rev_sram(words, bits)`) on a 2-Tier 3D Mirror closed loop (`ClockTopology::ReversiblePipelined`).
 ///
@@ -1083,6 +1753,90 @@ mod tests {
         assert!(
             drc_errors.is_empty(),
             "rev_risc16 + rev_sram(4,16) SoC failed DRC: {drc_errors:#?}"
+        );
+    }
+
+    #[test]
+    fn rev_sram_with_fredkin_port_passes_drc_and_executes_addressed_exch_and_xorl() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let init_words = [0x3_u16, 0xA, 0x5, 0xC];
+        let sram = synthesize_rev_sram_with_port(
+            4,
+            4,
+            &init_words,
+            RevSramOptions::diamond_flywheel(240.0),
+        )
+        .unwrap();
+        let issues = run_reversible_drc(&sram.spec, rules, &sram.audit);
+        assert!(
+            issues.is_empty(),
+            "rev_sram_with_port(4, 4) failed reversible DRC: {issues:#?}"
+        );
+
+        let mut world = SimWorld::new(sram.spec.clone(), 2026).unwrap();
+        world.set_trace_recording(0, 1);
+
+        // Cycle 0: set `addr = 1` at u=0.50 (`φ5` rest) so slot 1 compares `addr == slot` (`1 == 1`)!
+        sram.step_cycle_with_port(&mut world, false, false, 1, 0x0);
+        assert_eq!(
+            sram.read_logical_words(&world).unwrap(),
+            init_words.to_vec()
+        );
+
+        // Cycle 1: slot 1 (`0xA`) enters Stage 0..6! Assert `en_exch = true, data_in = 0x9`:
+        // swaps ONLY slot 1 (`0xA -> 0x9`) and emits old value `0xA` on `port_data_out`!
+        sram.step_cycle_with_port(&mut world, true, false, 1, 0x9);
+        assert_eq!(
+            sram.read_port_data_out(&world).unwrap(),
+            0xA,
+            "EXCH on slot 1 should return previous word 0xA on port_data_out"
+        );
+        assert_eq!(
+            sram.read_logical_words(&world).unwrap(),
+            vec![0x3, 0x9, 0x5, 0xC],
+            "EXCH should replace ONLY slot 1 (0xA -> 0x9)"
+        );
+
+        // Cycles 2..4: idle circulation keeps `[0x3, 0x9, 0x5, 0xC]` intact; on Cycle 4 slot 1
+        // reaches `s_cmp` again with `addr = 1`.
+        for _ in 0..3 {
+            sram.step_cycle_with_port(&mut world, false, false, 1, 0x0);
+            assert_eq!(
+                sram.read_logical_words(&world).unwrap(),
+                vec![0x3, 0x9, 0x5, 0xC]
+            );
+        }
+
+        // Cycle 5: slot 1 (`0x9`) arrives at Stage 0..6 again -> assert `en_xorl = true, data_in = 0x6`:
+        // `port_data_out = 0x6 ^ 0x9 = 0xF`, while SRAM remains untouched `[0x3, 0x9, 0x5, 0xC]`!
+        sram.step_cycle_with_port(&mut world, false, true, 1, 0x6);
+        assert_eq!(
+            sram.read_port_data_out(&world).unwrap(),
+            0xF,
+            "XORL 0x6 ^ M[1]=0x9 should yield 0xF"
+        );
+        assert_eq!(
+            sram.read_logical_words(&world).unwrap(),
+            vec![0x3, 0x9, 0x5, 0xC],
+            "XORL must leave SRAM words unchanged"
+        );
+
+        // Cycles 6..8: idle circulation back to slot 1 at `s_cmp`.
+        for _ in 0..3 {
+            sram.step_cycle_with_port(&mut world, false, false, 1, 0x0);
+        }
+
+        // Cycle 9: reverse via self-inverse `EXCH` on slot 1 with `data_in = 0xA` -> restores exact initial SRAM!
+        sram.step_cycle_with_port(&mut world, true, false, 1, 0xA);
+        assert_eq!(
+            sram.read_port_data_out(&world).unwrap(),
+            0x9,
+            "Reverse EXCH should return 0x9 on port_data_out"
+        );
+        assert_eq!(
+            sram.read_logical_words(&world).unwrap(),
+            init_words.to_vec(),
+            "Self-inverse EXCH should restore exact initial SRAM words"
         );
     }
 }

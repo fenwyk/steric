@@ -10,9 +10,12 @@
 //! - `SWAP rd, rs` — conservative Fredkin swap `rd <-> rs` (`rd != rs`, self-inverse)
 //! - `BNEZ rs, target` — if `R[rs] != 0`, `BR <- BR ^ offset`
 //! - `COMEFROM rs, source` — paired landing target: if `R[rs] != 0`, `BR <- BR ^ offset`
+//! - `EXCH rd, [ra]` — bijective memory exchange `R[rd] <-> Mem[R[ra] & 3]` (`rd != ra`, self-inverse)
+//! - `XORL rd, [ra]` — bijective XOR-load `R[rd] <- R[rd] ^ Mem[R[ra] & 3]` (`rd != ra`, self-inverse)
 //! - `NOP` — identity
 //!
-//! Optional directive: `.init R0=0, R1=1, R2=0, R3=0` (4-bit values `0..=15`, decimal/hex/binary).
+//! Optional directives: `.init R0=0, R1=1, R2=0, R3=0` and `.mem M0=3, M1=5, M2=2, M3=4`
+//! (4-bit values `0..=15`, decimal/hex/binary).
 //! Symbolic labels (`loop_top:`) resolve modular branch offsets automatically for both forward
 //! skips and backward loops.
 
@@ -102,6 +105,20 @@ pub const PENDULUM_TEMPLATES: &[PendulumTemplate] = &[
                  BNEZ R3, loop_top        ; Repeat while R3 != 0\n\
                  NOP                      ; Loop exit (R3 == 0)\n",
     },
+    PendulumTemplate {
+        name: "SRAM Array Accumulator (EXCH / XORL)",
+        summary: "In-memory reversible array accumulation & increment across M0..M3 via EXCH and XORL",
+        source: "; Reversible In-Memory Array Accumulator (Unified CPU + rev_sram)\n\
+                 ; XOR-loads M[R2] into R0, increments M[R2] in-place via EXCH/ADD/EXCH,\n\
+                 ; and reverses cleanly back to exact initial R0..R3 AND M0..M3!\n\
+                 .init R0=0, R1=1, R2=0, R3=0\n\
+                 .mem  M0=3, M1=5, M2=2, M3=4\n\n\
+                 XORL R0, [R2]   ; R0 <- R0 ^ M[R2]\n\
+                 EXCH R3, [R2]   ; R3 <-> M[R2] (bijective Fredkin swap)\n\
+                 ADD  R3, R1     ; R3 <- (R3 + 1) mod 16\n\
+                 EXCH R3, [R2]   ; R3 <-> M[R2] (write-back to SRAM)\n\
+                 ADD  R2, R1     ; R2 <- (R2 + 1) mod 16 (next SRAM slot)\n",
+    },
 ];
 
 /// Assembly parse or validation error with exact 1-based source location for inline diagnostics.
@@ -140,6 +157,9 @@ pub struct PendulumProgram {
     pub source_lines: Vec<usize>,
     /// Power-on initial values of `R0..R3` (4-bit values `0..=15`).
     pub initial_regs: [u8; 4],
+    /// Power-on initial values of coupled SRAM words `M0..M3` (4-bit values `0..=15`).
+    #[serde(default)]
+    pub initial_mem: [u8; 4],
     /// Declared symbolic labels `(name, instruction_index)`.
     pub labels: Vec<(String, usize)>,
 }
@@ -150,6 +170,7 @@ impl PendulumProgram {
     pub const fn initial_state(&self) -> PendulumState {
         PendulumState {
             regs: self.initial_regs,
+            mem: self.initial_mem,
             pc: 0,
             br: 0,
             dir: 1,
@@ -191,6 +212,8 @@ pub fn disassemble_pendulum_instr(instr: PendulumInstr) -> String {
         PendulumInstr::Swap { rd, rs } => format!("SWAP R{rd}, R{rs}"),
         PendulumInstr::Bnez { rs, offset } => format!("BNEZ R{rs}, {offset}"),
         PendulumInstr::ComeFrom { rs, offset } => format!("COMEFROM R{rs}, {offset}"),
+        PendulumInstr::Exch { rd, ra } => format!("EXCH R{rd}, [R{ra}]"),
+        PendulumInstr::XorLoad { rd, ra } => format!("XORL R{rd}, [R{ra}]"),
         PendulumInstr::Nop => "NOP".to_owned(),
     }
 }
@@ -228,6 +251,7 @@ enum PendingInstr {
 /// reversibility errors.
 pub fn assemble_pendulum(source: &str) -> Result<PendulumProgram, PendulumAsmError> {
     let mut initial_regs = [0u8, 1u8, 0u8, 0u8];
+    let mut initial_mem = [0u8; 4];
     let mut labels_map: HashMap<String, usize> = HashMap::new();
     let mut labels_vec: Vec<(String, usize)> = Vec::new();
     let mut pending: Vec<(usize, PendingInstr)> = Vec::new();
@@ -243,9 +267,15 @@ pub fn assemble_pendulum(source: &str) -> Result<PendulumProgram, PendulumAsmErr
         let mut rest_offset = leading_ws_len(code);
         let mut rest = &code[rest_offset..];
 
-        // Handle optional `.init R0=..., R1=..., ...` directive.
+        // Handle optional `.init R0=...` and `.mem M0=...` directives.
         if rest.starts_with('.') {
-            parse_directive(rest, line_no, rest_offset + 1, &mut initial_regs)?;
+            parse_directive(
+                rest,
+                line_no,
+                rest_offset + 1,
+                &mut initial_regs,
+                &mut initial_mem,
+            )?;
             continue;
         }
 
@@ -333,6 +363,7 @@ pub fn assemble_pendulum(source: &str) -> Result<PendulumProgram, PendulumAsmErr
         instructions,
         source_lines,
         initial_regs,
+        initial_mem,
         labels: labels_vec,
     })
 }
@@ -385,15 +416,18 @@ fn parse_directive(
     line_no: usize,
     col_start: usize,
     initial_regs: &mut [u8; 4],
+    initial_mem: &mut [u8; 4],
 ) -> Result<(), PendulumAsmError> {
     let mut parts = rest.split_whitespace();
     let dir = parts.next().unwrap_or("");
-    if !dir.eq_ignore_ascii_case(".init") {
+    let is_init = dir.eq_ignore_ascii_case(".init");
+    let is_mem = dir.eq_ignore_ascii_case(".mem");
+    if !is_init && !is_mem {
         return Err(PendulumAsmError::new(
             line_no,
             col_start,
             dir.len().max(1),
-            format!("Unknown directive '{dir}' (expected '.init R0=..., R1=...')"),
+            format!("Unknown directive '{dir}' (expected '.init R0=...' or '.mem M0=...')"),
         ));
     }
     let body = rest[dir.len()..].trim();
@@ -402,28 +436,78 @@ fn parse_directive(
             line_no,
             col_start,
             dir.len(),
-            "Expected register assignments after '.init' (e.g. '.init R0=0, R1=1')",
+            if is_init {
+                "Expected register assignments after '.init' (e.g. '.init R0=0, R1=1')"
+            } else {
+                "Expected SRAM word assignments after '.mem' (e.g. '.mem M0=3, M1=5, M2=2, M3=4')"
+            },
         ));
     }
-    for assign in body.split(',') {
+    for (pos_idx, assign) in body.split(',').enumerate() {
         let assign_trim = assign.trim();
         if assign_trim.is_empty() {
             continue;
         }
         let col = col_start + rest.find(assign_trim).unwrap_or(0);
-        let Some((lhs, rhs)) = assign_trim.split_once('=') else {
-            return Err(PendulumAsmError::new(
-                line_no,
-                col,
-                assign_trim.len(),
-                format!("Expected 'Rn=value' in .init, got '{assign_trim}'"),
-            ));
-        };
-        let reg = parse_register(lhs.trim(), line_no, col)?;
-        let val = parse_u4_literal(rhs.trim(), line_no, col + lhs.len() + 1)?;
-        initial_regs[reg] = val;
+        if is_init {
+            let Some((lhs, rhs)) = assign_trim.split_once('=') else {
+                return Err(PendulumAsmError::new(
+                    line_no,
+                    col,
+                    assign_trim.len(),
+                    format!("Expected 'Rn=value' in .init, got '{assign_trim}'"),
+                ));
+            };
+            let reg = parse_register(lhs.trim(), line_no, col)?;
+            let val = parse_u4_literal(rhs.trim(), line_no, col + lhs.len() + 1)?;
+            initial_regs[reg] = val;
+        } else if let Some((lhs, rhs)) = assign_trim.split_once('=') {
+            let slot = parse_mem_slot(lhs.trim(), line_no, col)?;
+            let val = parse_u4_literal(rhs.trim(), line_no, col + lhs.len() + 1)?;
+            initial_mem[slot] = val;
+        } else {
+            if pos_idx >= 4 {
+                return Err(PendulumAsmError::new(
+                    line_no,
+                    col,
+                    assign_trim.len(),
+                    "Too many positional words in '.mem' (at most 4 words M0..M3)",
+                ));
+            }
+            let val = parse_u4_literal(assign_trim, line_no, col)?;
+            initial_mem[pos_idx] = val;
+        }
     }
     Ok(())
+}
+
+fn parse_mem_slot(tok: &str, line_no: usize, col: usize) -> Result<usize, PendulumAsmError> {
+    let upper = tok.to_ascii_uppercase();
+    match upper.as_str() {
+        "M0" => Ok(0),
+        "M1" => Ok(1),
+        "M2" => Ok(2),
+        "M3" => Ok(3),
+        _ => Err(PendulumAsmError::new(
+            line_no,
+            col,
+            tok.len().max(1),
+            format!("Unknown SRAM word '{tok}' (expected M0, M1, M2, or M3)"),
+        )),
+    }
+}
+
+fn parse_mem_operand(tok: &str, line_no: usize, col: usize) -> Result<usize, PendulumAsmError> {
+    let trimmed = tok.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Err(PendulumAsmError::new(
+            line_no,
+            col,
+            trimmed.len().max(1),
+            format!("Expected memory address operand '[Ra]' (e.g. '[R2]'), got '{trimmed}'"),
+        ));
+    };
+    parse_register(inner.trim(), line_no, col + 1)
 }
 
 fn parse_register(tok: &str, line_no: usize, col: usize) -> Result<usize, PendulumAsmError> {
@@ -566,6 +650,34 @@ fn parse_instruction_line(
                 "SUB" => PendulumInstr::Sub { rd, rs },
                 "XOR" => PendulumInstr::Xor { rd, rs },
                 _ => PendulumInstr::Swap { rd, rs },
+            };
+            Ok(PendingInstr::Concrete(instr))
+        }
+        "EXCH" | "XORL" => {
+            if ops.len() != 2 {
+                return Err(PendulumAsmError::new(
+                    line_no,
+                    opcode_col,
+                    opcode_raw.len(),
+                    format!("{opcode} requires 2 operands: '{opcode} Rd, [Ra]'"),
+                ));
+            }
+            let rd = parse_register(ops[0].0, line_no, ops[0].1)?;
+            let ra = parse_mem_operand(ops[1].0, line_no, ops[1].1)?;
+            if rd == ra {
+                return Err(PendulumAsmError::new(
+                    line_no,
+                    ops[1].1,
+                    ops[1].0.len(),
+                    format!(
+                        "{opcode} R{rd}, [R{ra}] is not bijective (data and address registers must differ)"
+                    ),
+                ));
+            }
+            let instr = if opcode == "EXCH" {
+                PendulumInstr::Exch { rd, ra }
+            } else {
+                PendulumInstr::XorLoad { rd, ra }
             };
             Ok(PendingInstr::Concrete(instr))
         }
@@ -715,6 +827,10 @@ pub struct PendulumCoreControl {
     pub en_swap: bool,
     /// Enable reversible branch offset XOR (`BNEZ` / `COMEFROM`: if `R0 != 0`, `BR ^= imm`).
     pub en_br: bool,
+    /// Enable bijective SRAM memory exchange (`EXCH Rd, [Ra]`).
+    pub en_exch: bool,
+    /// Enable bijective SRAM XOR-load (`XORL Rd, [Ra]`).
+    pub en_xorl: bool,
     /// 4-bit branch offset immediate (`0..=15`).
     pub imm: u8,
 }
@@ -736,6 +852,8 @@ impl PendulumCoreControl {
             en_rotr: false,
             en_swap: false,
             en_br: false,
+            en_exch: false,
+            en_xorl: false,
             imm: 0,
         };
         match instr {
@@ -768,6 +886,14 @@ impl PendulumCoreControl {
                 c.set_unary_routing(rs);
                 c.en_br = true;
                 c.imm = offset & 0xF;
+            }
+            PendulumInstr::Exch { rd, ra } => {
+                c.set_binary_routing(rd, ra);
+                c.en_exch = true;
+            }
+            PendulumInstr::XorLoad { rd, ra } => {
+                c.set_binary_routing(rd, ra);
+                c.en_xorl = true;
             }
             PendulumInstr::Nop => {}
         }
@@ -887,6 +1013,10 @@ pub fn build_pendulum_program_core_rev(program: &PendulumProgram) -> RevNetlist 
             PendulumInstr::Bnez { rs, .. } | PendulumInstr::ComeFrom { rs, .. } => {
                 touch(rs);
                 use_br = true;
+            }
+            PendulumInstr::Exch { rd, ra } | PendulumInstr::XorLoad { rd, ra } => {
+                touch(rd);
+                touch(ra);
             }
             PendulumInstr::Nop => {}
         }
@@ -1403,6 +1533,7 @@ pub fn run_pendulum_program_physical_step(
     Ok((
         PendulumState {
             regs: next_regs,
+            mem: state.mem,
             pc: next_pc,
             br: next_br,
             dir: state.dir,
@@ -1532,6 +1663,7 @@ mod tests {
             // Compare against architectural PendulumState!
             let mut expected = PendulumState {
                 regs: test_regs,
+                mem: [0; 4],
                 pc: 0,
                 br: test_br,
                 dir: 1,

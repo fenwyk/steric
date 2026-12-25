@@ -75,14 +75,24 @@ pub fn install_pendulum_highlighter(editor: &CodeEditorState) {
 fn is_pendulum_opcode(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
-        "ADD" | "SUB" | "XOR" | "ROTL" | "ROTR" | "SWAP" | "BNEZ" | "COMEFROM" | "NOP"
+        "ADD"
+            | "SUB"
+            | "XOR"
+            | "ROTL"
+            | "ROTR"
+            | "SWAP"
+            | "EXCH"
+            | "XORL"
+            | "BNEZ"
+            | "COMEFROM"
+            | "NOP"
     )
 }
 
 fn is_pendulum_register(word: &str) -> bool {
     matches!(
         word.to_ascii_uppercase().as_str(),
-        "R0" | "R1" | "R2" | "R3"
+        "R0" | "R1" | "R2" | "R3" | "M0" | "M1" | "M2" | "M3"
     )
 }
 
@@ -156,7 +166,7 @@ fn highlight_pendulum_line(
             continue;
         }
         // Assignment & punctuation operators
-        if matches!(b, b'=' | b',' | b':') {
+        if matches!(b, b'=' | b',' | b':' | b'[' | b']') {
             out.push(StyledSpan::new(
                 i..i + 1,
                 SpanStyle::new().color(palette.operator),
@@ -274,7 +284,7 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
                         .on_click(move || on_step_4(4)),
                 )
                 .build(),
-            Tooltip::new("Reset R0..R3, PC=0, BR=0, DIR=+1 to .init")
+            Tooltip::new("Reset R0..R3, M0..M3, PC=0, BR=0, DIR=+1 to .init/.mem")
                 .trigger(
                     button("Reset")
                         .variant(ButtonVariant::Ghost)
@@ -296,7 +306,7 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
         .key("steric-pendulum-code-editor")
         .label("Pendulum reversible assembly source editor")
         .placeholder(
-            "; Write Pendulum assembly (ADD, SUB, XOR, ROTL, ROTR, SWAP, BNEZ, COMEFROM, NOP)…",
+            "; Write Pendulum assembly (ADD, SUB, XOR, ROTL, ROTR, SWAP, EXCH, XORL, BNEZ, COMEFROM, NOP)…",
         )
         .line_numbers(true)
         .highlight_active_line(true)
@@ -361,11 +371,15 @@ pub fn build_pendulum_readout_strip(readout: &PendulumLiveReadout) -> View {
     let st = readout.state;
     let dir_str = if st.dir >= 0 { "+1" } else { "-1" };
     let regs_str = format!(
-        "R0={:<2} R1={:<2} R2={:<2} R3={:<2}  ·  PC={}/{}  ·  BR={}  ·  DIR={dir_str}  ·  Net={:+}",
+        "R0={:<2} R1={:<2} R2={:<2} R3={:<2}  ·  SRAM=[{},{},{},{}]  ·  PC={}/{}  ·  BR={}  ·  DIR={dir_str}  ·  Net={:+}",
         st.regs[0],
         st.regs[1],
         st.regs[2],
         st.regs[3],
+        st.mem[0],
+        st.mem[1],
+        st.mem[2],
+        st.mem[3],
         st.pc,
         readout.program_len,
         st.br,

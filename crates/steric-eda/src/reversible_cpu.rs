@@ -412,6 +412,20 @@ pub enum PendulumInstr {
         /// Matching offset XORed out of `BR`.
         offset: u8,
     },
+    /// Bijective memory exchange: `regs[rd] <-> mem[regs[ra] & 3]` (`rd != ra`, self-inverse).
+    Exch {
+        /// Register swapped with SRAM word (`0..4`).
+        rd: usize,
+        /// Address register selecting SRAM slot (`0..4`, `ra != rd`).
+        ra: usize,
+    },
+    /// Bijective XOR-load from memory: `regs[rd] <- regs[rd] ^ mem[regs[ra] & 3]` (`rd != ra`, self-inverse).
+    XorLoad {
+        /// Destination register (`0..4`).
+        rd: usize,
+        /// Address register selecting SRAM slot (`0..4`, `ra != rd`).
+        ra: usize,
+    },
     /// No-op (identity).
     Nop,
 }
@@ -429,16 +443,22 @@ impl PendulumInstr {
             Self::Swap { rd, rs } => Self::Swap { rd, rs },
             Self::Bnez { rs, offset } => Self::Bnez { rs, offset },
             Self::ComeFrom { rs, offset } => Self::ComeFrom { rs, offset },
+            Self::Exch { rd, ra } => Self::Exch { rd, ra },
+            Self::XorLoad { rd, ra } => Self::XorLoad { rd, ra },
             Self::Nop => Self::Nop,
         }
     }
 }
 
-/// Architectural state of the 4-bit Pendulum Bijective Mechanical RISC CPU (`rev_risc4`).
+/// Architectural state of the 4-bit Pendulum Bijective Mechanical RISC CPU (`rev_risc4`) and its
+/// coupled 4-word mechanical SRAM bank (`M0..M3`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendulumState {
     /// Four 4-bit reversible general-purpose registers `R0..R3`.
     pub regs: [u8; 4],
+    /// Four 4-bit reversible SRAM words `M0..M3` accessed via `EXCH` / `XORL`.
+    #[serde(default)]
+    pub mem: [u8; 4],
     /// 4-bit Program Counter (`PC`).
     pub pc: u8,
     /// 4-bit Reversible Branch-Offset Register (`BR`; `0` means sequential `±1` step).
@@ -448,11 +468,12 @@ pub struct PendulumState {
 }
 
 impl PendulumState {
-    /// Canonical Fibonacci reset state: `R0 = 0, R1 = 1, R2 = 0, R3 = 0, PC = 0, BR = 0, DIR = +1`.
+    /// Canonical Fibonacci reset state: `R0 = 0, R1 = 1, R2 = 0, R3 = 0, M0..M3 = 0, PC = 0, BR = 0, DIR = +1`.
     #[must_use]
     pub const fn fibonacci_reset() -> Self {
         Self {
             regs: [0, 1, 0, 0],
+            mem: [0; 4],
             pc: 0,
             br: 0,
             dir: 1,
@@ -509,6 +530,19 @@ impl PendulumState {
                 if (self.regs[rs & 3] & 0xF) != 0 {
                     self.br = (self.br ^ offset) & 0xF;
                 }
+            }
+            PendulumInstr::Exch { rd, ra } => {
+                let r_idx = rd & 3;
+                let m_idx = (self.regs[ra & 3] & 3) as usize;
+                let reg_val = self.regs[r_idx] & 0xF;
+                let mem_val = self.mem[m_idx] & 0xF;
+                self.regs[r_idx] = mem_val;
+                self.mem[m_idx] = reg_val;
+            }
+            PendulumInstr::XorLoad { rd, ra } => {
+                let r_idx = rd & 3;
+                let m_idx = (self.regs[ra & 3] & 3) as usize;
+                self.regs[r_idx] = (self.regs[r_idx] ^ self.mem[m_idx]) & 0xF;
             }
             PendulumInstr::Nop => {}
         }

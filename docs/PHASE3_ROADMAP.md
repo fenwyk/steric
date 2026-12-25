@@ -1,6 +1,6 @@
 # `steric` — Phase 3 Roadmap (Programmable Mechanical Silicon)
 
-> **Status:** Active — **P3-A Complete**, ready for **P3-B** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
+> **Status:** Active — **P3-A & P3-B Complete**, ready for **P3-C** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
 > **Baseline:** `steric` ships a LAMMPS AIREBO–calibrated reduced-order BAOAB + Coulomb engine (`steric-sim`) with coupled $Q = 10^6$ resonant flywheels, entropy-scrub checkpoints, and a `198.7 M rod-steps/s` WGSL zero-scatter CSR GPU compute backend (`100k+` rods); a full reversible mechanical EDA pipeline (`steric-eda`) spanning Verilog RTL, Yosys, RevLib `.real`, Pendulum ASM, autonomous 8-phase streaming `rev_risc4` (single & TMR), parameterized 2-Tier 3D Mirror mechanical SRAM (`rev_sram(words, bits)` up to 1 Kbit), and `rev_risc16_soc`; and a native + `wasm32` WebGPU 3D CAD workbench (`steric-app`) with animated 3D flywheels/camshafts and zero-copy GPU compute rendering.
 
 ---
@@ -40,7 +40,16 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 
 ---
 
-## P3-B — Unified 8-Phase Streaming Programmable Computer & Live `rev_sram` Memory Bus
+## P3-B — Unified 8-Phase Streaming Programmable Computer & Live `rev_sram` Memory Bus ✅ Complete
+
+**Shipped Results:**
+- **Addressable Physical Mechanical SRAM Port (`steric-eda/src/memory.rs`):** Implemented `synthesize_rev_sram_with_port` (`words in 2..=4`, `bits in 1..=16`, `596` rods for `4×4`, `max_fanout = 4`, `0` DRC errors/warnings) with a circulating word-index slot counter and strictly bijective physical Stage-0 `addr == slot` comparator + conservative Fredkin `EXCH` + Toffoli `XORL` port, verified live at 300 K under a coupled `Q = 1e6` flywheel executing forward `EXCH`, `XORL`, and self-inverse reverse `EXCH`.
+- **Unified 8-Phase Streaming Programmable Computer (`steric-eda/src/streaming_computer.rs`, `pendulum_asm.rs`, `reversible_cpu.rs`):** Extended the Pendulum ISA & assembler with `.mem`, `EXCH Rd, [Ra]`, `XORL Rd, [Ra]`, and `"SRAM Array Accumulator (EXCH / XORL)"`. Synthesized 4-bit single-core (`2,707` rods), 4-bit TMR (`8,121` rods, `33` CPU+SRAM `ScrubGroup::TmrDualRail` checkpoints), and 16-bit `streaming_rev_risc16` onto one unified 2-Tier 3D Mirror `ReversiblePipelined` fabric with zero-garbage binary CNOT uncompute trees, stationary ancilla zero-clamps, and flywheel-shaft-locked adiabatic rest-window control ramping (`0` DRC errors, `0` DRC warnings across all 3 variants).
+- **Verified P3-B Physics & Energy Gates:**
+  - 300 K forward + reverse execution (`XORL`, `EXCH`, `ADD` → `SUB`, `EXCH`, `XORL`): exact forward state (`R=[7,1,0,2], M=[3,3,2,4]`) and exact bijective reset (`R=[0,1,0,2], M=[3,5,2,4]`, `cin = 0`, `92.14%` flywheel recycling at `T = 140`).
+  - Adiabatic steady-state audit (`T = 2400`, `41.7 MHz`): **`0.4054 kT/op`** (`< 0.50 kT/op` and `41.5%` below Landauer `ln 2`), **`100.00%` flywheel energy recycling**, and **`2.991e-6` First-Law residual**.
+  - TMR entropy-scrub gate heals simultaneous injected bit flips across both CPU registers and circulating `rev_sram` words.
+- **CLI & `steric-app` Integration:** Added `--builtin rev_sram_port`, `streaming_computer`, `streaming_computer_tmr`, `streaming_rev_risc16`, the GPU-accelerated **Streaming Computer + SRAM** (`60 fps` on Metal with live `Flywheel Scope`) workbench preset, and `EXCH`/`XORL`/`.mem`/`SRAM=[M0..M3]` support in the **Pendulum ASM** tab.
 
 **Problem solved:** Connects our autonomous 8-phase streaming reversible CPU and parameterized `rev_sram` bank into a single-clock programmable reversible computer with real physical load/store memory operations.
 
