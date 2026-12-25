@@ -794,4 +794,30 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn reversible_fredkin_and_bennett_counter_pass_full_drc() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let fredkin = steric_sim::build_reversible_fredkin_gate(
+            MaterialPreset::DiamondNm,
+            [true, true, false],
+            240.0,
+        );
+        let f_drc = run_full_drc(&fredkin, rules);
+        assert!(
+            f_drc.is_empty(),
+            "Reversible Fredkin gate failed DRC: {f_drc:#?}"
+        );
+
+        let bennett = steric_sim::build_bennett_reversible_counter_step(
+            MaterialPreset::DiamondNm,
+            [true, false],
+            240.0,
+        );
+        let b_drc = run_full_drc(&bennett, rules);
+        assert!(
+            b_drc.is_empty(),
+            "Bennett reversible counter step failed DRC: {b_drc:#?}"
+        );
+    }
 }

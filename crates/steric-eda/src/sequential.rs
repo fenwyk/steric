@@ -688,14 +688,14 @@ pub fn place_and_route_sequential_with_pdk(
     let mut track_coord = vec![0.0_f32; n];
     let mut is_x_rod = vec![true; n];
 
-    // 1. 2D Folded U-Turn Racetrack Floorplan:
-    //    - Even levels (`Axis::X`, z=0.0) fold into at most 4 Y-bands (`Y_bot_A`, `Y_bot_B`,
-    //      `Y_top_A`, `Y_top_B`). Non-adjacent even levels in the same band have strictly disjoint
-    //      X-column spans and reuse the same Y-tracks.
-    //    - Odd levels (`Axis::Y`, z=layer_z) fold into `K + 1` X-columns (`C_0..=C_K`):
-    //      forward leg `1,3,...,2K-1` marches left-to-right (`C_1..C_K`), and return leg
-    //      `2K+1,...,4K-1` marches right-to-left (`C_{K-1}..C_0`), landing the Phase-3 feedback
-    //      column `C_0` directly adjacent to Level 0 (`C_1`) with zero overpasses!
+    // 1. Barycenter track ordering + 2D Folded Serpentine Floorplan:
+    //    - 4-pass forward/backward barycenter ordering clusters connected rods together within
+    //      each level to minimize rod lengths and acoustic propagation delay.
+    //    - `K == 1` (4 levels): compact 2x2 square.
+    //    - `K == 2..=3` (8..12 levels): 2-row U-turn racetrack (`K + 1` columns x 4 Y-bands).
+    //    - `K >= 4` (16+ levels, e.g. 4-bit ALU CPU): 4-row closed `S`-serpentine (`~K/2 + 2`
+    //      columns x 8 Y-bands) turning the die into a compact near-square floorplan with
+    //      zero overpasses and Phase-3 feedback landing right next to Level 0 (`C_0 -> C_1`).
     let k_cycles = graph.cycles_per_state_step.max(1);
     let num_levels = graph.feedback_level + 1;
     let mut level_nodes: Vec<Vec<usize>> = vec![Vec::new(); num_levels];
@@ -703,6 +703,54 @@ pub fn place_and_route_sequential_with_pdk(
         is_x_rod[node.id] = node.level % 2 == 0;
         if node.level < num_levels {
             level_nodes[node.level].push(node.id);
+        }
+    }
+
+    // Build undirected adjacency across consecutive levels (including Phase-3 -> Phase-0 loop)
+    // and run 4 alternating barycenter sweeps to minimize intra-stage rod span.
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for dst in &graph.nodes {
+        for &src in &dst.inputs {
+            adj[dst.id].push(src);
+            adj[src].push(dst.id);
+        }
+    }
+    let mut norm_pos = vec![0.5_f32; n];
+    let update_norm = |ids: &[usize], norm: &mut [f32]| {
+        let denom = ids.len().saturating_sub(1).max(1) as f32;
+        for (idx, &id) in ids.iter().enumerate() {
+            norm[id] = (idx as f32) / denom;
+        }
+    };
+    for ids in &level_nodes {
+        update_norm(ids, &mut norm_pos);
+    }
+    for _pass in 0..4 {
+        for ids in &mut level_nodes {
+            ids.sort_by(|&a, &b| {
+                let score = |u: usize| -> f32 {
+                    if adj[u].is_empty() {
+                        norm_pos[u]
+                    } else {
+                        adj[u].iter().map(|&v| norm_pos[v]).sum::<f32>() / (adj[u].len() as f32)
+                    }
+                };
+                score(a).total_cmp(&score(b)).then_with(|| a.cmp(&b))
+            });
+            update_norm(ids, &mut norm_pos);
+        }
+        for ids in level_nodes.iter_mut().rev() {
+            ids.sort_by(|&a, &b| {
+                let score = |u: usize| -> f32 {
+                    if adj[u].is_empty() {
+                        norm_pos[u]
+                    } else {
+                        adj[u].iter().map(|&v| norm_pos[v]).sum::<f32>() / (adj[u].len() as f32)
+                    }
+                };
+                score(a).total_cmp(&score(b)).then_with(|| a.cmp(&b))
+            });
+            update_norm(ids, &mut norm_pos);
         }
     }
 
@@ -728,11 +776,11 @@ pub fn place_and_route_sequential_with_pdk(
                 next_x += 0.65 * pitch;
             }
         }
-    } else {
-        // Multi-cycle 2D U-turn racetrack (`K >= 2`).
-        let num_cols = k_cycles + 1; // col 0 = feedback return, col 1..k-1 = shared bot/top, col k = right U-turn
+    } else if k_cycles <= 3 {
+        // 2-row U-turn racetrack (`K = 2..=3`).
+        let num_cols = k_cycles + 1;
         let mut col_max_tracks = vec![0usize; num_cols];
-        let mut band_max_tracks = [0usize; 4]; // 0=bot_A, 1=bot_B, 2=top_A, 3=top_B
+        let mut band_max_tracks = [0usize; 4];
 
         let odd_col = |lvl: usize| -> usize {
             let j = lvl / 2;
@@ -761,10 +809,7 @@ pub fn place_and_route_sequential_with_pdk(
             }
         }
 
-        // Generous inter-column & bottom/top aisle clearance (`5.4` strokes) guarantees zero
-        // swept body, knob, or PDK-1 crank-arm overlap between shared bands/columns.
         let aisle_gap = 5.4_f32;
-
         let mut col_start_x = vec![0.0_f32; num_cols];
         let mut cur_x = 0.0_f32;
         for c in 0..num_cols {
@@ -784,14 +829,97 @@ pub fn place_and_route_sequential_with_pdk(
 
         for (lvl, ids) in level_nodes.iter().enumerate() {
             if lvl % 2 == 0 {
-                let b = even_band(lvl);
-                let y0 = band_start_y[b];
+                let y0 = band_start_y[even_band(lvl)];
                 for (k_idx, &id) in ids.iter().enumerate() {
                     track_coord[id] = y0 + (k_idx as f32) * pitch;
                 }
             } else {
+                let x0 = col_start_x[odd_col(lvl)];
+                for (k_idx, &id) in ids.iter().enumerate() {
+                    track_coord[id] = x0 + (k_idx as f32) * pitch;
+                }
+            }
+        }
+    } else {
+        // 4-row closed `S`-serpentine (`K >= 4`): folds deep pipelines into 4 stacked rows
+        // (8 Y-bands) across `w + 1` columns (`C_0` = feedback spine, `C_1..C_w` = serpentine).
+        let w = k_cycles / 2 + 1;
+        let is_odd_k = k_cycles % 2 == 1;
+        let num_cols = w + 1;
+        let mut col_max_tracks = vec![0usize; num_cols];
+        let mut band_max_tracks = [0usize; 8];
+
+        let s0_end = w;
+        let s1_end = 2 * w - 1;
+        let s2_end = if is_odd_k { 3 * w - 2 } else { 3 * w - 3 };
+        let s3_end = 2 * k_cycles - 1;
+
+        let odd_col = |lvl: usize| -> usize {
+            let j = lvl / 2;
+            if j < s0_end {
+                1 + j
+            } else if j < s1_end {
+                (2 * w - 1) - j
+            } else if j < s2_end {
+                2 + (j - s1_end)
+            } else if j < s3_end {
+                let top_start = if is_odd_k { w - 1 } else { w - 2 };
+                top_start.saturating_sub(j - s2_end)
+            } else {
+                0 // Left feedback return spine (`Level 4K - 1`)
+            }
+        };
+        let even_band = |lvl: usize| -> usize {
+            let m = lvl / 2;
+            if m < s0_end {
+                // Place Row-0 even-A (`Level 0`, `Level 4`, ...) on the upper sub-band (`1`)
+                // so both Turn 0->1 (`C_w`) and Feedback (`C_0`) shorten by two full bands!
+                1 - (m % 2)
+            } else if m < s1_end {
+                2 + ((m - s0_end) % 2)
+            } else if m < s2_end {
+                4 + ((m - s1_end) % 2)
+            } else {
+                6 + ((m - s2_end) % 2)
+            }
+        };
+
+        for (lvl, ids) in level_nodes.iter().enumerate() {
+            if lvl % 2 == 0 {
+                let b = even_band(lvl);
+                band_max_tracks[b] = band_max_tracks[b].max(ids.len());
+            } else {
                 let c = odd_col(lvl);
-                let x0 = col_start_x[c];
+                col_max_tracks[c] = col_max_tracks[c].max(ids.len());
+            }
+        }
+
+        let aisle_gap = 5.4_f32;
+        let mut col_start_x = vec![0.0_f32; num_cols];
+        let mut cur_x = 0.0_f32;
+        for c in 0..num_cols {
+            col_start_x[c] = cur_x;
+            let count = col_max_tracks[c].max(1);
+            cur_x += ((count - 1) as f32) * pitch + aisle_gap;
+        }
+
+        let mut band_start_y = [0.0_f32; 8];
+        let mut cur_y = 0.0_f32;
+        for b in 0..8 {
+            band_start_y[b] = cur_y;
+            let count = band_max_tracks[b].max(1);
+            let gap = if b % 2 == 1 { aisle_gap } else { pitch };
+            cur_y += ((count - 1) as f32) * pitch + gap;
+        }
+
+        for (lvl, ids) in level_nodes.iter().enumerate() {
+            if lvl % 2 == 0 {
+                let y0 = band_start_y[even_band(lvl)];
+                for (k_idx, &id) in ids.iter().enumerate() {
+                    track_coord[id] = y0 + (k_idx as f32) * pitch;
+                }
+            } else {
+                let x0 = col_start_x[odd_col(lvl)];
                 for (k_idx, &id) in ids.iter().enumerate() {
                     track_coord[id] = x0 + (k_idx as f32) * pitch;
                 }

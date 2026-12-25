@@ -32,14 +32,14 @@ use steric_eda::{
 use steric_sim::{
     AdiabaticPoint, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
     SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, build_merkle_rotary_shift_register,
-    build_preset_circuit, format_energy_si, format_force_si, format_freq_si, format_length_si,
-    run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
+    build_preset_circuit, build_reversible_fredkin_gate, format_energy_si, format_force_si,
+    format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
 };
 
 use crate::drawer::{DrawerActions, DrawerData, RibbonSample, build_drawer};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 
-/// Workbench circuit choices (PDK-0 linear & PDK-1 Merkle rotary presets and synthesized circuits).
+/// Workbench circuit choices (PDK-0 linear, PDK-1 Merkle rotary, reversible sub-kT, and synthesized circuits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WorkbenchCircuit {
     ShiftRegister4Bit,
@@ -47,18 +47,20 @@ enum WorkbenchCircuit {
     RotaryCounter2Bit,
     Counter2Bit,
     AluCpu4Bit,
+    ReversibleFredkin,
     SynthesizedFullAdder,
     NorGate,
     AdiabaticInverter,
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::AluCpu4Bit,
+        Self::ReversibleFredkin,
         Self::SynthesizedFullAdder,
         Self::NorGate,
         Self::AdiabaticInverter,
@@ -71,6 +73,7 @@ impl WorkbenchCircuit {
             Self::RotaryCounter2Bit => "Merkle Rotary 2-Bit Counter (PDK-1)",
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
+            Self::ReversibleFredkin => "Reversible Fredkin Gate (Sub-kT)",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
             Self::AdiabaticInverter => "Adiabatic Inverter (NOT)",
@@ -100,6 +103,9 @@ impl WorkbenchCircuit {
                 .unwrap_or_else(|_| {
                     build_merkle_rotary_shift_register(material, [true, false], 200.0)
                 }),
+            Self::ReversibleFredkin => {
+                build_reversible_fredkin_gate(material, [true, true, false], 300.0)
+            }
             Self::SynthesizedFullAdder => synthesize_full_adder(material, 160.0)
                 .map(|l| l.spec)
                 .unwrap_or_else(|_| build_preset_circuit(PresetCircuit::NorGate, material)),
@@ -354,7 +360,7 @@ impl WorkbenchState {
                 apply_input(&mut spec, 0, self.input_a);
                 apply_input(&mut spec, 1, self.input_b);
             }
-            WorkbenchCircuit::SynthesizedFullAdder => {
+            WorkbenchCircuit::SynthesizedFullAdder | WorkbenchCircuit::ReversibleFredkin => {
                 apply_input(&mut spec, 0, self.input_a);
                 apply_input(&mut spec, 1, self.input_b);
                 apply_input(&mut spec, 2, self.input_cin);
@@ -850,13 +856,7 @@ fn main() {
                     label("steric").subheading().build(),
                     segmented_control(
                         &[
-                            "Shift",
-                            "Ring",
-                            "Rotary 2b",
-                            "Counter",
-                            "ALU 4b",
-                            "Adder",
-                            "NOR",
+                            "Shift", "Ring", "Rot2", "Ctr2", "ALU", "Fredkin", "Adder", "NOR",
                             "NOT",
                         ],
                         &preset_idx,
@@ -1042,18 +1042,55 @@ fn main() {
                 .build()
             }));
 
-            // Live input toggles for combinational & programmable sequential circuits.
+            // Live input toggles for combinational & reversible circuits.
             if !is_custom_loaded
                 && matches!(
                     preset,
                     WorkbenchCircuit::AdiabaticInverter
                         | WorkbenchCircuit::NorGate
                         | WorkbenchCircuit::SynthesizedFullAdder
+                        | WorkbenchCircuit::ReversibleFredkin
                 )
             {
+                let is_fredkin = preset == WorkbenchCircuit::ReversibleFredkin;
+                let (l0, l1, l2) = if is_fredkin {
+                    ("C", "A", "B")
+                } else {
+                    ("A", "B", "Cin")
+                };
                 let mut input_btns: Vec<View> = vec![
-                    button(if input_a { "A = 1" } else { "A = 0" })
-                        .variant(if input_a {
+                    button(if input_a {
+                        format!("{l0} = 1")
+                    } else {
+                        format!("{l0} = 0")
+                    })
+                    .variant(if input_a {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .build()
+                    .on_click(clone!([state, hud_tick], move || {
+                        let mut st = state.borrow_mut();
+                        st.input_a = !st.input_a;
+                        let val = if st.input_a { 1.0 } else { 0.0 };
+                        st.world.set_constant_input(0, val);
+                        hud_tick.update(|t| *t = t.wrapping_add(1));
+                    })),
+                ];
+                if matches!(
+                    preset,
+                    WorkbenchCircuit::NorGate
+                        | WorkbenchCircuit::SynthesizedFullAdder
+                        | WorkbenchCircuit::ReversibleFredkin
+                ) {
+                    input_btns.push(
+                        button(if input_b {
+                            format!("{l1} = 1")
+                        } else {
+                            format!("{l1} = 0")
+                        })
+                        .variant(if input_b {
                             ButtonVariant::Primary
                         } else {
                             ButtonVariant::Secondary
@@ -1061,54 +1098,55 @@ fn main() {
                         .build()
                         .on_click(clone!([state, hud_tick], move || {
                             let mut st = state.borrow_mut();
-                            st.input_a = !st.input_a;
-                            let val = if st.input_a { 1.0 } else { 0.0 };
-                            st.world.set_constant_input(0, val);
+                            st.input_b = !st.input_b;
+                            let val = if st.input_b { 1.0 } else { 0.0 };
+                            st.world.set_constant_input(1, val);
                             hud_tick.update(|t| *t = t.wrapping_add(1));
                         })),
-                ];
-                if matches!(
-                    preset,
-                    WorkbenchCircuit::NorGate | WorkbenchCircuit::SynthesizedFullAdder
-                ) {
-                    input_btns.push(
-                        button(if input_b { "B = 1" } else { "B = 0" })
-                            .variant(if input_b {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .build()
-                            .on_click(clone!([state, hud_tick], move || {
-                                let mut st = state.borrow_mut();
-                                st.input_b = !st.input_b;
-                                let val = if st.input_b { 1.0 } else { 0.0 };
-                                st.world.set_constant_input(1, val);
-                                hud_tick.update(|t| *t = t.wrapping_add(1));
-                            })),
                     );
                 }
-                if preset == WorkbenchCircuit::SynthesizedFullAdder {
+                if matches!(
+                    preset,
+                    WorkbenchCircuit::SynthesizedFullAdder | WorkbenchCircuit::ReversibleFredkin
+                ) {
                     input_btns.push(
-                        button(if input_cin { "Cin = 1" } else { "Cin = 0" })
-                            .variant(if input_cin {
-                                ButtonVariant::Primary
-                            } else {
-                                ButtonVariant::Secondary
-                            })
-                            .build()
-                            .on_click(clone!([state, hud_tick], move || {
-                                let mut st = state.borrow_mut();
-                                st.input_cin = !st.input_cin;
-                                let val = if st.input_cin { 1.0 } else { 0.0 };
-                                st.world.set_constant_input(2, val);
-                                hud_tick.update(|t| *t = t.wrapping_add(1));
-                            })),
+                        button(if input_cin {
+                            format!("{l2} = 1")
+                        } else {
+                            format!("{l2} = 0")
+                        })
+                        .variant(if input_cin {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .build()
+                        .on_click(clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            st.input_cin = !st.input_cin;
+                            let val = if st.input_cin { 1.0 } else { 0.0 };
+                            st.world.set_constant_input(2, val);
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        })),
                     );
                 }
                 left_items.push(with_control_size(ControlSize::Small, || {
                     hstack(input_btns).gap(Space::Xs).build()
                 }));
+                if is_fredkin {
+                    let mode_msg = if input_a {
+                        "CSWAP active (C=1): P=B, Q=A"
+                    } else {
+                        "Pass-through (C=0): P=A, Q=B"
+                    };
+                    left_items.push(
+                        label(mode_msg)
+                            .caption()
+                            .monospace()
+                            .color(Color::rgb(46, 199, 158))
+                            .build(),
+                    );
+                }
             } else if !is_custom_loaded
                 && matches!(
                     preset,

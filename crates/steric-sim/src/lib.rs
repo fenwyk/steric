@@ -9,6 +9,7 @@ pub mod clock;
 pub mod model;
 pub mod pdk0;
 pub mod pdk1;
+pub mod reversible;
 pub mod solver;
 pub mod steric;
 pub mod sweep;
@@ -26,6 +27,9 @@ pub use model::{
 };
 pub use pdk0::{MaterialPreset, PresetCircuit, build_preset_circuit};
 pub use pdk1::build_merkle_rotary_shift_register;
+pub use reversible::{
+    LANDAUER_LIMIT_KT, build_bennett_reversible_counter_step, build_reversible_fredkin_gate,
+};
 pub use solver::{ActiveContact, EnergyTelemetry, RodSnapshot, SimError, SimWorld, TraceFrame};
 pub use sweep::{
     AdiabaticPoint, ThermalPoint, adiabatic_sweep_to_csv, run_adiabatic_sweep, run_thermal_sweep,

@@ -1,7 +1,10 @@
 //! Headless benchmark runner for `steric-sim`: prints adiabatic dissipation curves and shift-register audit.
 
 use steric_sim::pdk0::{build_adiabatic_inverter, build_shift_register_4bit};
-use steric_sim::{MaterialPreset, Regime, SimWorld, format_energy_si, format_freq_si};
+use steric_sim::{
+    LANDAUER_LIMIT_KT, MaterialPreset, Regime, SimWorld, build_bennett_reversible_counter_step,
+    build_reversible_fredkin_gate, format_energy_si, format_freq_si,
+};
 
 fn main() {
     println!("=== steric-sim M1 Headless Benchmarks ===\n");
@@ -69,6 +72,55 @@ fn main() {
                 world.scale().energy_in_kt(e.cumulative_dissipation, 300.0)
             );
             world.step_n(steps_per_cycle);
+        }
+    }
+
+    println!(
+        "\n3) Reversible Fredkin Gate & Bennett Counter Sub-kT Adiabatic Sweep (Landauer limit = {:.3} kT):",
+        LANDAUER_LIMIT_KT
+    );
+    println!(
+        "  {:>10}  {:>12}  {:>16}  {:>18}",
+        "T_clk (ps)", "f_clk", "Fredkin Q/kT", "Bennett 2b Q/kT"
+    );
+    for period in [300.0_f64, 900.0, 2700.0] {
+        let mut f_spec =
+            build_reversible_fredkin_gate(MaterialPreset::DiamondNm, [true, true, false], period);
+        f_spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        let mut b_spec =
+            build_bennett_reversible_counter_step(MaterialPreset::DiamondNm, [true, false], period);
+        b_spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        if let (Ok(mut fw), Ok(mut bw)) = (SimWorld::new(f_spec, 7), SimWorld::new(b_spec, 7)) {
+            fw.set_trace_recording(0, 1);
+            bw.set_trace_recording(0, 1);
+            let steps = (period / fw.dt_reduced()).round() as u64;
+            fw.step_n(steps);
+            bw.step_n(steps);
+            let f_kt = fw
+                .scale()
+                .energy_in_kt(fw.energy().cumulative_dissipation, 300.0);
+            let b_kt = bw
+                .scale()
+                .energy_in_kt(bw.energy().cumulative_dissipation, 300.0);
+            let freq_hz = fw.scale().freq_to_si(1.0 / period);
+            let tag = if f_kt < LANDAUER_LIMIT_KT && b_kt < LANDAUER_LIMIT_KT {
+                " [SUB-LANDAUER]"
+            } else {
+                ""
+            };
+            println!(
+                "  {:>10.1}  {:>12}  {:>13.4} kT  {:>15.4} kT{tag}",
+                period,
+                format_freq_si(freq_hz),
+                f_kt,
+                b_kt
+            );
         }
     }
 }
