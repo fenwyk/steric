@@ -3,15 +3,24 @@
 
 pub mod drc;
 pub mod export;
+pub mod mirror_pnr;
 pub mod netlist;
 pub mod pdk;
 pub mod place_route;
+pub mod reversible_synth;
 pub mod sequential;
 pub mod verilog;
 
-pub use drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
+pub use drc::{
+    DrcIssue, DrcSeverity, DualRailBalanceReport, LayoutStats, audit_dual_rail_balance,
+    compute_layout_stats, run_full_drc, run_reversible_drc,
+};
 pub use export::{
     StlExportOptions, export_ascii_stl, export_printable_assembly_stl, export_split_plates_stl,
+};
+pub use mirror_pnr::{
+    MirrorClockMode, MirrorLayout, MirrorPnrOptions, RevCircuitAudit, TIER1_Z_OFFSET,
+    place_and_route_mirror,
 };
 pub use netlist::{
     BalancedGraph, FlipFlop, LockPolarity, LogicGate, LogicGateKind, Netlist, NetlistBuilder,
@@ -20,6 +29,11 @@ pub use netlist::{
 };
 pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
+pub use reversible_synth::{
+    MirrorTier, PebbleSchedule, RevGate, RevNetlist, RevNodeKind, RevStericGraph, RevStericNode,
+    RevSynthError, WireRole, WireSpec, bennett_compile_netlist, build_cuccaro_adder_rev,
+    build_fredkin_rev, lower_rev_netlist, parse_real_revlib,
+};
 pub use sequential::{
     SequentialGraph, SequentialLayout, SequentialPdk, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_mini_risc_4bit_netlist,
@@ -207,6 +221,50 @@ pub fn synthesize_accumulator_4bit(
         &graph,
         Pdk0Rules::for_material(material),
         period_reduced,
+    ))
+}
+
+/// Synthesizes the native bijective **4-Bit Cuccaro Reversible Adder** (`1` ancilla bit, `0`
+/// garbage bits) onto a 2-Tier 3D Mirror fabric (`z = 0.0 / 0.52` Forward `MAJ` Tier 0,
+/// vertical Z-coupler pins at `z = 1.06`, `z = 1.60 / 2.12` Mirror `UMA` Tier 1).
+///
+/// # Errors
+/// Returns [`RevSynthError`] only if internal graph lowering fails.
+pub fn synthesize_cuccaro_adder_4bit(
+    material: MaterialPreset,
+    period_reduced: f64,
+    pdk: SequentialPdk,
+) -> Result<MirrorLayout, RevSynthError> {
+    let rev = build_cuccaro_adder_rev(4);
+    let graph = lower_rev_netlist(&rev)?;
+    let options = match pdk {
+        SequentialPdk::Pdk0Linear => MirrorPnrOptions::retractile_pdk0(period_reduced),
+        SequentialPdk::Pdk1Rotary => MirrorPnrOptions::retractile_pdk1(period_reduced),
+    };
+    Ok(place_and_route_mirror(
+        &graph,
+        Pdk0Rules::for_material(material),
+        options,
+    ))
+}
+
+/// Synthesizes any combinational [`Netlist`] (e.g. from Yosys JSON) into a zero-garbage 2-Tier 3D
+/// Mirror reversible circuit via Automated Bennett Compute–Copy–Uncompute.
+///
+/// # Errors
+/// Returns [`RevSynthError`] if the netlist is sequential, cyclic, or undriven.
+pub fn synthesize_bennett_reversible(
+    netlist: &Netlist,
+    schedule: PebbleSchedule,
+    material: MaterialPreset,
+    options: MirrorPnrOptions,
+) -> Result<MirrorLayout, RevSynthError> {
+    let rev = bennett_compile_netlist(netlist, schedule)?;
+    let graph = lower_rev_netlist(&rev)?;
+    Ok(place_and_route_mirror(
+        &graph,
+        Pdk0Rules::for_material(material),
+        options,
     ))
 }
 
@@ -930,5 +988,268 @@ mod tests {
                 "Mini-RISC Fibonacci step #{idx} mismatch: expected ({exp_r0}, {exp_r1}), got {got:?}"
             );
         }
+    }
+
+    /// Real 4-bit combinational Yosys JSON block (`y0 = a0^b0`, `y1 = a1^b1`, `y2 = a2&b2`, `y3 = (a3|b3)^a0`).
+    const YOSYS_4BIT_COMB_JSON: &str = r#"{
+        "modules": {
+            "comb4": {
+                "attributes": { "top": "00000000000000000000000000000001" },
+                "ports": {
+                    "a0": { "direction": "input", "bits": [2] },
+                    "a1": { "direction": "input", "bits": [3] },
+                    "a2": { "direction": "input", "bits": [4] },
+                    "a3": { "direction": "input", "bits": [5] },
+                    "b0": { "direction": "input", "bits": [6] },
+                    "b1": { "direction": "input", "bits": [7] },
+                    "b2": { "direction": "input", "bits": [8] },
+                    "b3": { "direction": "input", "bits": [9] },
+                    "y0": { "direction": "output", "bits": [10] },
+                    "y1": { "direction": "output", "bits": [11] },
+                    "y2": { "direction": "output", "bits": [12] },
+                    "y3": { "direction": "output", "bits": [13] }
+                },
+                "cells": {
+                    "$g0": { "type": "$_XOR_", "connections": { "A": [2], "B": [6], "Y": [10] } },
+                    "$g1": { "type": "$_XOR_", "connections": { "A": [3], "B": [7], "Y": [11] } },
+                    "$g2": { "type": "$_AND_", "connections": { "A": [4], "B": [8], "Y": [12] } },
+                    "$g3": { "type": "$_OR_",  "connections": { "A": [5], "B": [9], "Y": [14] } },
+                    "$g4": { "type": "$_XOR_", "connections": { "A": [14], "B": [2], "Y": [13] } }
+                }
+            }
+        }
+    }"#;
+
+    #[test]
+    fn r3_gate_cuccaro_4bit_reversible_adder_3d_mirror_drc_clean_and_sub_kt() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+
+        // 1. Verify ZERO DRC errors AND ZERO DRC warnings on BOTH PDK-0 and PDK-1 2-tier 3D mirror!
+        for pdk in [SequentialPdk::Pdk0Linear, SequentialPdk::Pdk1Rotary] {
+            let layout =
+                synthesize_cuccaro_adder_4bit(MaterialPreset::DiamondNm, 2400.0, pdk).unwrap();
+            assert!(layout.audit.tier0_rod_count > 0);
+            assert!(layout.audit.z_coupler_count > 0);
+            assert!(layout.audit.tier1_rod_count > 0);
+            let issues = run_reversible_drc(&layout.spec, rules, &layout.audit);
+            assert!(
+                issues.is_empty(),
+                "Cuccaro 4-bit ({pdk:?}) failed R3 reversible DRC (expected 0 errors & 0 warnings): {issues:#?}"
+            );
+        }
+
+        // 2. Simulate representative 4-bit additions (including full carry chain 15+1=16 & 9+7=16) at 300 K!
+        let cases = [(5u8, 3u8), (9u8, 7u8), (15u8, 1u8), (11u8, 6u8)];
+        let period_300k = 2400.0;
+        for (a, b) in cases {
+            let mut layout = synthesize_cuccaro_adder_4bit(
+                MaterialPreset::DiamondNm,
+                period_300k,
+                SequentialPdk::Pdk0Linear,
+            )
+            .unwrap();
+            for bit in 0..4 {
+                assert!(layout.set_input_in_spec(&format!("a{bit}"), ((a >> bit) & 1) == 1));
+                assert!(layout.set_input_in_spec(&format!("b{bit}"), ((b >> bit) & 1) == 1));
+            }
+            let mut world = SimWorld::new(layout.spec.clone(), 2026).unwrap();
+            world.set_trace_recording(0, 1);
+
+            let half_steps = (0.50 * period_300k / world.dt_reduced()).round() as u64;
+            world.step_n(half_steps);
+
+            // Check 5-bit exact sum (b[3:0] + cout) AND logical ancilla uncomputation at peak hold!
+            let mut got_sum = 0u8;
+            for bit in 0..4 {
+                let v = layout
+                    .read_output(&world, &format!("b{bit}"))
+                    .expect("decoded sum bit");
+                if v {
+                    got_sum |= 1 << bit;
+                }
+            }
+            if layout.read_output(&world, "cout").expect("decoded cout") {
+                got_sum |= 1 << 4;
+            }
+            assert_eq!(got_sum, a + b, "Cuccaro 300 K sum mismatch for {a} + {b}");
+            let mid_anc = layout.max_ancilla_pos_q(&world);
+            assert!(
+                mid_anc < 0.05,
+                "Cuccaro ancilla positive rail did not uncompute (< 0.05) at hold: {mid_anc:.4}"
+            );
+
+            // Complete second half-cycle retraction: every non-input rod returns to q < 0.05!
+            world.step_n(half_steps);
+            let end_q = layout.max_non_input_q(&world);
+            assert!(
+                end_q < 0.05,
+                "Cuccaro non-input rods did not retract (< 0.05) at end-of-cycle: {end_q:.4}"
+            );
+        }
+
+        // 3. Measure adiabatic dissipation per gate-op (< 0.50 kT / gate-op) with 30 kT modulated detents!
+        //    (46 retractile phases -> 94 slots -> T_rise ≈ 213 ps at 50 MHz diamondoid clock.)
+        let slow_period = 20_000.0;
+        let mut slow_layout = synthesize_cuccaro_adder_4bit(
+            MaterialPreset::DiamondNm,
+            slow_period,
+            SequentialPdk::Pdk0Linear,
+        )
+        .unwrap();
+        for bit in 0..4 {
+            slow_layout.set_input_in_spec(&format!("a{bit}"), ((11u8 >> bit) & 1) == 1);
+            slow_layout.set_input_in_spec(&format!("b{bit}"), ((6u8 >> bit) & 1) == 1);
+        }
+        slow_layout.spec.regime = steric_sim::Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        let mut slow_world = SimWorld::new(slow_layout.spec.clone(), 7).unwrap();
+        slow_world.set_trace_recording(0, 1);
+        let full_steps = (slow_period / slow_world.dt_reduced()).round() as u64;
+        slow_world.step_n(full_steps);
+
+        let total_kt = slow_world
+            .scale()
+            .energy_in_kt(slow_world.energy().cumulative_dissipation, 300.0);
+        let kt_per_gate = total_kt / (slow_layout.gate_count as f64);
+        let residual = slow_world.energy().first_law_residual().abs();
+        assert!(
+            residual < 1.0e-4,
+            "Cuccaro 4-bit First-Law residual {residual:.3e} >= 1e-4"
+        );
+        assert!(
+            kt_per_gate < 0.50,
+            "Cuccaro 4-bit dissipation {kt_per_gate:.4} kT/gate-op >= 0.50 (total {total_kt:.2} kT across {} gates)",
+            slow_layout.gate_count
+        );
+    }
+
+    #[test]
+    fn r3_gate_yosys_4bit_combinational_bennett_linear_and_logspace_drc_clean_and_sub_kt() {
+        let nl = parse_yosys_json(YOSYS_4BIT_COMB_JSON, None).unwrap();
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+
+        for sched in [
+            PebbleSchedule::Linear,
+            PebbleSchedule::LogSpace { checkpoints: 2 },
+        ] {
+            let period_300k = 1600.0;
+            let mut layout = synthesize_bennett_reversible(
+                &nl,
+                sched,
+                MaterialPreset::DiamondNm,
+                MirrorPnrOptions::retractile_pdk0(period_300k),
+            )
+            .unwrap();
+
+            // 1. 0 DRC errors AND 0 DRC warnings!
+            let issues = run_reversible_drc(&layout.spec, rules, &layout.audit);
+            assert!(
+                issues.is_empty(),
+                "Bennett Yosys 4-bit ({sched:?}) failed R3 DRC: {issues:#?}"
+            );
+
+            // 2. Simulate at 300 K: a = 0b1101 (13), b = 0b0111 (7)
+            //    y0 = 1^1 = 0, y1 = 0^1 = 1, y2 = 1&1 = 1, y3 = (1|0)^1 = 0
+            let a = [true, false, true, true];
+            let b = [true, true, true, false];
+            for i in 0..4 {
+                assert!(layout.set_input_in_spec(&format!("a{i}"), a[i]));
+                assert!(layout.set_input_in_spec(&format!("b{i}"), b[i]));
+            }
+            let mut world = SimWorld::new(layout.spec.clone(), 42).unwrap();
+            world.set_trace_recording(0, 1);
+
+            let half_steps = (0.50 * period_300k / world.dt_reduced()).round() as u64;
+            world.step_n(half_steps);
+
+            assert_eq!(layout.read_output(&world, "y0"), Some(a[0] ^ b[0]));
+            assert_eq!(layout.read_output(&world, "y1"), Some(a[1] ^ b[1]));
+            assert_eq!(layout.read_output(&world, "y2"), Some(a[2] && b[2]));
+            assert_eq!(
+                layout.read_output(&world, "y3"),
+                Some((a[3] || b[3]) ^ a[0])
+            );
+
+            // Every ancilla uncomputed (< 0.05) at mid-cycle hold AND end-of-cycle!
+            let mid_anc = layout.max_ancilla_pos_q(&world);
+            assert!(
+                mid_anc < 0.05,
+                "Bennett ({sched:?}) ancilla not uncomputed at hold: {mid_anc:.4}"
+            );
+            world.step_n(half_steps);
+            let end_q = layout.max_non_input_q(&world);
+            assert!(
+                end_q < 0.05,
+                "Bennett ({sched:?}) rods did not retract at end-of-cycle: {end_q:.4}"
+            );
+        }
+
+        // 3. Adiabatic sub-Landauer check (< 0.50 kT/gate-op) on Yosys 4-bit Bennett block.
+        let slow_period = 10_000.0;
+        let mut slow_layout = synthesize_bennett_reversible(
+            &nl,
+            PebbleSchedule::Linear,
+            MaterialPreset::DiamondNm,
+            MirrorPnrOptions::retractile_pdk0(slow_period),
+        )
+        .unwrap();
+        slow_layout.set_input_in_spec("a0", true);
+        slow_layout.set_input_in_spec("b1", true);
+        slow_layout.set_input_in_spec("a2", true);
+        slow_layout.set_input_in_spec("b2", true);
+        slow_layout.spec.regime = steric_sim::Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        let mut slow_world = SimWorld::new(slow_layout.spec.clone(), 7).unwrap();
+        slow_world.set_trace_recording(0, 1);
+        let full_steps = (slow_period / slow_world.dt_reduced()).round() as u64;
+        slow_world.step_n(full_steps);
+
+        let total_kt = slow_world
+            .scale()
+            .energy_in_kt(slow_world.energy().cumulative_dissipation, 300.0);
+        let kt_per_gate = total_kt / (slow_layout.gate_count as f64);
+        assert!(
+            kt_per_gate < 0.50,
+            "Bennett Yosys 4-bit dissipation {kt_per_gate:.4} kT/gate-op >= 0.50"
+        );
+
+        // 4. Negative DRC test: verify static uncompute check catches an orphaned ancilla!
+        let broken = RevNetlist {
+            name: "broken_ancilla".to_owned(),
+            wires: vec![
+                WireSpec {
+                    name: "x".to_owned(),
+                    role: WireRole::Input,
+                    initial_value: false,
+                },
+                WireSpec {
+                    name: "anc".to_owned(),
+                    role: WireRole::Ancilla,
+                    initial_value: false,
+                },
+            ],
+            gates: vec![RevGate::Cnot {
+                control: 0,
+                target: 1,
+            }],
+            split_index: 1,
+        };
+        let broken_graph = lower_rev_netlist(&broken).unwrap();
+        let broken_layout = place_and_route_mirror(
+            &broken_graph,
+            rules,
+            MirrorPnrOptions::retractile_pdk0(400.0),
+        );
+        let broken_issues = run_reversible_drc(&broken_layout.spec, rules, &broken_layout.audit);
+        assert!(
+            broken_issues
+                .iter()
+                .any(|i| i.severity == DrcSeverity::Error && i.rule == "unbalanced-ancilla"),
+            "expected static 'unbalanced-ancilla' DRC error on orphaned ancilla"
+        );
     }
 }

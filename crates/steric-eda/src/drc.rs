@@ -12,7 +12,155 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use steric_sim::{Axis, CircuitSpec, ClockTopology, MotionKind, RodRole};
 
+use crate::mirror_pnr::RevCircuitAudit;
 use crate::pdk::Pdk0Rules;
+
+/// Per-phase dual-rail load symmetry audit report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DualRailBalanceReport {
+    /// Number of clock phases audited.
+    pub num_phases: usize,
+    /// Active non-input rod count per clock phase.
+    pub rods_per_phase: Vec<usize>,
+    /// Number of verified complementary `(pos, neg)` dual-rail pairs.
+    pub dual_rail_pair_count: usize,
+    /// Number of unpaired active rods whose phase contains an odd rod count.
+    pub unbalanced_phase_count: usize,
+    /// Maximum load imbalance (odd-parity rod residual) across all phases (`0` = perfectly paired).
+    pub max_phase_imbalance: usize,
+}
+
+/// Audits dual-rail phase balance across all clock phases of a reversible [`CircuitSpec`].
+#[must_use]
+pub fn audit_dual_rail_balance(
+    spec: &CircuitSpec,
+    audit: &RevCircuitAudit,
+) -> DualRailBalanceReport {
+    let num_phases = spec.clock.num_phases().max(1);
+    let mut rods_per_phase = vec![0usize; num_phases];
+    for r in &spec.rods {
+        if r.role == RodRole::Input {
+            continue;
+        }
+        let p = r.phase % num_phases;
+        rods_per_phase[p] += 1;
+    }
+
+    let mut unbalanced_phase_count = 0usize;
+    let mut max_phase_imbalance = 0usize;
+    for &count in &rods_per_phase {
+        let rem = count % 2;
+        if rem != 0 {
+            unbalanced_phase_count += 1;
+            max_phase_imbalance = max_phase_imbalance.max(rem);
+        }
+    }
+
+    DualRailBalanceReport {
+        num_phases,
+        rods_per_phase,
+        dual_rail_pair_count: audit.dual_rail_pairs.len(),
+        unbalanced_phase_count,
+        max_phase_imbalance,
+    }
+}
+
+/// Runs the full reversible mechanical DRC suite:
+/// - All 4-layer swept-AABB 3D body, knob, Z-coupler pin, and `PDK-1` crank clearance checks
+/// - Static Uncompute Balance Check (verifies every ancilla wire is uncomputed with zero orphaned garbage)
+/// - Dual-Rail Load Symmetry Audit across all clock phases
+#[must_use]
+pub fn run_reversible_drc(
+    spec: &CircuitSpec,
+    rules: Pdk0Rules,
+    audit: &RevCircuitAudit,
+) -> Vec<DrcIssue> {
+    let mut issues = run_full_drc(spec, rules);
+
+    // 1. Static Uncompute Balance Check: reject orphaned ancilla garbage statically before simulation!
+    if !audit.ancillas_verified_clean {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Error,
+            rule: "unbalanced-ancilla".to_owned(),
+            message: "reversible netlist leaves one or more ancilla wires un-uncomputed (orphaned garbage)".to_owned(),
+        });
+    }
+    for (name, pos_rod, neg_rod) in &audit.ancilla_rails {
+        let Some(rp) = spec.rods.get(*pos_rod) else {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "missing-ancilla-rod".to_owned(),
+                message: format!("ancilla '{name}' positive rail rod #{pos_rod} missing"),
+            });
+            continue;
+        };
+        let Some(rn) = spec.rods.get(*neg_rod) else {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "missing-ancilla-rod".to_owned(),
+                message: format!("ancilla '{name}' negative rail rod #{neg_rod} missing"),
+            });
+            continue;
+        };
+        if rp.phase != rn.phase {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "ancilla-phase-skew".to_owned(),
+                message: format!(
+                    "ancilla '{name}' dual rails have mismatched phases ({} vs {})",
+                    rp.phase, rn.phase
+                ),
+            });
+        }
+    }
+
+    // 2. Dual-Rail Load Symmetry Audit across all clock phases.
+    let balance = audit_dual_rail_balance(spec, audit);
+    if balance.unbalanced_phase_count > 0 {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Warning,
+            rule: "dual-rail-imbalance".to_owned(),
+            message: format!(
+                "{} of {} clock phases have unpaired single-rail rod count (max imbalance {})",
+                balance.unbalanced_phase_count, balance.num_phases, balance.max_phase_imbalance
+            ),
+        });
+    }
+
+    // 3. Z-coupler & knob-vs-non-interlocked-rod-body swept clearance check.
+    let mut interlocked_pairs: HashSet<(usize, usize)> = HashSet::new();
+    for il in &spec.interlocks {
+        interlocked_pairs.insert((il.rod_a.min(il.rod_b), il.rod_a.max(il.rod_b)));
+    }
+    let rod_aabbs: Vec<Aabb> = spec.rods.iter().map(swept_rod_aabb).collect();
+    for k in &spec.knobs {
+        let Some(owner) = spec.rods.get(k.rod) else {
+            continue;
+        };
+        let kbox = swept_knob_aabb(owner, k.local_offset, k.size);
+        for (rb, &rbox) in rod_aabbs.iter().enumerate() {
+            if rb == k.rod {
+                continue;
+            }
+            let pair = (k.rod.min(rb), k.rod.max(rb));
+            if interlocked_pairs.contains(&pair) {
+                continue;
+            }
+            if aabb_violates_clearance(kbox, rbox, 0.02) {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "knob-rod-collision".to_owned(),
+                    message: format!(
+                        "knob/Z-coupler on '{}' clips non-interlocked rod body '{}'",
+                        owner.name, spec.rods[rb].name
+                    ),
+                });
+            }
+        }
+    }
+
+    issues
+}
 
 /// Severity of a mechanical Design Rule Check finding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

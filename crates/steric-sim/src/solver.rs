@@ -884,30 +884,35 @@ impl SimWorld {
     }
 
     /// Pre-evaluates all `(phase, channel)` clock waveforms at time `t` into a small stack table.
-    fn sample_clock_table(&self, t: f64) -> [[f64; 4]; 16] {
-        let mut table = [[0.0_f64; 4]; 16];
-        let np = self.clock.num_phases().min(16);
+    fn sample_clock_table(&self, t: f64) -> (f64, [[f64; 4]; 64]) {
+        let mut table = [[0.0_f64; 4]; 64];
+        let np = self.clock.num_phases().min(64);
         for (p, slot) in table.iter_mut().enumerate().take(np) {
             slot[0] = self.clock.value(p, ClockChannel::Main, t);
             slot[1] = self.clock.value(p, ClockChannel::Push, t);
             slot[2] = self.clock.value(p, ClockChannel::Reset, t);
             slot[3] = self.clock.value(p, ClockChannel::DetentGate, t);
         }
-        table
+        (t, table)
     }
 
     #[inline]
-    fn clock_from_table(&self, table: &[[f64; 4]; 16], phase: usize, channel: ClockChannel) -> f64 {
+    fn clock_from_table(
+        &self,
+        sample: &(f64, [[f64; 4]; 64]),
+        phase: usize,
+        channel: ClockChannel,
+    ) -> f64 {
         let ch = match channel {
             ClockChannel::Main => 0,
             ClockChannel::Push => 1,
             ClockChannel::Reset => 2,
             ClockChannel::DetentGate => 3,
         };
-        if phase < 16 {
-            table[phase][ch]
+        if phase < 64 {
+            sample.1[phase][ch]
         } else {
-            self.clock.value(phase, channel, self.time)
+            self.clock.value(phase, channel, sample.0)
         }
     }
 
@@ -941,7 +946,7 @@ impl SimWorld {
 
     /// Evaluates exact clock work delta `U_clk(q, t_next) - U_clk(q, t_prev)` plus modulated
     /// detent barrier work `U_det(q, t_next) - U_det(q, t_prev)` at frozen midpoint `q`.
-    fn clock_work_delta(&self, prev: &[[f64; 4]; 16], next: &[[f64; 4]; 16]) -> f64 {
+    fn clock_work_delta(&self, prev: &(f64, [[f64; 4]; 64]), next: &(f64, [[f64; 4]; 64])) -> f64 {
         let mut dw = 0.0;
         for d in &self.drives {
             if matches!(d.kind, DriveKind::ConstantTarget) {
@@ -1007,7 +1012,7 @@ impl SimWorld {
         self.evaluate_forces_with_clock(&clk, true);
     }
 
-    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 4]; 16], record_telemetry: bool) {
+    fn evaluate_forces_with_clock(&mut self, clk: &(f64, [[f64; 4]; 64]), record_telemetry: bool) {
         let track_side_load = matches!(self.regime, Regime::Macro { .. });
         self.f_cons.fill(0.0);
         if record_telemetry {
