@@ -5,6 +5,7 @@
 //! compliant multi-phase power-clocks, and exact First-Law energy accounting.
 
 pub mod calibrate;
+pub mod checkpoint;
 pub mod clock;
 pub mod model;
 pub mod pdk0;
@@ -19,6 +20,9 @@ pub use calibrate::{
     CalibratedMaterial, CalibrationError, LammpsDeck, MacroFrictionFit, PhononDragFit,
     StericPmfFit, calibrate_diamond_profile, export_lammps_diamond_deck, fit_macro_friction,
     fit_phonon_drag, fit_steric_pmf, parse_two_col_csv, synthetic_diamond_lj_pmf,
+};
+pub use checkpoint::{
+    EntropyScrubConfig, EntropyScrubTracker, ScrubGroup, ScrubReport, syndrome_landauer_kt,
 };
 pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 pub use model::{

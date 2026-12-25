@@ -114,6 +114,9 @@ impl FastRng {
     }
 }
 
+use crate::checkpoint::{
+    ScrubGroup, ScrubReport, evaluate_scrub_plan, kt_to_reduced, syndrome_landauer_kt,
+};
 use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
 use crate::model::{CircuitSpec, DriveKind, Regime};
 use crate::steric::{StericContact, eval_steric_box};
@@ -217,6 +220,9 @@ pub struct EnergyTelemetry {
     /// Cumulative elastic/kinetic energy recycled back INTO the flywheel from retracting rods.
     #[serde(default)]
     pub flywheel_energy_returned: f64,
+    /// Cumulative cooling/Landauer heat dumped into the bath by periodic entropy-scrub checkpoints.
+    #[serde(default)]
+    pub entropy_scrub_dissipation: f64,
 }
 
 impl EnergyTelemetry {
@@ -798,6 +804,65 @@ impl SimWorld {
                 }
             }
             self.evaluate_forces_and_potentials(self.time);
+        }
+    }
+
+    /// Executes a periodic Entropy-Scrub / Cooling Checkpoint across `groups` at bath temperature
+    /// `temp_k` (`REVERSIBLE_COMPUTING_PLAN.md §5`, Phase 2 P2).
+    ///
+    /// Detects broken dual-rail complements or TMR replica disagreements, restores corrupted rods
+    /// back to their majority/parity target with damped velocity, clears steric jam contacts,
+    /// accounts for the Landauer syndrome-erasure cooling floor (`kT ln 2` per syndrome bit) plus
+    /// absorbed fault strain energy in [`EnergyTelemetry::entropy_scrub_dissipation`], and
+    /// re-closes First-Law energy accounting cleanly for subsequent cycles.
+    pub fn scrub_entropy_checkpoint(&mut self, groups: &[ScrubGroup], temp_k: f64) -> ScrubReport {
+        let (restorations, checked_bits, faults_detected, bits_healed, unrecoverable_faults) =
+            evaluate_scrub_plan(self, groups);
+
+        let e_mech_before = self.energy.mechanical();
+        let mut rods_restored = 0usize;
+
+        for &(rod_idx, target_q) in &restorations {
+            if let Some(r) = self.rods.get(rod_idx) {
+                let clamped = target_q.clamp(r.travel_min, r.travel_max);
+                for s in r.seg_start..(r.seg_start + r.seg_count) {
+                    if let Some(qs) = self.q.get_mut(s) {
+                        *qs = clamped;
+                    }
+                    if let Some(vs) = self.v.get_mut(s) {
+                        *vs = 0.0;
+                    }
+                }
+                rods_restored += 1;
+            }
+        }
+
+        let mut strain_dumped_red = 0.0;
+        if rods_restored > 0 {
+            self.energy.kinetic = self.compute_kinetic();
+            self.evaluate_forces_and_potentials(self.time);
+            let e_mech_after = self.energy.mechanical();
+            strain_dumped_red = (e_mech_before - e_mech_after).max(0.0);
+            // Re-close First-Law accounting around the dissipative cooling clamp & prior fault jump
+            // so subsequent reversible cycles remain audited against `< 1e-4` energy residual.
+            let res = self.energy.first_law_residual();
+            self.energy.initial_mechanical += res;
+        }
+
+        let landauer_syndrome_kt = syndrome_landauer_kt(groups.len(), bits_healed);
+        let landauer_red = kt_to_reduced(self, landauer_syndrome_kt, temp_k);
+        let strain_dumped_kt = self.scale.energy_in_kt(strain_dumped_red, temp_k.max(1.0));
+        self.energy.entropy_scrub_dissipation += landauer_red + strain_dumped_red;
+
+        ScrubReport {
+            checked_bits,
+            faults_detected,
+            bits_healed,
+            rods_restored,
+            unrecoverable_faults,
+            landauer_syndrome_kt,
+            strain_dumped_kt,
+            total_scrub_kt: landauer_syndrome_kt + strain_dumped_kt,
         }
     }
 

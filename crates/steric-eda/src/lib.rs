@@ -11,6 +11,7 @@ pub mod place_route;
 pub mod reversible_cpu;
 pub mod reversible_synth;
 pub mod sequential;
+pub mod streaming_cpu;
 pub mod verilog;
 
 pub use drc::{
@@ -52,6 +53,10 @@ pub use sequential::{
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_mini_risc_4bit_netlist,
     lower_and_balance_sequential, place_and_route_sequential, place_and_route_sequential_pdk1,
     place_and_route_sequential_with_pdk,
+};
+pub use streaming_cpu::{
+    STREAMING_CPU_GATE_OPS_PER_CYCLE, STREAMING_CPU_STAGE_OPS_PER_CYCLE, STREAMING_CPU_STAGES,
+    StreamingCpuLayout, StreamingCpuOptions, fibonacci_step_mod16, synthesize_streaming_rev_risc4,
 };
 pub use verilog::{
     CompiledVerilog, VERILOG_TEMPLATES, VerilogCompileError, VerilogCompileOptions,

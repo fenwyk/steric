@@ -7,13 +7,14 @@ use std::path::PathBuf;
 
 use steric_eda::{
     DrcSeverity, MirrorPnrOptions, Pdk0Rules, PebbleSchedule, SequentialPdk, StlExportOptions,
-    bennett_compile_netlist, build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist,
-    build_counter_2bit_netlist, build_cuccaro_adder_rev, build_fredkin_rev,
-    build_full_adder_netlist, build_mini_risc_4bit_netlist, build_pendulum_risc4_rev,
-    build_rev_alu4_rev, compute_layout_stats, export_printable_assembly_stl,
-    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, lower_rev_netlist,
-    parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
-    place_and_route_sequential_with_pdk, run_full_drc, run_reversible_drc,
+    StreamingCpuOptions, bennett_compile_netlist, build_accumulator_4bit_netlist,
+    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
+    build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
+    build_pendulum_risc4_rev, build_rev_alu4_rev, compute_layout_stats,
+    export_printable_assembly_stl, export_split_plates_stl, lower_and_balance,
+    lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib, parse_yosys_json,
+    place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk, run_full_drc,
+    run_reversible_drc, synthesize_streaming_rev_risc4,
 };
 use steric_sim::MaterialPreset;
 
@@ -132,7 +133,7 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
-                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4]\n\
+                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|streaming_rev_risc4|streaming_rev_risc4_tmr]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
@@ -160,7 +161,38 @@ fn main() {
             | "rev_fredkin"
     );
 
-    let (spec, drc, seq_summary) = if real_path.is_some()
+    let is_streaming_builtin = matches!(
+        builtin_name.as_str(),
+        "streaming_rev_risc4"
+            | "streaming-rev-risc4"
+            | "streaming_rev_risc4_tmr"
+            | "streaming-rev-risc4-tmr"
+    );
+
+    let (spec, drc, seq_summary) = if yosys_path.is_none()
+        && real_path.is_none()
+        && is_streaming_builtin
+    {
+        if !period_explicit {
+            period_reduced = 240.0;
+        }
+        let opts = if builtin_name.contains("tmr") {
+            StreamingCpuOptions::tmr_flywheel(material, period_reduced)
+        } else {
+            StreamingCpuOptions::single_core_flywheel(material, period_reduced)
+        };
+        let layout = synthesize_streaming_rev_risc4(opts);
+        let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
+        let summary = format!(
+            "Streaming 8-Phase 2-Tier 3D Mirror CPU ({} replica(s)): {} Tier-0 rods, {} Z-couplers, {} Tier-1 rods, {} scrub groups",
+            opts.replicas,
+            layout.audit.tier0_rod_count,
+            layout.audit.z_coupler_count,
+            layout.audit.tier1_rod_count,
+            layout.scrub_groups.len()
+        );
+        (layout.spec, drc, Some(summary))
+    } else if real_path.is_some()
         || (yosys_path.is_some() && bennett_mode)
         || (yosys_path.is_none() && is_rev_builtin)
     {
