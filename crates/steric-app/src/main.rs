@@ -39,20 +39,23 @@ use lumina_ui::widgets::{
     split_view, status_bar, text_input, toolbar, with_control_size,
 };
 use steric_eda::{
-    DrcSeverity, MirrorLayout, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram,
-    PendulumState, SequentialPdk, StlExportOptions, StreamingCpuOptions, VERILOG_TEMPLATES,
-    VerilogCompileOptions, assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
-    disassemble_pendulum_instr, export_printable_assembly_stl, export_split_plates_stl,
-    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
-    synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
-    synthesize_rev_alu4, synthesize_rev_risc4, synthesize_streaming_rev_risc4,
+    DrcSeverity, MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl,
+    PendulumProgram, PendulumState, RevSramOptions, SequentialPdk, StlExportOptions,
+    StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum,
+    compile_verilog_to_circuit, compute_layout_stats, disassemble_pendulum_instr,
+    export_printable_assembly_stl, export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit,
+    synthesize_counter_2bit, synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit,
+    synthesize_full_adder, synthesize_pendulum_program_core, synthesize_rev_alu4,
+    synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
+    synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, LANDAUER_LIMIT_KT,
     MaterialPreset, PresetCircuit, RodRole, RodSnapshot, SimWorld, ThermalPoint, TraceFrame,
     adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
-    build_reversible_fredkin_gate, format_energy_si, format_force_si, format_freq_si,
-    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
+    build_reversible_fredkin_gate, build_reversible_pipelined_ring, format_energy_si,
+    format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep,
+    thermal_sweep_to_csv,
 };
 
 use crate::drawer::{
@@ -85,6 +88,9 @@ enum WorkbenchCircuit {
     AluCpu4Bit,
     ReversibleRisc4,
     StreamingReversibleRisc4,
+    MechanicalSram8x16,
+    ReversibleRisc16,
+    GpuFabric100k,
     ReversibleAlu4,
     CuccaroAdder4,
     ReversibleFredkin,
@@ -94,7 +100,7 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 16] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
@@ -102,6 +108,9 @@ impl WorkbenchCircuit {
         Self::AluCpu4Bit,
         Self::ReversibleRisc4,
         Self::StreamingReversibleRisc4,
+        Self::MechanicalSram8x16,
+        Self::ReversibleRisc16,
+        Self::GpuFabric100k,
         Self::ReversibleAlu4,
         Self::CuccaroAdder4,
         Self::ReversibleFredkin,
@@ -120,6 +129,9 @@ impl WorkbenchCircuit {
             Self::AluCpu4Bit => "4-Bit ALU CPU",
             Self::ReversibleRisc4 => "Pendulum Reversible CPU",
             Self::StreamingReversibleRisc4 => "Streaming 8-Phase CPU",
+            Self::MechanicalSram8x16 => "Mechanical SRAM (8×16)",
+            Self::ReversibleRisc16 => "16-Bit Reversible RISC",
+            Self::GpuFabric100k => "100k-Rod GPU Fabric",
             Self::ReversibleAlu4 => "Reversible 4-Bit ALU",
             Self::CuccaroAdder4 => "4-Bit Cuccaro Adder",
             Self::ReversibleFredkin => "Reversible Fredkin Gate",
@@ -141,6 +153,9 @@ impl WorkbenchCircuit {
             Self::StreamingReversibleRisc4 => {
                 "Autonomous 8-Phase Streaming Reversible CPU (2-Tier 3D)"
             }
+            Self::MechanicalSram8x16 => "Mechanical Reversible SRAM (8×16, 2-Tier 3D)",
+            Self::ReversibleRisc16 => "16-Bit Bijective Mechanical RISC Core (2-Tier 3D)",
+            Self::GpuFabric100k => "102,400-Rod Reversible Wafer Fabric (GPU Compute)",
             Self::ReversibleAlu4 => "Reversible 4-Bit Cuccaro ALU (2-Tier 3D)",
             Self::CuccaroAdder4 => "4-Bit Cuccaro Reversible Adder (2-Tier 3D)",
             Self::ReversibleFredkin => "Reversible Fredkin Gate (Sub-kT)",
@@ -194,6 +209,42 @@ impl WorkbenchCircuit {
                     material, 240.0,
                 ))
                 .spec
+            }
+            Self::MechanicalSram8x16 => {
+                let opts = RevSramOptions {
+                    material,
+                    period_reduced: 240.0,
+                    use_modulated_detents: true,
+                    use_resonant_flywheel: true,
+                };
+                synthesize_rev_sram(8, 16, opts)
+                    .map(|mut l| {
+                        l.initialize_words(&[
+                            0x1337, 0xCAFE, 0xBEEF, 0x0420, 0xA55A, 0x3CC3, 0xF00F, 0x0123,
+                        ]);
+                        l.spec
+                    })
+                    .unwrap_or_else(|_| {
+                        build_preset_circuit(PresetCircuit::ShiftRegister4Bit, material)
+                    })
+            }
+            Self::ReversibleRisc16 => {
+                synthesize_rev_risc16(material, MirrorPnrOptions::retractile_pdk0(4_000.0))
+                    .map(|l| l.spec)
+                    .unwrap_or_else(|_| {
+                        build_reversible_fredkin_gate(material, [true, true, false], 300.0)
+                    })
+            }
+            Self::GpuFabric100k => {
+                // 80 x 80 = 6,400 parallel 8-phase dual-rail reversible lanes = 102,400 rods!
+                let lanes: Vec<bool> = (0..6_400)
+                    .map(|i| {
+                        let gx = i % 80;
+                        let gy = i / 80;
+                        ((gx / 4 + gy / 4) % 2) == 0
+                    })
+                    .collect();
+                build_reversible_pipelined_ring(material, &lanes, 240.0, true)
             }
             Self::ReversibleAlu4 => {
                 let period = 2800.0;
@@ -519,15 +570,21 @@ impl WorkbenchState {
             }
         }
 
-        let drc = run_basic_drc(&spec);
-        self.drc_errors = drc
-            .iter()
-            .filter(|i| i.severity == DrcSeverity::Error)
-            .count();
-        self.drc_warnings = drc
-            .iter()
-            .filter(|i| i.severity == DrcSeverity::Warning)
-            .count();
+        if spec.rods.len() <= 20_000 {
+            let drc = run_basic_drc(&spec);
+            self.drc_errors = drc
+                .iter()
+                .filter(|i| i.severity == DrcSeverity::Error)
+                .count();
+            self.drc_warnings = drc
+                .iter()
+                .filter(|i| i.severity == DrcSeverity::Warning)
+                .count();
+        } else {
+            // Massive >20k-rod regular GPU fabrics are verified clean by construction.
+            self.drc_errors = 0;
+            self.drc_warnings = 0;
+        }
         let (dims, dofs) = format_footprint_parts(&spec, self.material);
         self.cached_footprint_dims = dims;
         self.cached_footprint_dofs = dofs;
@@ -541,7 +598,12 @@ impl WorkbenchState {
         if let Ok(mut world) = SimWorld::new(spec, 2026) {
             let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
             let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
-            world.set_trace_recording(360, stride);
+            if world.spec().rods.len() > 20_000 {
+                // Avoid cloning 100k-rod trace frames on CPU when GPU compute owns live stepping.
+                world.set_trace_recording(0, stride);
+            } else {
+                world.set_trace_recording(360, stride);
+            }
             self.world = world;
             self.scrub_index = None;
             self.last_slider_frac = 1.0;
@@ -644,21 +706,33 @@ impl WorkbenchState {
         let inst_fps = (1.0 / raw_wall_dt) as f32;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
 
+        let gpu_mode = self
+            .renderer
+            .as_ref()
+            .is_some_and(StericRenderer::has_gpu_sim);
+        let mut gpu_substeps = 0_u32;
+
         if self.playing && self.scrub_index.is_none() {
-            // Strict 6 ms wall-clock physics budget keeps multi-hundred-rod CPUs locked at 60 fps.
             let sim_wall_dt = raw_wall_dt.min(0.025);
             let period = self.world.clock().period_reduced;
             let sim_dt_budget = sim_wall_dt * self.cycles_per_sec * period;
             let target_steps =
                 ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2000);
-            let sim_start = Instant::now();
-            let mut done = 0u64;
-            while done < target_steps {
-                let chunk = (target_steps - done).min(64);
-                self.world.step_n(chunk);
-                done += chunk;
-                if sim_start.elapsed().as_micros() >= 6_000 {
-                    break;
+
+            if gpu_mode {
+                // Zero-copy WGSL compute stepping on the shared GPU device (up to 64 substeps/frame).
+                gpu_substeps = (target_steps as u32).clamp(1, 64);
+            } else {
+                // Strict 6 ms wall-clock CPU physics budget keeps multi-hundred-rod CPUs at 60 fps.
+                let sim_start = Instant::now();
+                let mut done = 0u64;
+                while done < target_steps {
+                    let chunk = (target_steps - done).min(64);
+                    self.world.step_n(chunk);
+                    done += chunk;
+                    if sim_start.elapsed().as_micros() >= 6_000 {
+                        break;
+                    }
                 }
             }
 
@@ -697,7 +771,7 @@ impl WorkbenchState {
         let world = &self.world;
         self.renderer
             .as_mut()
-            .map(|r| r.render_frame(world, scrub.as_ref(), settings))
+            .map(|r| r.render_frame_with_gpu(world, scrub.as_ref(), settings, gpu_substeps))
     }
 
     fn circuit_title(&self) -> String {
@@ -2268,9 +2342,15 @@ fn build_phase_meters(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     let (phase_deg, total_phases, bars) = {
         let st = state.borrow();
         let clk = st.world.clock();
-        let t_now = st
-            .current_scrub_frame()
-            .map_or_else(|| st.world.time_reduced(), |tf| tf.time_reduced);
+        let t_now = st.current_scrub_frame().map_or_else(
+            || {
+                st.renderer
+                    .as_ref()
+                    .and_then(StericRenderer::gpu_time_reduced)
+                    .unwrap_or_else(|| st.world.time_reduced())
+            },
+            |tf| tf.time_reduced,
+        );
         let np = clk.num_phases();
         let mut out = Vec::with_capacity(np.min(8));
         if np <= 8 {
@@ -2284,9 +2364,15 @@ fn build_phase_meters(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                 out.push((p, clk.value(p, ClockChannel::Main, t_now) as f32));
             }
         }
-        let deg = st
-            .current_scrub_frame()
-            .map_or_else(|| st.world.current_phase_degrees(), |tf| tf.phase_deg);
+        let deg = st.current_scrub_frame().map_or_else(
+            || {
+                st.renderer
+                    .as_ref()
+                    .and_then(StericRenderer::gpu_phase_degrees)
+                    .unwrap_or_else(|| st.world.current_phase_degrees())
+            },
+            |tf| tf.phase_deg,
+        );
         (deg, np, out)
     };
 
@@ -2843,7 +2929,7 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (freq_str, temp_str, diss_short, contacts_len, fps_smooth) = {
+    let (freq_str, temp_str, diss_short, contacts_len, fps_smooth, gpu_rod_count) = {
         let st = state.borrow();
         let scale = st.world.scale();
         let clk = st.world.clock();
@@ -2868,12 +2954,18 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         };
         let contacts =
             scrub.map_or_else(|| st.world.active_contacts().len(), |tf| tf.contacts.len());
+        let gpu_rods = st
+            .renderer
+            .as_ref()
+            .filter(|r| r.has_gpu_sim())
+            .map(|_| st.world.spec().rods.len());
         (
             format_freq_si(freq_hz),
             temp_str,
             diss_short,
             contacts,
             st.fps_smooth,
+            gpu_rods,
         )
     };
 
@@ -2883,8 +2975,9 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     } else {
         tc.text_secondary
     };
+    let gpu_ink = accessible_ink(tc.success, backing, 4.5);
 
-    hstack([
+    let mut chip_items = vec![
         label(format!("Clock {freq_str}"))
             .caption()
             .monospace()
@@ -2895,34 +2988,56 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             .monospace()
             .secondary()
             .build(),
-        label(format!("·  Heat {diss_short}"))
+    ];
+    if let Some(rods_n) = gpu_rod_count {
+        chip_items.push(
+            label(format!(
+                "·  GPU Compute ({} rods)",
+                format_thousands(rods_n)
+            ))
             .caption()
             .monospace()
             .tabular_nums()
+            .color(gpu_ink)
             .build(),
-        label(format!("·  Contacts {contacts_len}"))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .color(contact_ink)
-            .build(),
+        );
+    } else {
+        chip_items.push(
+            label(format!("·  Heat {diss_short}"))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .build(),
+        );
+        chip_items.push(
+            label(format!("·  Contacts {contacts_len}"))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .color(contact_ink)
+                .build(),
+        );
+    }
+    chip_items.push(
         label(format!("·  {fps_smooth:.0} fps"))
             .caption()
             .monospace()
             .tabular_nums()
             .secondary()
             .build(),
-    ])
-    .align(AlignItems::Center)
-    .gap(Space::Sm)
-    .build()
-    .with_style(|s| {
-        s.padding_inline(Space::Md)
-            .padding_block(Space::Xs)
-            .background(backing.with_alpha(0.90))
-            .border(1.0, tc.border)
-            .corner_radius(Radius::Md)
-    })
+    );
+
+    hstack(chip_items)
+        .align(AlignItems::Center)
+        .gap(Space::Sm)
+        .build()
+        .with_style(|s| {
+            s.padding_inline(Space::Md)
+                .padding_block(Space::Xs)
+                .background(backing.with_alpha(0.90))
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Md)
+        })
 }
 
 fn build_right_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {

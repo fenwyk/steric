@@ -920,6 +920,18 @@ impl SimWorld {
         &self.q
     }
 
+    /// Raw segment velocities in reduced `L0 / T0` (for GPU initialization & oracle checks).
+    #[must_use]
+    pub fn segment_velocities(&self) -> &[f64] {
+        &self.v
+    }
+
+    /// Raw conservative segment forces in reduced units (for exact step-0 GPU initialization).
+    #[must_use]
+    pub fn segment_forces(&self) -> &[f64] {
+        &self.f_cons
+    }
+
     /// Returns a snapshot of `rod`'s state.
     #[must_use]
     pub fn rod_snapshot(&self, rod: usize) -> Option<RodSnapshot> {

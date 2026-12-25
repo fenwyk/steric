@@ -3940,10 +3940,14 @@ dependencies = [
 name = "steric-sim"
 version = "0.1.0"
 dependencies = [
+ "bytemuck",
+ "naga",
+ "pollster 1.0.3",
  "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
+ "wgpu",
 ]
 
 [[package]]

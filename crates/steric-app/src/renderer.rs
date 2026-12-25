@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use steric_sim::{Axis, CircuitSpec, ClockDriveMode, MotionKind, RodRole, SimWorld, TraceFrame};
+use steric_sim::{
+    Axis, CircuitSpec, ClockDriveMode, GpuSimWorld, MotionKind, RodRole, SimWorld, TraceFrame,
+};
 
 use crate::camera::{OrbitCamera, circuit_bounds};
 use crate::mesh::{
     MeshData, MeshVertex, build_chamfered_box, build_cylinder, build_cylinder_y,
-    build_flywheel_rim_y, build_octahedron,
+    build_flywheel_rim_y, build_octahedron, build_simple_box,
 };
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
@@ -200,10 +202,12 @@ pub struct StericRenderer {
     rod_state_cap: usize,
 
     box_mesh: GpuMesh,
+    simple_box_mesh: GpuMesh,
     cyl_mesh: GpuMesh,
     cyl_y_mesh: GpuMesh,
     flywheel_rim_mesh: GpuMesh,
     octa_mesh: GpuMesh,
+    gpu_sim: Option<GpuSimWorld>,
 
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
@@ -487,6 +491,8 @@ impl StericRenderer {
 
         let box_mesh =
             GpuMesh::upload(&device, &queue, "chamfered_box", &build_chamfered_box(0.08));
+        let simple_box_mesh =
+            GpuMesh::upload(&device, &queue, "simple_box_lod", &build_simple_box());
         let cyl_mesh = GpuMesh::upload(&device, &queue, "pivot_cyl", &build_cylinder(18));
         let cyl_y_mesh = GpuMesh::upload(&device, &queue, "camshaft_cyl_y", &build_cylinder_y(24));
         let flywheel_rim_mesh = GpuMesh::upload(
@@ -569,10 +575,12 @@ impl StericRenderer {
             rod_state_buf,
             rod_state_cap,
             box_mesh,
+            simple_box_mesh,
             cyl_mesh,
             cyl_y_mesh,
             flywheel_rim_mesh,
             octa_mesh,
+            gpu_sim: None,
             opaque_instances: dummy_buf,
             opaque_count: 0,
             pin_instances: dummy_pin,
@@ -631,6 +639,27 @@ impl StericRenderer {
         cv
     }
 
+    /// Returns `true` when the active circuit is stepped directly on the GPU via `GpuSimWorld`
+    /// with zero CPU→GPU rod state upload.
+    #[must_use]
+    pub const fn has_gpu_sim(&self) -> bool {
+        self.gpu_sim.is_some()
+    }
+
+    /// Current GPU simulation time in reduced `T0` units when GPU compute mode is active.
+    #[must_use]
+    pub fn gpu_time_reduced(&self) -> Option<f64> {
+        self.gpu_sim.as_ref().map(GpuSimWorld::time_reduced)
+    }
+
+    /// Current GPU simulation phase angle in degrees `[0, 360)` when GPU compute mode is active.
+    #[must_use]
+    pub fn gpu_phase_degrees(&self) -> Option<f64> {
+        self.gpu_sim
+            .as_ref()
+            .map(GpuSimWorld::current_phase_degrees)
+    }
+
     /// Uploads static geometry instances for a new [`CircuitSpec`].
     pub fn load_circuit(&mut self, spec: &CircuitSpec, reset_camera: bool) {
         let (bmin, bmax) = circuit_bounds(spec);
@@ -640,9 +669,35 @@ impl StericRenderer {
             self.camera = OrbitCamera::frame_circuit(spec);
         }
 
-        if spec.rods.len() > self.rod_state_cap {
-            self.rod_state_cap = spec.rods.len().next_power_of_two().max(64);
-            self.rod_state_buf = create_rod_state_buf(&self.device, self.rod_state_cap);
+        // Automatically enable zero-copy WGSL GPU compute physics for large kinematic fabrics
+        // (>= 2,048 rods, e.g. 100k+ rod reversible arrays) sharing `rod_render_buffer()` directly
+        // with the CAD vertex shader.
+        let want_gpu_sim =
+            spec.rods.len() >= 2_048 && matches!(spec.clock.drive_mode, ClockDriveMode::Kinematic);
+        self.gpu_sim = if want_gpu_sim {
+            GpuSimWorld::from_device(
+                Arc::clone(&self.device),
+                Arc::clone(&self.queue),
+                spec.clone(),
+                2026,
+            )
+            .ok()
+        } else {
+            None
+        };
+
+        if let Some(gpu) = &self.gpu_sim {
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                gpu.rod_render_buffer(),
+            );
+        } else {
+            if spec.rods.len() > self.rod_state_cap {
+                self.rod_state_cap = spec.rods.len().next_power_of_two().max(64);
+                self.rod_state_buf = create_rod_state_buf(&self.device, self.rod_state_cap);
+            }
             self.bind_group = create_bind_group(
                 &self.device,
                 &self.bind_group_layout,
@@ -651,7 +706,12 @@ impl StericRenderer {
             );
         }
 
-        let mut opaque = Vec::with_capacity(spec.rods.len() + spec.knobs.len());
+        let high_density = spec.rods.len() > 16_000;
+        let mut opaque = Vec::with_capacity(if high_density {
+            spec.rods.len()
+        } else {
+            spec.rods.len() + spec.knobs.len()
+        });
 
         for (rod_idx, rod) in spec.rods.iter().enumerate() {
             let axis_bits = match rod.axis {
@@ -709,42 +769,47 @@ impl StericRenderer {
             });
         }
 
-        for knob in &spec.knobs {
-            let Some(rod) = spec.rods.get(knob.rod) else {
-                continue;
-            };
-            let axis_bits = match rod.axis {
-                Axis::X => 0_u32,
-                Axis::Y => 1_u32,
-                Axis::Z => 2_u32,
-            };
-            let role_bits = match rod.role {
-                RodRole::Input => 0_u32,
-                RodRole::Logic => 1_u32,
-                RodRole::Output => 2_u32,
-                RodRole::ClockBar => 3_u32,
-            };
-            let motion_bits = match rod.motion {
-                MotionKind::Linear(_) => 0_u32,
-                MotionKind::Rotary { .. } => 1_u32,
-                MotionKind::ParallelCrank { .. } => 2_u32,
-            };
-            let phase_bits = (rod.phase as u32) & 15;
-            // kind = 1 (Knob)
-            let meta =
-                axis_bits | (1 << 4) | (role_bits << 8) | (phase_bits << 12) | (motion_bits << 16);
-            let center = [
-                rod.origin[0] + knob.local_offset[0],
-                rod.origin[1] + knob.local_offset[1],
-                rod.origin[2] + knob.local_offset[2],
-            ];
-            opaque.push(BoxInstance {
-                base_center: center,
-                size: knob.size,
-                meta,
-                rod_id: knob.rod as u32,
-                extra: 0.0,
-            });
+        if !high_density {
+            for knob in &spec.knobs {
+                let Some(rod) = spec.rods.get(knob.rod) else {
+                    continue;
+                };
+                let axis_bits = match rod.axis {
+                    Axis::X => 0_u32,
+                    Axis::Y => 1_u32,
+                    Axis::Z => 2_u32,
+                };
+                let role_bits = match rod.role {
+                    RodRole::Input => 0_u32,
+                    RodRole::Logic => 1_u32,
+                    RodRole::Output => 2_u32,
+                    RodRole::ClockBar => 3_u32,
+                };
+                let motion_bits = match rod.motion {
+                    MotionKind::Linear(_) => 0_u32,
+                    MotionKind::Rotary { .. } => 1_u32,
+                    MotionKind::ParallelCrank { .. } => 2_u32,
+                };
+                let phase_bits = (rod.phase as u32) & 15;
+                // kind = 1 (Knob)
+                let meta = axis_bits
+                    | (1 << 4)
+                    | (role_bits << 8)
+                    | (phase_bits << 12)
+                    | (motion_bits << 16);
+                let center = [
+                    rod.origin[0] + knob.local_offset[0],
+                    rod.origin[1] + knob.local_offset[1],
+                    rod.origin[2] + knob.local_offset[2],
+                ];
+                opaque.push(BoxInstance {
+                    base_center: center,
+                    size: knob.size,
+                    meta,
+                    rod_id: knob.rod as u32,
+                    extra: 0.0,
+                });
+            }
         }
 
         let mut pins = Vec::new();
@@ -808,15 +873,17 @@ impl StericRenderer {
             }
         }
 
-        let mut guides = Vec::with_capacity(spec.guides.len());
-        for g in &spec.guides {
-            guides.push(BoxInstance {
-                base_center: g.center,
-                size: g.size,
-                meta: 3 | (2 << 4), // axis=Static, kind=Guide
-                rod_id: u32::MAX,
-                extra: 0.0,
-            });
+        let mut guides = Vec::with_capacity(if high_density { 0 } else { spec.guides.len() });
+        if !high_density {
+            for g in &spec.guides {
+                guides.push(BoxInstance {
+                    base_center: g.center,
+                    size: g.size,
+                    meta: 3 | (2 << 4), // axis=Static, kind=Guide
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+            }
         }
 
         self.opaque_count = opaque.len() as u32;
@@ -987,15 +1054,66 @@ impl StericRenderer {
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    /// Renders one 3D frame (live or scrubbed historical trace) into `self.color_view`.
+    /// Renders one 3D frame, optionally stepping the shared zero-copy [`GpuSimWorld`] compute
+    /// backend inside the same `wgpu::CommandEncoder` with zero CPU→GPU rod state upload.
     #[must_use]
-    pub fn render_frame(
+    pub fn render_frame_with_gpu(
         &mut self,
         world: &SimWorld,
         scrub_frame: Option<&TraceFrame>,
         settings: ViewSettings,
+        gpu_substeps: u32,
     ) -> wgpu::CommandBuffer {
-        self.upload_dynamic_state(world, scrub_frame, settings);
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steric_cad_encoder"),
+            });
+
+        let use_gpu_zero_copy = self.gpu_sim.is_some() && scrub_frame.is_none();
+        if use_gpu_zero_copy {
+            if let Some(gpu) = self.gpu_sim.as_mut() {
+                if gpu_substeps > 0 {
+                    gpu.encode_batch(&mut encoder, gpu_substeps);
+                }
+                let fw_theta = (gpu.current_phase_degrees().rem_euclid(360.0)).to_radians() as f32;
+                let aspect = (self.width as f32) / (self.height.max(1) as f32);
+                let vp = self.camera.view_proj(aspect);
+                let eye = self.camera.eye();
+                let (clip_min, clip_max) =
+                    compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
+                let uniforms = Uniforms {
+                    view_proj: vp.to_cols_array_2d(),
+                    camera_pos: [eye.x, eye.y, eye.z, 1.0],
+                    clip_min: [clip_min.x, clip_min.y, clip_min.z, 0.0],
+                    clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
+                    params: [
+                        (settings.color_mode as u32) as f32,
+                        settings.selected_rod.map_or(0.0, |i| (i + 1) as f32),
+                        settings.guide_alpha,
+                        if settings.is_dark { 1.0 } else { 0.0 },
+                    ],
+                    light_dir: [0.55, -0.42, 0.72, 0.0],
+                    flywheel_pose: [
+                        self.flywheel_shaft_center.x,
+                        self.flywheel_shaft_center.y,
+                        self.flywheel_shaft_center.z,
+                        fw_theta,
+                    ],
+                    flywheel_dyn: [
+                        0.0,
+                        if self.flywheel_is_resonant { 1.0 } else { 0.0 },
+                        0.0,
+                        0.0,
+                    ],
+                };
+                self.queue
+                    .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            }
+            self.contact_count = 0;
+        } else {
+            self.upload_dynamic_state(world, scrub_frame, settings);
+        }
 
         let bg = if settings.is_dark {
             wgpu::Color {
@@ -1012,12 +1130,6 @@ impl StericRenderer {
                 a: 1.0,
             }
         };
-
-        let mut encoder = self
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("steric_cad_encoder"),
-            });
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1045,11 +1157,16 @@ impl StericRenderer {
             pass.set_bind_group(0, &self.bind_group, &[]);
 
             if self.opaque_count > 0 {
+                let mesh = if self.opaque_count > 16_000 {
+                    &self.simple_box_mesh
+                } else {
+                    &self.box_mesh
+                };
                 pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                pass.set_vertex_buffer(0, mesh.vb.slice(..));
                 pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
-                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.opaque_count);
+                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
             }
 
             if self.pin_count > 0 {

@@ -23,6 +23,49 @@ pub struct MeshData {
     pub indices: Vec<u16>,
 }
 
+/// Builds a lightweight 24-vertex / 12-triangle faceted unit box in `[-0.5, +0.5]^3` for
+/// high-density 100k+ rod GPU compute fabrics (keeping 60 fps instanced throughput).
+#[must_use]
+pub fn build_simple_box() -> MeshData {
+    let h = 0.5_f32;
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        (
+            [1.0, 0.0, 0.0],
+            [[h, -h, -h], [h, h, -h], [h, h, h], [h, -h, h]],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [[-h, h, -h], [-h, -h, -h], [-h, -h, h], [-h, h, h]],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [[h, h, -h], [-h, h, -h], [-h, h, h], [h, h, h]],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [[-h, -h, -h], [h, -h, -h], [h, -h, h], [-h, -h, h]],
+        ),
+        (
+            [0.0, 0.0, 1.0],
+            [[-h, -h, h], [h, -h, h], [h, h, h], [-h, h, h]],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [[-h, h, -h], [h, h, -h], [h, -h, -h], [-h, -h, -h]],
+        ),
+    ];
+    let mut vertices = Vec::with_capacity(24);
+    let mut indices = Vec::with_capacity(36);
+    for (n, quad) in faces {
+        let base = vertices.len() as u16;
+        for pos in quad {
+            vertices.push(MeshVertex { pos, normal: n });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    MeshData { vertices, indices }
+}
+
 /// Builds a faceted chamfered unit cube in `[-0.5, +0.5]^3` with bevel width `b` (`0.0 < b < 0.24`).
 ///
 /// Uses crisp flat normals on all 6 main faces, 12 edge chamfers, and 8 corner facets so

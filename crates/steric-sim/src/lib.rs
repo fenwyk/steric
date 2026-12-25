@@ -7,6 +7,8 @@
 pub mod calibrate;
 pub mod checkpoint;
 pub mod clock;
+#[cfg(feature = "gpu")]
+pub mod gpu;
 pub mod model;
 pub mod pdk0;
 pub mod pdk1;
@@ -28,6 +30,8 @@ pub use checkpoint::{
     EntropyScrubConfig, EntropyScrubTracker, ScrubGroup, ScrubReport, syndrome_landauer_kt,
 };
 pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, PHYSICS_WGSL};
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
     Regime, RodRole, RodSpec,

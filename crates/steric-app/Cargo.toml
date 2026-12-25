@@ -21,7 +21,7 @@ glam.workspace = true
 lumina.workspace = true
 lumina-ui.workspace = true
 steric-eda = { path = "../steric-eda" }
-steric-sim = { path = "../steric-sim" }
+steric-sim = { path = "../steric-sim", features = ["gpu"] }
 web-time.workspace = true
 wgpu.workspace = true
 

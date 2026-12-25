@@ -1,6 +1,6 @@
 # `steric` — Phase 2 Roadmap (Next Frontiers)
 
-> **Status:** In Progress — **P1, P2, and P3 (3D Visual + LAMMPS AIREBO MD Calibration) Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
+> **Status:** Complete (Software, MD & GPU Milestones) — **P1, P2, P3 (3D Visual + LAMMPS AIREBO MD Calibration), and P4 Shipped** *(P3 Item 3 physical FDM/resin print & hand-crank incline test remains hardware-bench)*  
 > **Baseline:** `steric` currently ships a verified reduced-unit BAOAB + Coulomb physics engine (`steric-sim`), Yosys/Verilog + Bennett/Bijective `RevNetlist` 2-Tier 3D Mirror EDA (`steric-eda`), `PDK-0` linear & `PDK-1` Merkle rotary fabrics (`rev_alu4`, `rev_risc4` Pendulum bijective CPU), coupled $Q = 10^6$ resonant flywheel energy recycling (`> 98%`), CSR/Rayon 10,240-rod scaling, and a 60 fps `lumina-ui` + `wgpu 31` desktop workbench (`steric-app`).
 
 ---
@@ -62,7 +62,7 @@ P1 (Browser WebGPU WASM Demo + Interactive Pendulum Assembly Editor)
 
 ---
 
-## P4 — WGSL GPU Compute Physics (`100k–1M+` Rods) & Mechanical SRAM
+## P4 — WGSL GPU Compute Physics (`100k–1M+` Rods) & Mechanical SRAM *(Done)*
 
 **Problem solved:** Scales nanomechanical simulation from `~10,000` CPU rods to chip-scale `100,000–1,000,000+` rod assemblies with zero CPU→GPU state upload overhead.
 

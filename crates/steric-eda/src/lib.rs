@@ -3,6 +3,7 @@
 
 pub mod drc;
 pub mod export;
+pub mod memory;
 pub mod mirror_pnr;
 pub mod netlist;
 pub mod pdk;
@@ -20,6 +21,11 @@ pub use drc::{
 };
 pub use export::{
     StlExportOptions, export_ascii_stl, export_printable_assembly_stl, export_split_plates_stl,
+};
+pub use memory::{
+    RevAlu16Op, RevSramLayout, RevSramOptions, build_rev_alu16_rev, build_rev_risc16_rev,
+    eval_rev_risc16_step, synthesize_rev_risc16, synthesize_rev_risc16_with_sram,
+    synthesize_rev_sram,
 };
 pub use mirror_pnr::{
     MirrorClockMode, MirrorLayout, MirrorPnrOptions, RevCircuitAudit, TIER1_Z_OFFSET,

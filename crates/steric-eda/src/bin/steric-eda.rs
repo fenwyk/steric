@@ -6,15 +6,16 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, MirrorPnrOptions, Pdk0Rules, PebbleSchedule, SequentialPdk, StlExportOptions,
-    StreamingCpuOptions, bennett_compile_netlist, build_accumulator_4bit_netlist,
+    DrcSeverity, MirrorPnrOptions, Pdk0Rules, PebbleSchedule, RevSramOptions, SequentialPdk,
+    StlExportOptions, StreamingCpuOptions, bennett_compile_netlist, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
     build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
-    build_pendulum_risc4_rev, build_rev_alu4_rev, compute_layout_stats,
-    export_printable_assembly_stl, export_split_plates_stl, lower_and_balance,
-    lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib, parse_yosys_json,
-    place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk, run_full_drc,
-    run_reversible_drc, synthesize_streaming_rev_risc4,
+    build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
+    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
+    lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib,
+    parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
+    run_full_drc, run_reversible_drc, synthesize_rev_risc16_with_sram, synthesize_rev_sram,
+    synthesize_streaming_rev_risc4,
 };
 use steric_sim::MaterialPreset;
 
@@ -133,12 +134,12 @@ fn main() {
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
-                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|streaming_rev_risc4|streaming_rev_risc4_tmr]\n\
+                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
-                     and reversible targets (--real, --bennett, rev_alu4, rev_risc4, cuccaro*) to 2-Tier 3D Mirror P&R."
+                     and reversible targets (--real, --bennett, rev_alu*, rev_risc*, rev_sram, cuccaro*) to 2-Tier 3D Mirror P&R."
                 );
                 return;
             }
@@ -156,9 +157,18 @@ fn main() {
             | "rev-alu4"
             | "rev_risc4"
             | "rev-risc4"
+            | "rev_alu16"
+            | "rev-alu16"
+            | "rev_risc16"
+            | "rev-risc16"
             | "cuccaro4"
             | "cuccaro1"
             | "rev_fredkin"
+    );
+
+    let is_sram_builtin = matches!(
+        builtin_name.as_str(),
+        "rev_sram" | "rev-sram" | "rev_risc16_soc" | "rev-risc16-soc"
     );
 
     let is_streaming_builtin = matches!(
@@ -192,6 +202,47 @@ fn main() {
             layout.scrub_groups.len()
         );
         (layout.spec, drc, Some(summary))
+    } else if yosys_path.is_none() && real_path.is_none() && is_sram_builtin {
+        if !period_explicit {
+            period_reduced = 240.0;
+        }
+        if builtin_name.contains("soc") {
+            let (spec, audit, core_rods, sram_rods) =
+                match synthesize_rev_risc16_with_sram(4, material, period_reduced) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        eprintln!("rev_risc16_soc synthesis error: {err}");
+                        std::process::exit(1);
+                    }
+                };
+            let drc = run_reversible_drc(&spec, rules, &audit);
+            let summary = format!(
+                "Co-Synthesized 16-Bit Reversible RISC SoC: {core_rods} core rods + {sram_rods} SRAM rods (4x16)"
+            );
+            (spec, drc, Some(summary))
+        } else {
+            let opts = RevSramOptions {
+                material,
+                period_reduced,
+                use_modulated_detents: true,
+                use_resonant_flywheel: true,
+            };
+            let layout = match synthesize_rev_sram(8, 16, opts) {
+                Ok(v) => v,
+                Err(err) => {
+                    eprintln!("rev_sram synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
+            let summary = format!(
+                "2-Tier 3D Mirror Mechanical SRAM (8x16): {} Tier-0 rods, {} Z-couplers, {} Tier-1 rods",
+                layout.audit.tier0_rod_count,
+                layout.audit.z_coupler_count,
+                layout.audit.tier1_rod_count
+            );
+            (layout.spec, drc, Some(summary))
+        }
     } else if real_path.is_some()
         || (yosys_path.is_some() && bennett_mode)
         || (yosys_path.is_none() && is_rev_builtin)
@@ -244,6 +295,8 @@ fn main() {
             match builtin_name.as_str() {
                 "rev_alu4" | "rev-alu4" => build_rev_alu4_rev(),
                 "rev_risc4" | "rev-risc4" => build_pendulum_risc4_rev(),
+                "rev_alu16" | "rev-alu16" => build_rev_alu16_rev(),
+                "rev_risc16" | "rev-risc16" => build_rev_risc16_rev(),
                 "cuccaro1" => build_cuccaro_adder_rev(1),
                 "rev_fredkin" => build_fredkin_rev(),
                 _ => build_cuccaro_adder_rev(4),

@@ -506,7 +506,11 @@ pub fn build_reversible_pipelined_ring(
     let rail_pitch = 1.6_f32;
     let stage_step = 3.6_f32;
     let tile_stride = 16.5_f32;
-    let cols_per_row = 3usize;
+    let cols_per_row = if lanes.len() <= 9 {
+        3usize
+    } else {
+        (lanes.len() as f64).sqrt().ceil() as usize
+    };
 
     for (lane_idx, &init_bit) in lanes.iter().enumerate() {
         let tile_x = ((lane_idx % cols_per_row) as f32) * tile_stride;
