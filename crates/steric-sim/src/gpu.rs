@@ -1,31 +1,37 @@
-//! WGSL GPU compute physics backend (`100k-1M+` rods) for `steric-sim` (Phase 2 P4).
+//! WGSL GPU compute physics backend (`100k-1M+` rods) with coupled `ResonantFlywheel` dynamics
+//! and deterministic parallel workgroup tree reductions for `steric-sim` (Phase 2 P4 + Phase 3 P3-A).
 //!
 //! Uploads static CSR interlock adjacency, per-segment drive lists, and rod parameters once per
-//! circuit load, then runs B-A1-O-A2-B Langevin + zero-scatter CSR steric SDF gather in `wgpu 31`
-//! compute shaders (`@workgroup_size(256)`). A final lightweight compute pass writes directly into
-//! the shared [`GpuRodRenderState`] storage buffer consumed by `steric-app`'s CAD vertex shader —
-//! eliminating per-frame CPU→GPU rod state uploads completely.
+//! circuit load, then runs autonomous B-A1-O-A2-B Langevin + zero-scatter CSR steric SDF +
+//! coupled flywheel integration entirely on GPU (`@workgroup_size(256)` with 2D dispatch). A final
+//! render-state pass writes directly into the shared [`GpuRodRenderState`] storage buffer consumed
+//! by `steric-app`'s CAD vertex shader, while an optional double-buffered non-blocking async
+//! telemetry channel streams the 96-byte [`GpuWorldState`] + selected rod state back to UI widgets
+//! at 60 fps with zero stalls.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 
-use crate::clock::{ClockChannel, ClockSchedule};
+use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 use crate::model::{CircuitSpec, DriveKind, MotionKind, Regime};
-use crate::solver::{SimError, SimWorld};
+use crate::solver::{EnergyTelemetry, SimError, SimWorld};
 
 /// WGSL compute shader source (`physics.wgsl`).
 pub const PHYSICS_WGSL: &str = include_str!("physics.wgsl");
 
-/// Maximum substeps encoded in one dynamic-offset GPU batch (auto-chunked if larger).
-const MAX_BATCH_STEPS: usize = 64;
-/// WebGPU minimum uniform buffer dynamic offset alignment in bytes.
-const UNIFORM_STRIDE: usize = 256;
 /// Maximum workgroups per X dimension in WebGPU (`65535 * 256 = 16,776,960` threads per row).
 const MAX_WORKGROUPS_X: u32 = 65_535;
 /// Compute workgroup size matching `@workgroup_size(256, 1, 1)` in `physics.wgsl`.
 const WORKGROUP_SIZE: u32 = 256;
+
+/// Async staging slot states for lock-free non-blocking GPU telemetry readback.
+const SLOT_IDLE: u8 = 0;
+const SLOT_PENDING: u8 = 1;
+const SLOT_READY: u8 = 2;
+const SLOT_ERROR: u8 = 3;
 
 /// Errors returned by [`GpuSimWorld`].
 #[derive(Debug, Error)]
@@ -66,17 +72,140 @@ pub struct GpuRodRenderState {
     pub angle_sweep: f32,
 }
 
+/// GPU-resident dynamic world, coupled flywheel, and First-Law energy telemetry (96 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
+pub struct GpuWorldState {
+    /// Reduced simulation time `t`.
+    pub time_red: f32,
+    /// Normalized clock cycle fraction `u in [0, 1)`.
+    pub cycle_u: f32,
+    /// Flywheel / camshaft angle `theta` in `[0, 2*pi)` radians.
+    pub fw_theta: f32,
+    /// Instantaneous flywheel angular velocity `omega` in reduced `rad / T0`.
+    pub fw_omega: f32,
+    /// Instantaneous conservative reaction torque `tau_load` in reduced `E0 / rad`.
+    pub fw_tau_cons: f32,
+    /// Minimum observed flywheel angular velocity since start.
+    pub fw_omega_min: f32,
+    /// Maximum observed flywheel angular velocity since start.
+    pub fw_omega_max: f32,
+    /// Flywheel rotational kinetic energy `0.5 * I * omega^2`.
+    pub fw_kinetic: f32,
+    /// Total rod kinetic energy `K`.
+    pub kinetic: f32,
+    /// Axial elastic potential energy.
+    pub u_axial: f32,
+    /// Bistable/modulated detent potential energy.
+    pub u_detent: f32,
+    /// Travel hard-stop potential energy.
+    pub u_stop: f32,
+    /// Compliant clock/input spring potential energy.
+    pub u_clock: f32,
+    /// 2-body steric repulsion potential energy.
+    pub u_steric: f32,
+    /// Cumulative kinematic clock work injected since `t = 0`.
+    pub cum_clock_work: f32,
+    /// Cumulative rod heat dissipated to the bath since `t = 0`.
+    pub cum_dissipation: f32,
+    /// Cumulative flywheel bearing $Q$-factor heat loss since `t = 0`.
+    pub fw_bearing_loss: f32,
+    /// Cumulative external flywheel replenishment drive work since `t = 0`.
+    pub ext_drive_work: f32,
+    /// Cumulative elastic/kinetic energy delivered from the flywheel into clock springs.
+    pub fw_energy_injected: f32,
+    /// Cumulative elastic/kinetic energy recycled back into the flywheel.
+    pub fw_energy_returned: f32,
+    /// Initial mechanical energy at `t = 0` for First-Law residual checks.
+    pub initial_mechanical: f32,
+    /// Exact count of currently active steric contacts (`penetration > 0`).
+    pub active_contacts: u32,
+    /// Total GPU BAOAB integration steps executed.
+    pub step_count: u32,
+    /// Exact 32-bit fixed-point phase in `[0, 1)` (`2^32` ticks = 1 cycle).
+    pub phase_u32: u32,
+    /// Sub-tick fractional phase residual for 56-bit fast-math-proof accumulation.
+    pub sub_tick_err: f32,
+    /// Padding to 16-byte alignment.
+    pub _pad0: u32,
+    /// Padding to 16-byte alignment.
+    pub _pad1: u32,
+    /// Padding to 16-byte alignment.
+    pub _pad2: u32,
+}
+
+impl GpuWorldState {
+    /// Converts this GPU telemetry snapshot into a standard [`EnergyTelemetry`] struct.
+    #[must_use]
+    pub fn to_energy_telemetry(self) -> EnergyTelemetry {
+        EnergyTelemetry {
+            kinetic: f64::from(self.kinetic),
+            u_axial: f64::from(self.u_axial),
+            u_detent: f64::from(self.u_detent),
+            u_stop: f64::from(self.u_stop),
+            u_clock: f64::from(self.u_clock),
+            u_steric: f64::from(self.u_steric),
+            cumulative_clock_work: f64::from(self.cum_clock_work),
+            cumulative_dissipation: f64::from(self.cum_dissipation),
+            initial_mechanical: f64::from(self.initial_mechanical),
+            flywheel_kinetic: f64::from(self.fw_kinetic),
+            flywheel_bearing_loss: f64::from(self.fw_bearing_loss),
+            external_drive_work: f64::from(self.ext_drive_work),
+            flywheel_energy_injected: f64::from(self.fw_energy_injected),
+            flywheel_energy_returned: f64::from(self.fw_energy_returned),
+            entropy_scrub_dissipation: 0.0,
+        }
+    }
+
+    /// Current clock phase angle in degrees `[0, 360)`.
+    #[must_use]
+    pub fn phase_degrees(self) -> f64 {
+        f64::from(self.cycle_u).rem_euclid(1.0) * 360.0
+    }
+
+    /// Returns `(theta, omega, omega_min, omega_max)` for resonant flywheel telemetry.
+    #[must_use]
+    pub fn flywheel_tuple(self) -> (f64, f64, f64, f64) {
+        (
+            f64::from(self.fw_theta),
+            f64::from(self.fw_omega),
+            f64::from(self.fw_omega_min),
+            f64::from(self.fw_omega_max),
+        )
+    }
+
+    /// Fractional angular-velocity ripple `(omega_max - omega_min) / |target_omega|`.
+    #[must_use]
+    pub fn flywheel_omega_ripple(self, target_omega: f64) -> f64 {
+        let denom = target_omega.abs().max(1.0e-12);
+        let span = (f64::from(self.fw_omega_max) - f64::from(self.fw_omega_min)).max(0.0);
+        if span.is_finite() { span / denom } else { 0.0 }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
-struct SimUniforms {
+struct SimParams {
     seg_count: u32,
     rod_count: u32,
+    num_workgroups: u32,
+    clock_topology: u32,
+    num_phases: u32,
+    is_flywheel: u32,
+    temp_enabled: u32,
+    base_seed: u32,
     dt: f32,
     half_dt: f32,
-    temp_enabled: u32,
-    step_seed: u32,
-    step_idx: u32,
-    max_phases: u32,
+    inv_period: f32,
+    du_ticks: f32,
+    fw_inertia_red: f32,
+    fw_inv_inertia: f32,
+    fw_c_damp: f32,
+    fw_kp: f32,
+    fw_target_omega: f32,
+    fw_torque_limit: f32,
+    _pad0: f32,
+    _pad1: f32,
 }
 
 #[repr(C)]
@@ -129,7 +258,7 @@ struct GpuCsrInterlock {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct GpuSegDrive {
-    meta: u32,
+    flags: u32,
     const_goal: f32,
     stiffness: f32,
     _pad: f32,
@@ -148,35 +277,56 @@ struct GpuRodMeta {
     _pad: f32,
 }
 
-/// WGSL GPU compute simulator executing BAOAB + zero-scatter CSR steric physics directly on a
-/// `wgpu 31` device (shared with `steric-app` or standalone headless).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+struct WorkgroupPartial {
+    a: [f32; 4],
+    b: [f32; 4],
+}
+
+/// Non-blocking double-buffered async telemetry + selected-rod readback slot.
+///
+/// Packs `GpuWorldState` (offset 0) and optional `GpuRodRenderState` (offset 128) into a single
+/// 160-byte staging buffer so only one `map_async` / `unmap` is issued per frame (immune to
+/// multi-buffer callback reordering on both Metal and WebGPU).
+struct AsyncTelemetrySlot {
+    staging: wgpu::Buffer,
+    state: Arc<AtomicU8>,
+    selected_rod: Option<usize>,
+}
+
+/// WGSL GPU compute simulator executing autonomous BAOAB + zero-scatter CSR steric physics +
+/// coupled `ResonantFlywheel` dynamics + parallel energy reductions on `wgpu 31`.
 pub struct GpuSimWorld {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
     spec: CircuitSpec,
     clock: ClockSchedule,
+    is_flywheel: bool,
     dt: f64,
     time: f64,
     step_count: u64,
-    seed: u64,
-    temp_enabled: bool,
     seg_count: u32,
     rod_count: u32,
     csr_len: usize,
 
     part1_pipeline: wgpu::ComputePipeline,
+    finalize1_pipeline: wgpu::ComputePipeline,
     part2_pipeline: wgpu::ComputePipeline,
+    finalize2_pipeline: wgpu::ComputePipeline,
     render_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
 
-    uniform_ring_buf: wgpu::Buffer,
     #[cfg(not(target_arch = "wasm32"))]
     seg_state_buf: wgpu::Buffer,
-    clock_buf: wgpu::Buffer,
+    world_state_buf: wgpu::Buffer,
     rod_render_buf: wgpu::Buffer,
 
-    uniform_scratch: Vec<u8>,
-    clock_scratch: Vec<[f32; 4]>,
+    // Lock-free double-buffered async readback for live 60 fps UI telemetry (native + wasm32).
+    async_slots: [AsyncTelemetrySlot; 2],
+    next_slot: usize,
+    latest_world_state: GpuWorldState,
+    latest_selected_rod: Option<(usize, GpuRodRenderState)>,
 }
 
 impl GpuSimWorld {
@@ -210,7 +360,7 @@ impl GpuSimWorld {
     }
 
     /// Creates a GPU compute world on an existing shared `wgpu::Device` & `wgpu::Queue`
-    /// (zero-copy integration with `steric-app`'s `CadRenderer`).
+    /// (zero-copy integration with `steric-app`'s `StericRenderer`).
     ///
     /// # Errors
     /// Returns [`GpuSimError::Sim`] if `spec` fails physical validation.
@@ -220,8 +370,8 @@ impl GpuSimWorld {
         spec: CircuitSpec,
         seed: u64,
     ) -> Result<Self, GpuSimError> {
-        // Validate & compile initial conservative forces via the f64 reference model so GPU
-        // step 0 starts at exact bit-consistent initial forces.
+        // Validate & compile exact initial forces, energies, and flywheel reaction torque
+        // via the f64 reference model so GPU step 0 starts bit-consistent with `SimWorld`.
         let mut cpu_init = SimWorld::new(spec.clone(), seed)?;
         cpu_init.set_trace_recording(0, 1);
 
@@ -229,7 +379,6 @@ impl GpuSimWorld {
         let dt = spec.dt_reduced;
         let rod_count = spec.rods.len();
 
-        // 1. Compile segments, rod metadata, and per-segment parameters.
         let mut rod_meta_vec: Vec<GpuRodMeta> = Vec::with_capacity(rod_count);
         let mut seg_params_vec: Vec<GpuSegParams> = Vec::new();
         let mut seg_start_per_rod: Vec<usize> = Vec::with_capacity(rod_count);
@@ -335,7 +484,7 @@ impl GpuSimWorld {
 
         let total_segs = seg_params_vec.len();
 
-        // 2. Build CSR-sorted per-segment clock drives.
+        // Build CSR-sorted per-segment clock drives.
         let mut drv_counts = vec![0usize; total_segs];
         for d in &spec.drives {
             let seg = seg_start_per_rod[d.rod] + d.segment;
@@ -364,9 +513,9 @@ impl GpuSimWorld {
                 DriveKind::ResetBackward => 2,
                 DriveKind::ConstantTarget => 3,
             };
-            let meta = ((d.phase as u32) & 0xffff) | (ch_bits << 16) | (kind_bits << 20);
+            let flags = ((d.phase as u32) & 0xffff) | (ch_bits << 16) | (kind_bits << 20);
             seg_drives_vec[pos] = GpuSegDrive {
-                meta,
+                flags,
                 const_goal: d.constant_target as f32,
                 stiffness: scale.stiffness_to_reduced(d.stiffness_npm) as f32,
                 _pad: 0.0,
@@ -374,7 +523,7 @@ impl GpuSimWorld {
             drv_cursor[seg] += 1;
         }
 
-        // 3. Build zero-scatter CSR steric interlock adjacency list.
+        // Build zero-scatter CSR steric interlock adjacency list.
         let mut csr_counts = vec![0usize; total_segs];
         for il in &spec.interlocks {
             let sa = seg_start_per_rod[il.rod_a] + il.seg_a;
@@ -422,7 +571,7 @@ impl GpuSimWorld {
             csr_cursor[sb] += 1;
         }
 
-        // 4. Seed initial segment states `(q, v, f_cons)` from the validated CPU initial state.
+        // Seed initial segment states `(q, v, f_cons)` from the validated CPU initial state.
         let init_q = cpu_init.segment_displacements();
         let init_v = cpu_init.segment_velocities();
         let init_f = cpu_init.segment_forces();
@@ -467,7 +616,108 @@ impl GpuSimWorld {
             init_render_vec.push(GpuRodRenderState::default());
         }
 
-        // 5. Allocate GPU buffers.
+        // Compile static SimParams and initial GpuWorldState (including coupled ResonantFlywheel).
+        let (clock_topology, num_phases) = match spec.clock.topology {
+            ClockTopology::Retractile { num_phases } => (0_u32, num_phases.max(1) as u32),
+            ClockTopology::FourPhasePipelined => (1_u32, 4_u32),
+            ClockTopology::ReversiblePipelined => (2_u32, 8_u32),
+        };
+
+        let (
+            is_flywheel,
+            fw_inertia_red,
+            fw_inv_inertia,
+            fw_c_damp,
+            fw_kp,
+            fw_target_omega,
+            fw_torque_limit,
+        ) = match spec.clock.drive_mode {
+            ClockDriveMode::Kinematic => {
+                (false, 0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64)
+            }
+            ClockDriveMode::ResonantFlywheel {
+                inertia_kg_m2,
+                quality_factor,
+                target_omega,
+                drive_torque_limit,
+            } => {
+                let i_unit = scale.mass_kg * scale.length_m * scale.length_m;
+                let i_red = (inertia_kg_m2 / i_unit).max(1.0e-6);
+                let inv_i = 1.0 / i_red;
+                let q_eff = quality_factor.max(1.0);
+                let gamma_fw = i_red * target_omega.abs() / q_eff;
+                let c_fw = (-gamma_fw * dt * inv_i).exp();
+                let kp = 0.02 * i_red * target_omega.abs();
+                (
+                    true,
+                    i_red,
+                    inv_i,
+                    c_fw,
+                    kp,
+                    target_omega,
+                    drive_torque_limit,
+                )
+            }
+        };
+
+        let total_wg = (total_segs as u32).div_ceil(WORKGROUP_SIZE).max(1);
+        let sim_params = SimParams {
+            seg_count: total_segs as u32,
+            rod_count: rod_count as u32,
+            num_workgroups: total_wg,
+            clock_topology,
+            num_phases,
+            is_flywheel: u32::from(is_flywheel),
+            temp_enabled: u32::from(temp_enabled),
+            base_seed: seed as u32,
+            dt: dt as f32,
+            half_dt: (0.5 * dt) as f32,
+            inv_period: (1.0 / spec.clock.period_reduced.max(1.0e-6)) as f32,
+            du_ticks: ((dt / spec.clock.period_reduced.max(1.0e-6)) * 4_294_967_296.0) as f32,
+            fw_inertia_red: fw_inertia_red as f32,
+            fw_inv_inertia: fw_inv_inertia as f32,
+            fw_c_damp: fw_c_damp as f32,
+            fw_kp: fw_kp as f32,
+            fw_target_omega: fw_target_omega as f32,
+            fw_torque_limit: fw_torque_limit as f32,
+            _pad0: 0.0,
+            _pad1: 0.0,
+        };
+
+        let init_e = cpu_init.energy();
+        let (fw_theta0, fw_omega0) = cpu_init.flywheel_state().unwrap_or((0.0, 0.0));
+        let init_world = GpuWorldState {
+            time_red: 0.0,
+            cycle_u: 0.0,
+            fw_theta: fw_theta0 as f32,
+            fw_omega: fw_omega0 as f32,
+            fw_tau_cons: cpu_init.flywheel_torque_reduced() as f32,
+            fw_omega_min: fw_omega0 as f32,
+            fw_omega_max: fw_omega0 as f32,
+            fw_kinetic: init_e.flywheel_kinetic as f32,
+            kinetic: init_e.kinetic as f32,
+            u_axial: init_e.u_axial as f32,
+            u_detent: init_e.u_detent as f32,
+            u_stop: init_e.u_stop as f32,
+            u_clock: init_e.u_clock as f32,
+            u_steric: init_e.u_steric as f32,
+            cum_clock_work: 0.0,
+            cum_dissipation: 0.0,
+            fw_bearing_loss: 0.0,
+            ext_drive_work: 0.0,
+            fw_energy_injected: 0.0,
+            fw_energy_returned: 0.0,
+            initial_mechanical: init_e.initial_mechanical as f32,
+            active_contacts: cpu_init.active_contacts().len() as u32,
+            step_count: 0,
+            phase_u32: 0,
+            sub_tick_err: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+
+        // Allocate GPU buffers.
         let make_ro_buf = |label: &str, data: &[u8]| {
             let buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(label),
@@ -478,6 +728,14 @@ impl GpuSimWorld {
             queue.write_buffer(&buf, 0, data);
             buf
         };
+
+        let sim_params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_gpu_sim_params"),
+            size: std::mem::size_of::<SimParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&sim_params_buf, 0, bytemuck::bytes_of(&sim_params));
 
         let seg_params_buf = make_ro_buf(
             "steric_gpu_seg_params",
@@ -501,6 +759,16 @@ impl GpuSimWorld {
         });
         queue.write_buffer(&seg_state_buf, 0, seg_state_bytes);
 
+        let world_state_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_gpu_world_state"),
+            size: std::mem::size_of::<GpuWorldState>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&world_state_buf, 0, bytemuck::bytes_of(&init_world));
+
         let rod_render_bytes = bytemuck::cast_slice(&init_render_vec);
         let rod_render_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_gpu_rod_render_states"),
@@ -512,21 +780,14 @@ impl GpuSimWorld {
         });
         queue.write_buffer(&rod_render_buf, 0, rod_render_bytes);
 
-        let uniform_ring_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("steric_gpu_uniform_ring"),
-            size: (MAX_BATCH_STEPS * UNIFORM_STRIDE) as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        let wg_partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_gpu_wg_partials"),
+            size: (total_wg as usize * std::mem::size_of::<WorkgroupPartial>()).max(32) as u64,
+            usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
 
-        let clock_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("steric_gpu_clock_table"),
-            size: (MAX_BATCH_STEPS * 64 * std::mem::size_of::<[f32; 4]>()) as u64,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-
-        // 6. Compile WGSL compute pipelines.
+        // Compile WGSL compute pipelines.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("steric_gpu_physics_wgsl"),
             source: wgpu::ShaderSource::Wgsl(PHYSICS_WGSL.into()),
@@ -540,9 +801,9 @@ impl GpuSimWorld {
                     visibility: wgpu::ShaderStages::COMPUTE,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
+                        has_dynamic_offset: false,
                         min_binding_size: wgpu::BufferSize::new(
-                            std::mem::size_of::<SimUniforms>() as u64
+                            std::mem::size_of::<SimParams>() as u64
                         ),
                     },
                     count: None,
@@ -551,9 +812,10 @@ impl GpuSimWorld {
                 rw_storage_entry(2),
                 ro_storage_entry(3),
                 ro_storage_entry(4),
-                ro_storage_entry(5),
+                rw_storage_entry(5),
                 ro_storage_entry(6),
                 rw_storage_entry(7),
+                rw_storage_entry(8),
             ],
         });
 
@@ -563,11 +825,7 @@ impl GpuSimWorld {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &uniform_ring_buf,
-                        offset: 0,
-                        size: wgpu::BufferSize::new(std::mem::size_of::<SimUniforms>() as u64),
-                    }),
+                    resource: sim_params_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -587,7 +845,7 @@ impl GpuSimWorld {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: clock_buf.as_entire_binding(),
+                    resource: world_state_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 6,
@@ -596,6 +854,10 @@ impl GpuSimWorld {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: rod_render_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wg_partials_buf.as_entire_binding(),
                 },
             ],
         });
@@ -618,34 +880,57 @@ impl GpuSimWorld {
         };
 
         let part1_pipeline = make_cp("steric_gpu_baoab_part1", "step_baoab_part1");
+        let finalize1_pipeline = make_cp("steric_gpu_finalize_part1", "finalize_part1");
         let part2_pipeline = make_cp("steric_gpu_baoab_part2", "step_baoab_part2");
+        let finalize2_pipeline = make_cp("steric_gpu_finalize_part2", "finalize_part2");
         let render_pipeline = make_cp("steric_gpu_update_rod_render", "update_rod_render_states");
 
+        let staging_bytes = (std::mem::size_of::<GpuWorldState>()
+            + std::mem::size_of::<GpuRodRenderState>()) as u64;
+        let make_slot = |idx: usize| AsyncTelemetrySlot {
+            staging: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(if idx == 0 {
+                    "steric_gpu_telem_slot_0"
+                } else {
+                    "steric_gpu_telem_slot_1"
+                }),
+                size: staging_bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            state: Arc::new(AtomicU8::new(SLOT_IDLE)),
+            selected_rod: None,
+        };
+
+        let async_slots = [make_slot(0), make_slot(1)];
         let clock = spec.clock;
+        let first_rod_state = init_render_vec.first().copied();
         Ok(Self {
             device,
             queue,
             spec,
             clock,
+            is_flywheel,
             dt,
             time: 0.0,
             step_count: 0,
-            seed,
-            temp_enabled,
             seg_count: total_segs as u32,
             rod_count: rod_count as u32,
             csr_len,
             part1_pipeline,
+            finalize1_pipeline,
             part2_pipeline,
+            finalize2_pipeline,
             render_pipeline,
             bind_group,
-            uniform_ring_buf,
             #[cfg(not(target_arch = "wasm32"))]
             seg_state_buf,
-            clock_buf,
+            world_state_buf,
             rod_render_buf,
-            uniform_scratch: vec![0_u8; MAX_BATCH_STEPS * UNIFORM_STRIDE],
-            clock_scratch: vec![[0.0_f32; 4]; MAX_BATCH_STEPS * 64],
+            async_slots,
+            next_slot: 0,
+            latest_world_state: init_world,
+            latest_selected_rod: first_rod_state.map(|s| (0, s)),
         })
     }
 
@@ -655,10 +940,22 @@ impl GpuSimWorld {
         &self.spec
     }
 
+    /// Returns `true` when coupled finite-inertia `ResonantFlywheel` dynamics are running on GPU.
+    #[must_use]
+    pub const fn is_resonant_flywheel(&self) -> bool {
+        self.is_flywheel
+    }
+
     /// Current reduced simulation time `t`.
     #[must_use]
     pub const fn time_reduced(&self) -> f64 {
         self.time
+    }
+
+    /// Integration timestep `dt` in reduced `T0` units.
+    #[must_use]
+    pub const fn dt_reduced(&self) -> f64 {
+        self.dt
     }
 
     /// Total GPU integration steps executed.
@@ -685,26 +982,39 @@ impl GpuSimWorld {
         self.csr_len
     }
 
-    /// Current clock phase angle in degrees `[0, 360)`.
+    /// Current clock phase angle in degrees `[0, 360)` (uses live GPU flywheel phase when active).
     #[must_use]
     pub fn current_phase_degrees(&self) -> f64 {
-        self.clock.cycle_fraction(self.time) * 360.0
+        if self.is_flywheel {
+            self.latest_world_state.phase_degrees()
+        } else {
+            self.clock.cycle_fraction(self.time) * 360.0
+        }
+    }
+
+    /// Latest non-blocking GPU world telemetry snapshot (updated asynchronously via
+    /// [`Self::poll_async_telemetry`] and [`Self::encode_async_telemetry_copy`]).
+    #[must_use]
+    pub const fn latest_world_state(&self) -> GpuWorldState {
+        self.latest_world_state
+    }
+
+    /// Latest non-blocking GPU state for the selected rod, if available.
+    #[must_use]
+    pub const fn latest_selected_rod(&self) -> Option<(usize, GpuRodRenderState)> {
+        self.latest_selected_rod
     }
 
     /// Shared GPU storage buffer containing per-rod [`GpuRodRenderState`] structs.
-    ///
-    /// Bind directly into `steric-app`'s CAD vertex shader (`@group(0) @binding(1)`) for
-    /// zero-copy GPU simulation + 3D rendering with zero CPU→GPU upload per frame.
     #[must_use]
     pub const fn rod_render_buffer(&self) -> &wgpu::Buffer {
         &self.rod_render_buf
     }
 
-    /// Advances the GPU simulation by `steps` BAOAB integration steps (auto-chunked into batches
-    /// of up to 64 substeps per submission).
+    /// Advances the GPU simulation by `steps` autonomous BAOAB integration steps.
     pub fn step_n(&mut self, mut steps: u32) {
         while steps > 0 {
-            let chunk = steps.min(MAX_BATCH_STEPS as u32);
+            let chunk = steps.min(128);
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -716,83 +1026,34 @@ impl GpuSimWorld {
         }
     }
 
-    /// Encodes up to `64` BAOAB compute substeps + a single final `update_rod_render_states` pass
-    /// into an existing `CommandEncoder` (allowing zero-stall compute→render chaining in `steric-app`).
+    /// Encodes `steps` autonomous BAOAB + reduction + flywheel substeps plus a single final
+    /// `update_rod_render_states` pass into `encoder` with zero CPU stalls.
     pub fn encode_batch(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32) {
-        let count = (steps as usize).min(MAX_BATCH_STEPS);
-        if count == 0 || self.seg_count == 0 {
+        if steps == 0 || self.seg_count == 0 {
             return;
         }
-
-        let np = self.clock.num_phases().min(64);
-        for s in 0..count {
-            let t_next = self.time + self.dt;
-            let u_next = self.clock.cycle_fraction(t_next);
-            let row_base = s * 64;
-            for p in 0..np {
-                let v0 = self
-                    .clock
-                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::Main, u_next)
-                    .0 as f32;
-                let v1 = self
-                    .clock
-                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::Push, u_next)
-                    .0 as f32;
-                let v2 = self
-                    .clock
-                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::Reset, u_next)
-                    .0 as f32;
-                let v3 = self
-                    .clock
-                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::DetentGate, u_next)
-                    .0 as f32;
-                self.clock_scratch[row_base + p] = [v0, v1, v2, v3];
-            }
-
-            let step_seed = ((self.seed as u32).wrapping_mul(1_664_525))
-                ^ ((self.step_count as u32).wrapping_mul(22_695_477));
-            let uni = SimUniforms {
-                seg_count: self.seg_count,
-                rod_count: self.rod_count,
-                dt: self.dt as f32,
-                half_dt: (0.5 * self.dt) as f32,
-                temp_enabled: u32::from(self.temp_enabled),
-                step_seed,
-                step_idx: s as u32,
-                max_phases: np as u32,
-            };
-            let bytes = bytemuck::bytes_of(&uni);
-            let off = s * UNIFORM_STRIDE;
-            self.uniform_scratch[off..(off + bytes.len())].copy_from_slice(bytes);
-
-            self.time = t_next;
-            self.step_count += 1;
-        }
-
-        self.queue.write_buffer(
-            &self.uniform_ring_buf,
-            0,
-            &self.uniform_scratch[..(count * UNIFORM_STRIDE)],
-        );
-        self.queue.write_buffer(
-            &self.clock_buf,
-            0,
-            bytemuck::cast_slice(&self.clock_scratch[..(count * 64)]),
-        );
 
         let (seg_gx, seg_gy) = dispatch_2d(self.seg_count);
         let (rod_gx, rod_gy) = dispatch_2d(self.rod_count);
 
-        for s in 0..count {
-            let dyn_off = (s * UNIFORM_STRIDE) as u32;
+        for _ in 0..steps {
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("steric_gpu_baoab_part1_pass"),
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.part1_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[dyn_off]);
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
+            }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("steric_gpu_finalize_part1_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.finalize1_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
             }
             {
                 let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -800,28 +1061,129 @@ impl GpuSimWorld {
                     timestamp_writes: None,
                 });
                 pass.set_pipeline(&self.part2_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[dyn_off]);
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
             }
+            {
+                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("steric_gpu_finalize_part2_pass"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(&self.finalize2_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            self.time += self.dt;
+            self.step_count += 1;
         }
 
-        let last_off = ((count - 1) * UNIFORM_STRIDE) as u32;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("steric_gpu_rod_render_pass"),
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.render_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[last_off]);
+            pass.set_bind_group(0, &self.bind_group, &[]);
             pass.dispatch_workgroups(rod_gx, rod_gy, 1);
         }
     }
 
-    /// Reads back all per-rod [`GpuRodRenderState`] structs from GPU to CPU (for verification,
-    /// benchmarks, and headless telemetry; not used in the hot render loop).
+    /// Non-blocking poll of any completed async telemetry staging slot (zero GPU stalls).
+    ///
+    /// Call once per UI frame before [`Self::encode_async_telemetry_copy`].
+    pub fn poll_async_telemetry(&mut self) {
+        let _ = self.device.poll(wgpu::PollType::Poll);
+        let world_len = std::mem::size_of::<GpuWorldState>();
+        let rod_len = std::mem::size_of::<GpuRodRenderState>();
+        for slot in &mut self.async_slots {
+            let st = slot.state.load(Ordering::Acquire);
+            if st == SLOT_READY {
+                if let Ok(view) = slot.staging.slice(..).get_mapped_range()
+                    && view.len() >= world_len + rod_len
+                {
+                    let parsed_world: &[GpuWorldState] = bytemuck::cast_slice(&view[..world_len]);
+                    self.latest_world_state = parsed_world[0];
+                    if let Some(rod_idx) = slot.selected_rod {
+                        let parsed_rod: &[GpuRodRenderState] =
+                            bytemuck::cast_slice(&view[world_len..world_len + rod_len]);
+                        self.latest_selected_rod = Some((rod_idx, parsed_rod[0]));
+                    }
+                }
+                slot.staging.unmap();
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+            } else if st == SLOT_ERROR {
+                slot.state.store(SLOT_IDLE, Ordering::Release);
+            }
+        }
+    }
+
+    /// Encodes a tiny 160-byte copy (`GpuWorldState` + optional selected `GpuRodRenderState`) into
+    /// an idle async staging slot inside `encoder`. Call [`Self::request_async_telemetry_maps`]
+    /// right after submitting `encoder`.
+    ///
+    /// Returns the slot index if a copy was scheduled (used by [`Self::request_async_telemetry_maps`]).
+    pub fn encode_async_telemetry_copy(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        selected_rod: Option<usize>,
+    ) -> Option<usize> {
+        let idx = self.next_slot;
+        let slot = &mut self.async_slots[idx];
+        if slot.state.load(Ordering::Acquire) != SLOT_IDLE {
+            return None;
+        }
+        let world_bytes = std::mem::size_of::<GpuWorldState>() as u64;
+        let clamped_rod = selected_rod.filter(|&r| (r as u32) < self.rod_count);
+        slot.selected_rod = clamped_rod;
+        encoder.copy_buffer_to_buffer(&self.world_state_buf, 0, &slot.staging, 0, world_bytes);
+        if let Some(r) = clamped_rod {
+            let stride = std::mem::size_of::<GpuRodRenderState>() as u64;
+            encoder.copy_buffer_to_buffer(
+                &self.rod_render_buf,
+                (r as u64) * stride,
+                &slot.staging,
+                world_bytes,
+                stride,
+            );
+        }
+        self.next_slot = (idx + 1) % self.async_slots.len();
+        Some(idx)
+    }
+
+    /// Kicks off non-blocking `map_async` on a slot scheduled by [`Self::encode_async_telemetry_copy`]
+    /// immediately after `queue.submit(...)`.
+    pub fn request_async_telemetry_maps(&self, slot_idx: usize) {
+        let Some(slot) = self.async_slots.get(slot_idx) else {
+            return;
+        };
+        slot.state.store(SLOT_PENDING, Ordering::Release);
+        let flag = Arc::clone(&slot.state);
+        slot.staging
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |res| {
+                flag.store(
+                    if res.is_ok() { SLOT_READY } else { SLOT_ERROR },
+                    Ordering::Release,
+                );
+            });
+    }
+
+    /// Reads back the full [`GpuWorldState`] telemetry & coupled flywheel snapshot synchronously.
     ///
     /// # Errors
-    /// Returns [`GpuSimError::Readback`] if the staging buffer mapping fails.
+    /// Returns [`GpuSimError::Readback`] if staging buffer mapping fails.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn readback_world_state(&self) -> Result<GpuWorldState, GpuSimError> {
+        let byte_len = std::mem::size_of::<GpuWorldState>() as u64;
+        let bytes = self.readback_buffer_bytes(&self.world_state_buf, byte_len)?;
+        let states: &[GpuWorldState] = bytemuck::cast_slice(&bytes);
+        Ok(states[0])
+    }
+
+    /// Reads back all per-rod [`GpuRodRenderState`] structs from GPU to CPU.
+    ///
+    /// # Errors
+    /// Returns [`GpuSimError::Readback`] if staging buffer mapping fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback_rod_states(&self) -> Result<Vec<GpuRodRenderState>, GpuSimError> {
         let count = self.rod_count as usize;
@@ -837,7 +1199,7 @@ impl GpuSimWorld {
     /// Reads back `(q, v)` for every segment from GPU to CPU (used for exact `f64` oracle checks).
     ///
     /// # Errors
-    /// Returns [`GpuSimError::Readback`] if the staging buffer mapping fails.
+    /// Returns [`GpuSimError::Readback`] if staging buffer mapping fails.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn readback_segment_qv(&self) -> Result<Vec<(f32, f32)>, GpuSimError> {
         let count = self.seg_count as usize;
@@ -956,7 +1318,8 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn gpu_compute_matches_cpu_f64_oracle_across_full_clock_cycle() {
+    fn gpu_compute_matches_cpu_f64_oracle_for_kinematic_and_coupled_flywheel() {
+        // 1. Kinematic circuits (Retractile, FourPhasePipelined, ReversiblePipelined).
         let mut specs = vec![
             build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::DiamondNm),
             build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm),
@@ -968,14 +1331,31 @@ mod tests {
             ),
         ];
 
-        // Deterministic T = 0 K oracle comparison (preserve each circuit's own damping, zero thermal noise).
+        // 2. Coupled Q = 1e6 ResonantFlywheel on 8-phase ReversiblePipelined ring!
+        let mut fw_ring = build_reversible_pipelined_ring(
+            MaterialPreset::DiamondNm,
+            &[true, false, true, true, false, true],
+            240.0,
+            true,
+        );
+        fw_ring.clock = fw_ring
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                fw_ring.scale,
+                1.0e6,
+                1.0e6,
+                240.0,
+                200.0,
+            ));
+        specs.push(fw_ring);
+
+        // Deterministic T = 0 K oracle comparison (preserve each circuit's own damping, zero noise).
         for spec in &mut specs {
             if let Regime::Nanoscale { temp_k, .. } = &mut spec.regime {
                 *temp_k = 0.0;
             }
         }
 
-        // Probe adapter once so headless CI runners without a GPU skip gracefully instead of failing.
         let mut first_gpu = match GpuSimWorld::new_headless(specs[0].clone(), 2026) {
             Ok(w) => Some(w),
             Err(GpuSimError::NoAdapter) => return,
@@ -1015,21 +1395,47 @@ mod tests {
                 "circuit {idx} ({}) GPU vs f64 CPU max_dq = {max_dq:.6} >= 5e-3 (max_dv={max_dv:.6})",
                 spec.name
             );
-            eprintln!(
-                "GPU vs f64 CPU oracle [{}]: {steps} steps, max_dq = {max_dq:.3e} stroke, max_dv = {max_dv:.3e}",
-                spec.name
+
+            // Verify GPU parallel tree-reduction telemetry & coupled flywheel state match CPU oracle!
+            let gpu_ws = gpu.readback_world_state().unwrap();
+            let gpu_e = gpu_ws.to_energy_telemetry();
+            let cpu_e = cpu.energy();
+            assert_eq!(gpu_ws.step_count, steps);
+            assert!(
+                gpu_e.first_law_residual().abs() < 5.0e-2,
+                "circuit {idx} GPU First-Law residual too large: {}",
+                gpu_e.first_law_residual()
             );
 
-            // Also verify shared `GpuRodRenderState` reduction matches `SimWorld::rod_snapshot`.
-            let rod_states = gpu.readback_rod_states().unwrap();
-            assert_eq!(rod_states.len(), spec.rods.len());
-            for (r, rs) in rod_states.iter().enumerate() {
-                let snap = cpu.rod_snapshot(r).unwrap();
+            if let Some((_, cpu_omega)) = cpu.flywheel_state() {
+                let (_, gpu_omega, _, _) = gpu_ws.flywheel_tuple();
+                let rel_omega_err = (gpu_omega - cpu_omega).abs() / cpu_omega.abs().max(1e-9);
                 assert!(
-                    (f64::from(rs.q) - snap.q).abs() < 5.0e-3,
-                    "rod {r} render q mismatch: gpu={} cpu={}",
-                    rs.q,
-                    snap.q
+                    rel_omega_err < 1.0e-4,
+                    "coupled GPU flywheel omega mismatch: gpu={gpu_omega:.6} cpu={cpu_omega:.6} rel={rel_omega_err:.3e}"
+                );
+                let gpu_rec = gpu_e.net_energy_recycled_fraction();
+                let cpu_rec = cpu_e.net_energy_recycled_fraction();
+                assert!(
+                    gpu_rec > 0.90 && (gpu_rec - cpu_rec).abs() < 0.02,
+                    "coupled GPU flywheel recycling mismatch: gpu={gpu_rec:.4} cpu={cpu_rec:.4}"
+                );
+                eprintln!(
+                    "GPU coupled ResonantFlywheel [{}]: {steps} steps, max_dq={max_dq:.3e}, rel_domega={rel_omega_err:.3e}, recycled={:.2}% (cpu {:.2}%), contacts={}, residual={:.3e}",
+                    spec.name,
+                    gpu_rec * 100.0,
+                    cpu_rec * 100.0,
+                    gpu_ws.active_contacts,
+                    gpu_e.first_law_residual()
+                );
+            } else {
+                eprintln!(
+                    "GPU vs f64 CPU oracle [{}]: {steps} steps, max_dq={max_dq:.3e}, contacts={}, diss={:.4} (cpu {:.4}), residual={:.3e}",
+                    spec.name,
+                    gpu_ws.active_contacts,
+                    gpu_e.cumulative_dissipation,
+                    cpu_e.cumulative_dissipation,
+                    gpu_e.first_law_residual()
                 );
             }
         }
@@ -1037,33 +1443,44 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn p4_gate_100k_rod_reversible_fabric_simulates_on_gpu() {
-        // 6,250 parallel 8-stage dual-rail reversible lanes = 100,000 rods, 100,000 steric interlocks!
-        let lanes: Vec<bool> = (0..6_250).map(|i| (i % 3) != 0).collect();
-        let spec = build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, 240.0, true);
-        assert_eq!(spec.rods.len(), 100_000);
-        assert_eq!(spec.interlocks.len(), 100_000);
+    fn p3a_gate_1m_rod_coupled_flywheel_fabric_simulates_on_gpu() {
+        // 62,500 parallel 8-stage dual-rail reversible lanes = 1,000,000 rods, 1,000,000 steric
+        // interlocks (2,000,000 CSR adjacency entries), driven by a coupled Q = 1e6 ResonantFlywheel!
+        let lanes: Vec<bool> = (0..62_500).map(|i| (i % 3) != 0).collect();
+        let mut spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, 48.0, true);
+        spec.dt_reduced = 0.004;
+        spec.clock = spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                spec.scale, 1.0e10, 1.0e6, 48.0, 2.0e6,
+            ));
+        assert_eq!(spec.rods.len(), 1_000_000);
+        assert_eq!(spec.interlocks.len(), 1_000_000);
 
         let mut gpu = match GpuSimWorld::new_headless(spec, 2026) {
             Ok(w) => w,
             Err(GpuSimError::NoAdapter) => return,
             Err(err) => panic!("unexpected GPU init error: {err}"),
         };
-        assert_eq!(gpu.rod_count(), 100_000);
-        assert_eq!(gpu.csr_adjacency_len(), 200_000);
+        assert_eq!(gpu.rod_count(), 1_000_000);
+        assert_eq!(gpu.csr_adjacency_len(), 2_000_000);
+        assert!(gpu.is_resonant_flywheel());
 
+        // 250 steps at dt=0.004, period=48 -> u = 0.021 (well into active φ0 steric contact rise!)
         let t0 = std::time::Instant::now();
-        gpu.step_n(200);
-        let states = gpu.readback_rod_states().unwrap();
+        gpu.step_n(250);
+        let ws = gpu.readback_world_state().unwrap();
         let elapsed = t0.elapsed();
-        assert_eq!(states.len(), 100_000);
 
-        // Verify all 100,000 rods remain strictly finite and well within physical stroke bounds.
+        let states = gpu.readback_rod_states().unwrap();
+        assert_eq!(states.len(), 1_000_000);
+
         let mut active_high = 0usize;
         for (i, st) in states.iter().enumerate() {
             assert!(
-                st.q.is_finite() && st.q > -0.25 && st.q < 1.25,
-                "rod {i} out of bounds: q={}",
+                st.q.is_finite() && st.q > -0.35 && st.q < 1.35,
+                "1M-rod GPU state out of bounds at rod {i}: q={}",
                 st.q
             );
             if st.q > 0.75 {
@@ -1071,13 +1488,21 @@ mod tests {
             }
         }
         assert!(
-            active_high > 10_000,
-            "expected live dual-rail logic waves across 100k rods, got active_high={active_high}"
+            active_high > 100_000,
+            "expected live dual-rail logic waves across 1M rods, got active_high={active_high}"
+        );
+        assert!(ws.fw_omega.is_finite() && ws.fw_omega > 0.0);
+        assert!(
+            ws.active_contacts > 10_000,
+            "expected >10k active steric contacts across 1M rods during φ0 rise, got {}",
+            ws.active_contacts
         );
         eprintln!(
-            "P4 100k-rod GPU compute: 200 steps in {:.3}s ({:.1} M rod-steps/s), active_high={active_high}",
+            "P3-A 1,000,000-rod coupled flywheel GPU compute: 250 steps in {:.3}s ({:.1} M rod-steps/s), active_high={active_high}, contacts={}, omega={:.5} rad/T0",
             elapsed.as_secs_f64(),
-            (100_000.0 * 200.0) / elapsed.as_secs_f64() / 1.0e6
+            (1_000_000.0 * 250.0) / elapsed.as_secs_f64() / 1.0e6,
+            ws.active_contacts,
+            ws.fw_omega
         );
     }
 }

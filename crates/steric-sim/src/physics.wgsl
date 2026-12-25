@@ -1,21 +1,79 @@
-// WGSL BAOAB Langevin + zero-scatter CSR steric SDF compute physics for `steric-sim` (Phase 2 P4).
+// WGSL BAOAB Langevin + zero-scatter CSR steric SDF + coupled ResonantFlywheel + parallel
+// workgroup tree reductions for `steric-sim` (Phase 3 P3-A, 100k-1M+ rods).
 //
-// Designed for 100k-1M+ rod nanomechanical fabrics with zero CPU->GPU state upload per frame:
-// `update_rod_render_states` writes directly into the shared `RodGpuState` storage buffer read
-// by `steric-app`'s wgpu CAD vertex shader.
+// Zero CPU->GPU upload per frame: `update_rod_render_states` writes directly into the shared
+// `RodRenderState` storage buffer read by `steric-app`'s wgpu CAD vertex shader, while
+// `world_state` maintains live coupled flywheel dynamics and exact First-Law energy telemetry.
 
-struct SimUniforms {
+const PI: f32 = 3.141592653589793;
+const TAU: f32 = 6.283185307179586;
+const INV_TAU: f32 = 0.15915494309189535;
+const INV_TWO_POW_32: f32 = 2.3283064365386963e-10;
+const RAD_TO_U32_TICKS: f32 = 683565275.5764316; // 2^32 / TAU
+const WG_SIZE: u32 = 256u;
+const MAX_WG_X: u32 = 65535u;
+
+// Static simulation & flywheel constants (uploaded once per circuit load).
+struct SimParams {
     seg_count: u32,
     rod_count: u32,
+    num_workgroups: u32,
+    // 0 = Retractile, 1 = FourPhasePipelined, 2 = ReversiblePipelined
+    clock_topology: u32,
+    num_phases: u32,
+    // 0 = Kinematic, 1 = ResonantFlywheel
+    is_flywheel: u32,
+    temp_enabled: u32,
+    base_seed: u32,
     dt: f32,
     half_dt: f32,
-    temp_enabled: u32,
-    step_seed: u32,
-    step_idx: u32,
-    max_phases: u32,
+    inv_period: f32,
+    // Exact f64-precomputed kinematic phase advance in 2^-32 cycle ticks per step.
+    du_ticks: f32,
+    fw_inertia_red: f32,
+    fw_inv_inertia: f32,
+    fw_c_damp: f32,
+    fw_kp: f32,
+    fw_target_omega: f32,
+    fw_torque_limit: f32,
+    _pad0: f32,
+    _pad1: f32,
 }
 
-// 64 bytes per segment (static after circuit load)
+// GPU-resident dynamic world, flywheel, and First-Law energy telemetry (104->112 bytes).
+struct GpuWorldState {
+    time_red: f32,
+    cycle_u: f32,
+    fw_theta: f32,
+    fw_omega: f32,
+    fw_tau_cons: f32,
+    fw_omega_min: f32,
+    fw_omega_max: f32,
+    fw_kinetic: f32,
+    kinetic: f32,
+    u_axial: f32,
+    u_detent: f32,
+    u_stop: f32,
+    u_clock: f32,
+    u_steric: f32,
+    cum_clock_work: f32,
+    cum_dissipation: f32,
+    fw_bearing_loss: f32,
+    ext_drive_work: f32,
+    fw_energy_injected: f32,
+    fw_energy_returned: f32,
+    initial_mechanical: f32,
+    active_contacts: u32,
+    step_count: u32,
+    // 32-bit fixed-point phase in [0, 1) + sub-tick fractional error = 56-bit fast-math-proof phase!
+    phase_u32: u32,
+    sub_tick_err: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+// 64 bytes per segment (static after circuit load).
 struct SegParams {
     inv_mass: f32,
     mass: f32,
@@ -35,7 +93,7 @@ struct SegParams {
     csr_count: u32,
 }
 
-// 32 bytes per segment (dynamic state updated in-place on GPU)
+// 32 bytes per segment (dynamic state updated in-place on GPU).
 struct SegState {
     q: f32,
     v: f32,
@@ -47,7 +105,7 @@ struct SegState {
     _pad1: u32,
 }
 
-// 32 bytes per CSR interlock entry (zero-scatter per-segment adjacency)
+// 32 bytes per CSR interlock entry (zero-scatter per-segment adjacency).
 struct CsrInterlock {
     other_seg: u32,
     is_rod_a: u32,
@@ -59,9 +117,9 @@ struct CsrInterlock {
     b_hi: f32,
 }
 
-// 16 bytes per CSR-sorted clock/input drive entry
+// 16 bytes per CSR-sorted clock/input drive entry.
 struct SegDrive {
-    // bits 0..15: phase (0..63), bits 16..19: channel (0=Main,1=Push,2=Reset,3=DetentGate),
+    // bits 0..15: phase, bits 16..19: channel (0=Main,1=Push,2=Reset,3=DetentGate),
     // bits 20..23: kind (0=Bidirectional,1=PushForward,2=ResetBackward,3=ConstantTarget)
     flags: u32,
     const_goal: f32,
@@ -69,7 +127,7 @@ struct SegDrive {
     _pad: f32,
 }
 
-// 32 bytes per rod (static metadata for render-state reduction)
+// 32 bytes per rod (static metadata for render-state reduction).
 struct RodMeta {
     seg_start: u32,
     seg_count: u32,
@@ -81,7 +139,7 @@ struct RodMeta {
     _pad: f32,
 }
 
-// 32 bytes per rod: exact binary ABI shared with `steric-app/src/shaders.wgsl` (`RodGpuState`)
+// 32 bytes per rod: exact binary ABI shared with `steric-app/src/shaders.wgsl` (`RodGpuState`).
 struct RodRenderState {
     q: f32,
     steric_force: f32,
@@ -93,8 +151,17 @@ struct RodRenderState {
     angle_sweep: f32,
 }
 
+// 32 bytes per workgroup for deterministic 2-level tree reductions.
+struct WorkgroupPartial {
+    // Part 1 uses: a.x = sum_dq_step, a.y = sum_dw_clk
+    // Part 2 uses: a = (tau_load, kinetic, u_axial, u_detent)
+    //              b = (u_stop, u_clock, u_steric, active_contacts_f32)
+    a: vec4<f32>,
+    b: vec4<f32>,
+}
+
 @group(0) @binding(0)
-var<uniform> sim_u: SimUniforms;
+var<uniform> sim_p: SimParams;
 
 @group(0) @binding(1)
 var<storage, read> seg_params: array<SegParams>;
@@ -108,9 +175,8 @@ var<storage, read> csr_interlocks: array<CsrInterlock>;
 @group(0) @binding(4)
 var<storage, read> seg_drives: array<SegDrive>;
 
-// Clock waveform lookup table: `clock_vals[step_idx * 64u + phase]` holds `vec4(Main, Push, Reset, DetentGate)`.
 @group(0) @binding(5)
-var<storage, read> clock_vals: array<vec4<f32>>;
+var<storage, read_write> world_state: GpuWorldState;
 
 @group(0) @binding(6)
 var<storage, read> rod_meta: array<RodMeta>;
@@ -118,42 +184,153 @@ var<storage, read> rod_meta: array<RodMeta>;
 @group(0) @binding(7)
 var<storage, read_write> rod_render: array<RodRenderState>;
 
-// Deterministic PCG32 hash for per-segment Langevin thermal noise.
+@group(0) @binding(8)
+var<storage, read_write> wg_partials: array<WorkgroupPartial>;
+
+var<workgroup> sh_a: array<vec4<f32>, 256>;
+var<workgroup> sh_b: array<vec4<f32>, 256>;
+
 fn pcg_next(state_val: u32) -> u32 {
     let next_s = state_val * 747796405u + 2891336453u;
     let word = ((next_s >> ((next_s >> 28u) + 4u)) ^ next_s) * 277803737u;
     return (word >> 22u) ^ word;
 }
 
-fn sample_normal_pair(seed_in: u32) -> vec2<f32> {
+fn sample_normal(seed_in: u32) -> f32 {
     let r1 = pcg_next(seed_in);
     let r2 = pcg_next(r1);
     let u1 = max((f32(r1) + 0.5) * 2.3283064365e-10, 1.0e-7);
     let u2 = (f32(r2) + 0.5) * 2.3283064365e-10;
-    let radius = sqrt(-2.0 * log(u1));
-    let theta = 6.28318530718 * u2;
-    return vec2<f32>(radius * cos(theta), f32(r2));
+    return sqrt(-2.0 * log(u1)) * cos(TAU * u2);
 }
 
-fn read_clock(phase: u32, channel: u32) -> f32 {
-    let row = clock_vals[sim_u.step_idx * 64u + min(phase, 63u)];
-    switch channel {
-        case 0u: { return row.x; }
-        case 1u: { return row.y; }
-        case 2u: { return row.z; }
-        default: { return row.w; }
+fn wrap_unit(x: f32) -> f32 {
+    let f = x - floor(x);
+    return select(f, 0.0, f >= 1.0);
+}
+
+fn wrap_tau(x: f32) -> f32 {
+    let f = x - TAU * floor(x * INV_TAU);
+    return select(f, 0.0, f >= TAU);
+}
+
+// Smooth C^1 raised-cosine trapezoid returning `vec2(val, dval/dx)`.
+fn raised_cosine_trapezoid(
+    x: f32,
+    rise_start: f32,
+    rise_end: f32,
+    fall_start: f32,
+    fall_end: f32,
+) -> vec2<f32> {
+    if x <= rise_start || x >= fall_end || rise_end > fall_start {
+        return vec2<f32>(0.0, 0.0);
+    }
+    if x < rise_end {
+        let w = rise_end - rise_start;
+        let s = (x - rise_start) / w;
+        return vec2<f32>(0.5 * (1.0 - cos(PI * s)), 0.5 * PI * sin(PI * s) / w);
+    }
+    if x <= fall_start {
+        return vec2<f32>(1.0, 0.0);
+    }
+    let w = fall_end - fall_start;
+    let s = (x - fall_start) / w;
+    return vec2<f32>(0.5 * (1.0 + cos(PI * s)), -0.5 * PI * sin(PI * s) / w);
+}
+
+// Smooth C^1 raised-cosine pulse returning `vec2(val, dval/ds)` on `s in [0, 1]`.
+fn raised_cosine_pulse(s: f32) -> vec2<f32> {
+    if s < 0.0 || s > 1.0 {
+        return vec2<f32>(0.0, 0.0);
+    }
+    return vec2<f32>(0.5 * (1.0 - cos(TAU * s)), PI * sin(TAU * s));
+}
+
+// Exact mirror of `clock.rs::ClockSchedule::value_and_deriv_at_cycle_fraction`, returning
+// `vec2(c(u), dc/dtheta)` where `dc/dtheta = (dc/du) / TAU`.
+fn eval_clock_val_dtheta(phase: u32, channel: u32, u_in: f32) -> vec2<f32> {
+    let u = wrap_unit(u_in);
+    if sim_p.clock_topology == 0u {
+        // Retractile { num_phases }
+        let n = max(sim_p.num_phases, 1u);
+        let p = min(phase, n - 1u);
+        let total_slots = f32(2u * n + 2u);
+        let s = u * total_slots;
+        let rise_start = f32(p);
+        let rise_end = rise_start + 1.0;
+        let fall_start = f32(2u * n - p);
+        let fall_end = fall_start + 1.0;
+        var res = vec2<f32>(0.0, 0.0);
+        if channel <= 1u {
+            res = raised_cosine_trapezoid(s, rise_start, rise_end, fall_start, fall_end);
+        } else if channel == 2u {
+            if s >= fall_start && s <= fall_end {
+                let inv_w = 1.0 / (fall_end - fall_start);
+                let pr = raised_cosine_pulse((s - fall_start) * inv_w);
+                res = vec2<f32>(pr.x, pr.y * inv_w);
+            }
+        } else {
+            res = raised_cosine_trapezoid(
+                s,
+                rise_end + 0.08,
+                rise_end + 0.28,
+                fall_start - 0.28,
+                fall_start - 0.08,
+            );
+        }
+        return vec2<f32>(res.x, res.y * total_slots * INV_TAU);
+    } else if sim_p.clock_topology == 1u {
+        // FourPhasePipelined
+        let p = phase % 4u;
+        let u_local = wrap_unit(u - 0.25 * f32(p));
+        var res = vec2<f32>(0.0, 0.0);
+        if channel == 1u {
+            if u_local >= 0.0 && u_local < 0.24 {
+                let inv_w = 1.0 / 0.24;
+                let pr = raised_cosine_pulse(u_local * inv_w);
+                res = vec2<f32>(pr.x, pr.y * inv_w);
+            }
+        } else if channel == 2u {
+            if u_local >= 0.52 && u_local < 0.76 {
+                let inv_w = 1.0 / 0.24;
+                let pr = raised_cosine_pulse((u_local - 0.52) * inv_w);
+                res = vec2<f32>(pr.x, pr.y * inv_w);
+            }
+        } else if channel == 0u {
+            res = raised_cosine_trapezoid(u_local, 0.0, 0.18, 0.50, 0.68);
+        } else {
+            res = raised_cosine_trapezoid(u_local, 0.24, 0.28, 0.46, 0.50);
+        }
+        return vec2<f32>(res.x, res.y * INV_TAU);
+    } else {
+        // ReversiblePipelined (8-phase SCRL)
+        let p = phase % 8u;
+        let u_local = wrap_unit(u - 0.125 * f32(p));
+        var res = vec2<f32>(0.0, 0.0);
+        if channel <= 1u {
+            res = raised_cosine_trapezoid(u_local, 0.0, 0.125, 0.375, 0.500);
+        } else if channel == 2u {
+            if u_local >= 0.375 && u_local <= 0.500 {
+                let inv_w = 1.0 / 0.125;
+                let pr = raised_cosine_pulse((u_local - 0.375) * inv_w);
+                res = vec2<f32>(pr.x, pr.y * inv_w);
+            }
+        } else {
+            res = raised_cosine_trapezoid(u_local, 0.140, 0.180, 0.320, 0.360);
+        }
+        return vec2<f32>(res.x, res.y * INV_TAU);
     }
 }
 
 // Exact C^1-smooth 2D rounded-rectangle steric SDF matching `steric.rs::eval_steric_box`.
-// Returns `vec2(force_on_this_seg, force_magnitude)`.
-fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec2<f32> {
+// Returns `vec3(force_on_this_seg, force_magnitude, energy_full_pair)`.
+fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec3<f32> {
     let c_a = 0.5 * (il.a_lo + il.a_hi);
     let c_b = 0.5 * (il.b_lo + il.b_hi);
     let h_a = 0.5 * abs(il.a_hi - il.a_lo);
     let h_b = 0.5 * abs(il.b_hi - il.b_lo);
     if h_a <= 0.0 || h_b <= 0.0 || il.stiffness <= 0.0 {
-        return vec2<f32>(0.0, 0.0);
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
 
     let r = clamp(il.bevel_radius, 0.0, min(h_a, h_b) * 0.99);
@@ -191,140 +368,398 @@ fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec2<f32> {
     }
 
     if sdf >= 0.0 {
-        return vec2<f32>(0.0, 0.0);
+        return vec3<f32>(0.0, 0.0, 0.0);
     }
 
-    let f_mag = il.stiffness * (-sdf);
+    let pen = -sdf;
+    let f_mag = il.stiffness * pen;
+    let energy = 0.5 * il.stiffness * pen * pen;
     let f_self = select(f_mag * ny, f_mag * nx, il.is_rod_a != 0u);
-    return vec2<f32>(f_self, f_mag);
+    return vec3<f32>(f_self, f_mag, energy);
 }
 
-// Pass 1: B (half-kick) -> A1 (half-drift) -> O (exact OU thermostat) -> A2 (half-drift).
-@compute @workgroup_size(256, 1, 1)
-fn step_baoab_part1(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x + gid.y * 16776960u; // 65535 * 256
-    if idx >= sim_u.seg_count {
-        return;
-    }
-    let p = seg_params[idx];
-    var st = seg_states[idx];
-
-    // 1. Half kick B + first half drift A1.
-    var v = st.v + sim_u.half_dt * st.f_cons * p.inv_mass;
-    var q = st.q + sim_u.half_dt * v;
-
-    // 2. Exact Ornstein-Uhlenbeck midpoint O-step.
-    let v_old = v;
-    if p.ou_c < 0.9999999 {
-        if sim_u.temp_enabled != 0u && p.ou_sigma > 0.0 {
-            let next_seed = pcg_next(st.rng_state ^ sim_u.step_seed ^ (idx * 1664525u + 1013904223u));
-            let nrm = sample_normal_pair(next_seed);
-            v = p.ou_c * v_old + p.ou_sigma * nrm.x;
-            st.rng_state = next_seed;
-        } else {
-            v = p.ou_c * v_old;
-        }
-    }
-    st.diss_step = 0.5 * p.mass * (v_old * v_old - v * v);
-
-    // 3. Second half drift A2.
-    q = q + sim_u.half_dt * v;
-
-    st.q = q;
-    st.v = v;
-    seg_states[idx] = st;
+fn workgroup_linear_id(wg_id: vec3<u32>) -> u32 {
+    return wg_id.x + wg_id.y * MAX_WG_X;
 }
 
-// Pass 2: Zero-scatter force gather (axial + detent + travel stops + CSR drives + CSR steric SDF)
-// followed by second half kick B.
+// Pass 1: B (half-kick) -> A1 (half-drift) -> O (exact OU thermostat) -> Kinematic clock work -> A2
+// plus workgroup tree reduction of `(dq_step, dw_clk)`.
 @compute @workgroup_size(256, 1, 1)
-fn step_baoab_part2(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x + gid.y * 16776960u;
-    if idx >= sim_u.seg_count {
-        return;
-    }
-    let p = seg_params[idx];
-    var st = seg_states[idx];
-    let qi = st.q;
-    var f_total = 0.0;
-    var max_steric = 0.0;
+fn step_baoab_part1(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let idx = gid.x + gid.y * (MAX_WG_X * WG_SIZE);
+    var dq_step = 0.0;
+    var dw_clk = 0.0;
 
-    // 1. Bistable / adiabatically modulated detent potential `U = 16 * E_eff * q^2 * (1-q)^2`.
-    if p.detent_barrier > 0.0 {
-        var g_scale = 1.0;
-        if p.detent_gate_phase != 0xffffffffu {
-            g_scale = read_clock(p.detent_gate_phase, 3u);
+    if idx < sim_p.seg_count {
+        let p = seg_params[idx];
+        var st = seg_states[idx];
+
+        // 1. Half kick B + first half drift A1 -> midpoint `q_mid`.
+        var v = st.v + sim_p.half_dt * st.f_cons * p.inv_mass;
+        let q_mid = st.q + sim_p.half_dt * v;
+
+        // 2. Exact Ornstein-Uhlenbeck midpoint O-step.
+        let v_old = v;
+        if p.ou_c < 0.9999999 {
+            if sim_p.temp_enabled != 0u && p.ou_sigma > 0.0 {
+                let step_mix = world_state.step_count * 22695477u + sim_p.base_seed * 1664525u;
+                let next_seed = pcg_next(st.rng_state ^ step_mix ^ (idx * 1664525u + 1013904223u));
+                v = p.ou_c * v_old + p.ou_sigma * sample_normal(next_seed);
+                st.rng_state = next_seed;
+            } else {
+                v = p.ou_c * v_old;
+            }
         }
-        let eff_detent = p.detent_barrier * g_scale;
-        if eff_detent > 0.0 && qi >= -0.15 && qi <= 1.15 {
-            f_total += -32.0 * eff_detent * qi * (1.0 - qi) * (1.0 - 2.0 * qi);
+        dq_step = 0.5 * p.mass * (v_old * v_old - v * v);
+        st.diss_step = dq_step;
+
+        // 3. In Kinematic mode, accumulate exact midpoint symplectic clock & detent-gate work.
+        if sim_p.is_flywheel == 0u {
+            let u_prev = world_state.cycle_u;
+            let u_next = wrap_unit(u_prev + sim_p.dt * sim_p.inv_period);
+            let d_end = p.drive_offset + p.drive_count;
+            for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
+                let drv = seg_drives[d_i];
+                let kind = (drv.flags >> 20u) & 15u;
+                if kind == 3u {
+                    continue;
+                }
+                let phase = drv.flags & 0xffffu;
+                let channel = (drv.flags >> 16u) & 15u;
+                let c0 = eval_clock_val_dtheta(phase, channel, u_prev).x;
+                let c1 = eval_clock_val_dtheta(phase, channel, u_next).x;
+                if c0 == c1 {
+                    continue;
+                }
+                if kind == 0u {
+                    let d0 = q_mid - c0;
+                    let d1 = q_mid - c1;
+                    dw_clk += 0.5 * drv.stiffness * (d1 * d1 - d0 * d0);
+                } else if kind == 1u {
+                    let s0 = max(c0 - q_mid, 0.0);
+                    let s1 = max(c1 - q_mid, 0.0);
+                    dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+                } else if kind == 2u {
+                    let s0 = max(q_mid - (1.0 - c0), 0.0);
+                    let s1 = max(q_mid - (1.0 - c1), 0.0);
+                    dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+                }
+            }
+            if p.detent_barrier > 0.0 && p.detent_gate_phase != 0xffffffffu {
+                let g0 = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_prev).x;
+                let g1 = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_next).x;
+                let dg = g1 - g0;
+                if dg != 0.0 {
+                    let qc = clamp(q_mid, -0.15, 1.15);
+                    let om = 1.0 - qc;
+                    dw_clk += dg * 16.0 * p.detent_barrier * qc * qc * om * om;
+                }
+            }
+        }
+
+        // 4. Second half drift A2.
+        st.q = q_mid + sim_p.half_dt * v;
+        st.v = v;
+        seg_states[idx] = st;
+    }
+
+    sh_a[lid.x] = vec4<f32>(dq_step, dw_clk, 0.0, 0.0);
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if lid.x < stride {
+            sh_a[lid.x] += sh_a[lid.x + stride];
+        }
+        workgroupBarrier();
+    }
+    if lid.x == 0u {
+        let wid = workgroup_linear_id(wg_id);
+        if wid < sim_p.num_workgroups {
+            wg_partials[wid].a = sh_a[0];
         }
     }
+}
 
-    // 2. Travel hard stops.
-    if qi < p.travel_min {
-        f_total += p.stop_k * (p.travel_min - qi);
-    } else if qi > p.travel_max {
-        f_total -= p.stop_k * (qi - p.travel_max);
+// Pass 1b (single workgroup): reduce `(dq_step, dw_clk)` across workgroups and advance
+// kinematic clock OR coupled ResonantFlywheel `(theta, omega)` through B1 -> A1 -> O -> A2.
+@compute @workgroup_size(256, 1, 1)
+fn finalize_part1(@builtin(local_invocation_id) lid: vec3<u32>) {
+    var acc = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var i = lid.x; i < sim_p.num_workgroups; i = i + WG_SIZE) {
+        acc += wg_partials[i].a;
     }
+    sh_a[lid.x] = acc;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if lid.x < stride {
+            sh_a[lid.x] += sh_a[lid.x + stride];
+        }
+        workgroupBarrier();
+    }
+    if lid.x == 0u {
+        let sum_dq = sh_a[0].x;
+        let sum_dw = sh_a[0].y;
+        world_state.cum_dissipation += sum_dq;
+        world_state.time_red += sim_p.dt;
 
-    // 3. Axial elastic springs to neighboring segments on the same rod.
-    if p.axial_k_prev > 0.0 && idx > 0u {
-        let q_prev = seg_states[idx - 1u].q;
-        f_total -= p.axial_k_prev * (qi - q_prev);
-    }
-    if p.axial_k_next > 0.0 && (idx + 1u) < sim_u.seg_count {
-        let q_next = seg_states[idx + 1u].q;
-        f_total += p.axial_k_next * (q_next - qi);
-    }
-
-    // 4. Compliant clock and input drives (CSR slice per segment).
-    let d_end = p.drive_offset + p.drive_count;
-    for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
-        let drv = seg_drives[d_i];
-        let phase = drv.flags & 0xffffu;
-        let channel = (drv.flags >> 16u) & 15u;
-        let kind = (drv.flags >> 20u) & 15u;
-        if kind == 0u {
-            let c = read_clock(phase, channel);
-            f_total -= drv.stiffness * (qi - c);
-        } else if kind == 1u {
-            let c = read_clock(phase, channel);
-            let s = max(c - qi, 0.0);
-            f_total += drv.stiffness * s;
-        } else if kind == 2u {
-            let c = read_clock(phase, channel);
-            let s = max(qi - (1.0 - c), 0.0);
-            f_total -= drv.stiffness * s;
+        if sim_p.is_flywheel == 0u {
+            world_state.cum_clock_work += sum_dw;
+            // Exact 32-bit fixed-point + sub-tick residual phase advance (fast-math-proof 56-bit accuracy).
+            let total_ticks = sim_p.du_ticks + world_state.sub_tick_err;
+            let i_ticks = i32(round(total_ticks));
+            world_state.sub_tick_err = total_ticks - f32(i_ticks);
+            world_state.phase_u32 = world_state.phase_u32 + bitcast<u32>(i_ticks);
+            world_state.cycle_u = f32(world_state.phase_u32) * INV_TWO_POW_32;
+            world_state.fw_theta = world_state.cycle_u * TAU;
         } else {
-            f_total -= drv.stiffness * (qi - drv.const_goal);
+            // Coupled flywheel B1 + A1 + bearing Q-damping + replenishment drive + A2.
+            let w_half = world_state.fw_omega + sim_p.half_dt * world_state.fw_tau_cons * sim_p.fw_inv_inertia;
+            let w_damped = w_half * sim_p.fw_c_damp;
+            let dq_bearing = 0.5 * sim_p.fw_inertia_red * (w_half * w_half - w_damped * w_damped);
+
+            let tau_drv = clamp(
+                sim_p.fw_kp * (sim_p.fw_target_omega - w_damped),
+                -sim_p.fw_torque_limit,
+                sim_p.fw_torque_limit,
+            );
+            let w_new = w_damped + sim_p.dt * tau_drv * sim_p.fw_inv_inertia;
+            let dw_ext = 0.5 * sim_p.fw_inertia_red * (w_new * w_new - w_damped * w_damped);
+
+            // Fast-math-proof fixed-point phase advance (`dtheta = half_dt * (w_half + w_new)`).
+            let dtheta = sim_p.half_dt * (w_half + w_new);
+            let total_ticks = dtheta * RAD_TO_U32_TICKS + world_state.sub_tick_err;
+            let i_ticks = i32(round(total_ticks));
+            world_state.sub_tick_err = total_ticks - f32(i_ticks);
+            world_state.phase_u32 = world_state.phase_u32 + bitcast<u32>(i_ticks);
+            world_state.cycle_u = f32(world_state.phase_u32) * INV_TWO_POW_32;
+            world_state.fw_theta = world_state.cycle_u * TAU;
+            world_state.fw_omega = w_new;
+            world_state.fw_bearing_loss += dq_bearing;
+            world_state.ext_drive_work += dw_ext;
         }
     }
+}
 
-    // 5. Zero-scatter CSR 2-body steric interlock force gather.
-    let c_end = p.csr_offset + p.csr_count;
-    for (var c_i = p.csr_offset; c_i < c_end; c_i = c_i + 1u) {
-        let il = csr_interlocks[c_i];
-        let q_other = seg_states[il.other_seg].q;
-        let q_a = select(q_other, qi, il.is_rod_a != 0u);
-        let q_b = select(qi, q_other, il.is_rod_a != 0u);
-        let res = eval_steric_force(q_a, q_b, il);
-        f_total += res.x;
-        max_steric = max(max_steric, res.y);
+// Pass 2: Zero-scatter conservative force gather (axial + detent + travel stops + CSR drives +
+// CSR steric SDF), second half kick B, and workgroup tree reduction of `(tau_load, K, U_*, contacts)`.
+@compute @workgroup_size(256, 1, 1)
+fn step_baoab_part2(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+) {
+    let idx = gid.x + gid.y * (MAX_WG_X * WG_SIZE);
+    var tau_load = 0.0;
+    var kinetic = 0.0;
+    var u_axial = 0.0;
+    var u_detent = 0.0;
+    var u_stop = 0.0;
+    var u_clock = 0.0;
+    var u_steric = 0.0;
+    var contacts_f = 0.0;
+
+    if idx < sim_p.seg_count {
+        let p = seg_params[idx];
+        var st = seg_states[idx];
+        let qi = st.q;
+        let u_now = world_state.cycle_u;
+        let want_torque = sim_p.is_flywheel != 0u;
+
+        var f_total = 0.0;
+        var max_steric = 0.0;
+
+        // 1. Bistable / adiabatically modulated detent potential.
+        if p.detent_barrier > 0.0 {
+            var g_scale = 1.0;
+            var dg_dtheta = 0.0;
+            if p.detent_gate_phase != 0xffffffffu {
+                let gd = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_now);
+                g_scale = gd.x;
+                dg_dtheta = gd.y;
+            }
+            let eff_detent = p.detent_barrier * g_scale;
+            let det_dtheta = p.detent_barrier * dg_dtheta;
+            if eff_detent > 0.0 || det_dtheta != 0.0 {
+                let qc = clamp(qi, -0.15, 1.15);
+                let om = 1.0 - qc;
+                let base = 16.0 * qc * qc * om * om;
+                u_detent += eff_detent * base;
+                if want_torque && det_dtheta != 0.0 {
+                    tau_load -= det_dtheta * base;
+                }
+                if eff_detent > 0.0 && qi >= -0.15 && qi <= 1.15 {
+                    f_total += -32.0 * eff_detent * qi * (1.0 - qi) * (1.0 - 2.0 * qi);
+                }
+            }
+        }
+
+        // 2. Travel hard stops.
+        if qi < p.travel_min {
+            let pen = p.travel_min - qi;
+            u_stop += 0.5 * p.stop_k * pen * pen;
+            f_total += p.stop_k * pen;
+        } else if qi > p.travel_max {
+            let pen = qi - p.travel_max;
+            u_stop += 0.5 * p.stop_k * pen * pen;
+            f_total -= p.stop_k * pen;
+        }
+
+        // 3. Axial elastic springs (only `next` accumulates `u_axial` -> zero double-counting).
+        if p.axial_k_prev > 0.0 && idx > 0u {
+            let q_prev = seg_states[idx - 1u].q;
+            f_total -= p.axial_k_prev * (qi - q_prev);
+        }
+        if p.axial_k_next > 0.0 && (idx + 1u) < sim_p.seg_count {
+            let dq = seg_states[idx + 1u].q - qi;
+            u_axial += 0.5 * p.axial_k_next * dq * dq;
+            f_total += p.axial_k_next * dq;
+        }
+
+        // 4. Compliant clock & input drives + analytic flywheel reaction torque `-dU_clk/dtheta`.
+        let d_end = p.drive_offset + p.drive_count;
+        for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
+            let drv = seg_drives[d_i];
+            let phase = drv.flags & 0xffffu;
+            let channel = (drv.flags >> 16u) & 15u;
+            let kind = (drv.flags >> 20u) & 15u;
+            if kind == 0u {
+                let cd = eval_clock_val_dtheta(phase, channel, u_now);
+                let diff = qi - cd.x;
+                u_clock += 0.5 * drv.stiffness * diff * diff;
+                f_total -= drv.stiffness * diff;
+                if want_torque {
+                    tau_load += drv.stiffness * diff * cd.y;
+                }
+            } else if kind == 1u {
+                let cd = eval_clock_val_dtheta(phase, channel, u_now);
+                let s = max(cd.x - qi, 0.0);
+                if s > 0.0 {
+                    u_clock += 0.5 * drv.stiffness * s * s;
+                    f_total += drv.stiffness * s;
+                    if want_torque {
+                        tau_load -= drv.stiffness * s * cd.y;
+                    }
+                }
+            } else if kind == 2u {
+                let cd = eval_clock_val_dtheta(phase, channel, u_now);
+                let s = max(qi - (1.0 - cd.x), 0.0);
+                if s > 0.0 {
+                    u_clock += 0.5 * drv.stiffness * s * s;
+                    f_total -= drv.stiffness * s;
+                    if want_torque {
+                        tau_load -= drv.stiffness * s * cd.y;
+                    }
+                }
+            } else {
+                let diff = qi - drv.const_goal;
+                u_clock += 0.5 * drv.stiffness * diff * diff;
+                f_total -= drv.stiffness * diff;
+            }
+        }
+
+        // 5. Zero-scatter CSR 2-body steric interlock force & energy gather.
+        let c_end = p.csr_offset + p.csr_count;
+        for (var c_i = p.csr_offset; c_i < c_end; c_i = c_i + 1u) {
+            let il = csr_interlocks[c_i];
+            let q_other = seg_states[il.other_seg].q;
+            let q_a = select(q_other, qi, il.is_rod_a != 0u);
+            let q_b = select(qi, q_other, il.is_rod_a != 0u);
+            let res = eval_steric_force(q_a, q_b, il);
+            f_total += res.x;
+            max_steric = max(max_steric, res.y);
+            // Each interlock appears twice in CSR (rod_a and rod_b): count 0.5 energy per side
+            // and 1 active contact only on the `is_rod_a` side.
+            u_steric += 0.5 * res.z;
+            if il.is_rod_a != 0u && res.y > 0.0 {
+                contacts_f += 1.0;
+            }
+        }
+
+        // 6. Second half kick B + kinetic energy.
+        st.f_cons = f_total;
+        st.steric_force = max_steric;
+        let v_next = st.v + sim_p.half_dt * f_total * p.inv_mass;
+        st.v = v_next;
+        seg_states[idx] = st;
+        kinetic = 0.5 * p.mass * v_next * v_next;
     }
 
-    // 6. Second half kick B.
-    st.f_cons = f_total;
-    st.steric_force = max_steric;
-    st.v = st.v + sim_u.half_dt * f_total * p.inv_mass;
-    seg_states[idx] = st;
+    sh_a[lid.x] = vec4<f32>(tau_load, kinetic, u_axial, u_detent);
+    sh_b[lid.x] = vec4<f32>(u_stop, u_clock, u_steric, contacts_f);
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if lid.x < stride {
+            sh_a[lid.x] += sh_a[lid.x + stride];
+            sh_b[lid.x] += sh_b[lid.x + stride];
+        }
+        workgroupBarrier();
+    }
+    if lid.x == 0u {
+        let wid = workgroup_linear_id(wg_id);
+        if wid < sim_p.num_workgroups {
+            wg_partials[wid].a = sh_a[0];
+            wg_partials[wid].b = sh_b[0];
+        }
+    }
+}
+
+// Pass 2b (single workgroup): reduce `(tau_load, K, U_*, contacts)` across workgroups,
+// complete coupled ResonantFlywheel second half kick B2, and update live telemetry.
+@compute @workgroup_size(256, 1, 1)
+fn finalize_part2(@builtin(local_invocation_id) lid: vec3<u32>) {
+    var acc_a = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    var acc_b = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    for (var i = lid.x; i < sim_p.num_workgroups; i = i + WG_SIZE) {
+        acc_a += wg_partials[i].a;
+        acc_b += wg_partials[i].b;
+    }
+    sh_a[lid.x] = acc_a;
+    sh_b[lid.x] = acc_b;
+    workgroupBarrier();
+    for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+        if lid.x < stride {
+            sh_a[lid.x] += sh_a[lid.x + stride];
+            sh_b[lid.x] += sh_b[lid.x + stride];
+        }
+        workgroupBarrier();
+    }
+    if lid.x == 0u {
+        let sum_tau = sh_a[0].x;
+        world_state.kinetic = sh_a[0].y;
+        world_state.u_axial = sh_a[0].z;
+        world_state.u_detent = sh_a[0].w;
+        world_state.u_stop = sh_b[0].x;
+        world_state.u_clock = sh_b[0].y;
+        world_state.u_steric = sh_b[0].z;
+        world_state.active_contacts = u32(round(sh_b[0].w));
+        world_state.step_count += 1u;
+
+        if sim_p.is_flywheel != 0u {
+            let tau_prev = world_state.fw_tau_cons;
+            let de_exchange = -0.5 * (tau_prev + sum_tau) * world_state.fw_omega * sim_p.dt;
+            if de_exchange > 0.0 {
+                world_state.fw_energy_injected += de_exchange;
+            } else {
+                world_state.fw_energy_returned += -de_exchange;
+            }
+            let w_final = world_state.fw_omega + sim_p.half_dt * sum_tau * sim_p.fw_inv_inertia;
+            world_state.fw_omega = w_final;
+            world_state.fw_tau_cons = sum_tau;
+            world_state.fw_omega_min = min(world_state.fw_omega_min, w_final);
+            world_state.fw_omega_max = max(world_state.fw_omega_max, w_final);
+            world_state.fw_kinetic = 0.5 * sim_p.fw_inertia_red * w_final * w_final;
+        }
+    }
 }
 
 // Pass 3 (once per render frame): reduce segment states into shared `RodRenderState` buffer.
 @compute @workgroup_size(256, 1, 1)
 fn update_rod_render_states(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let rod_i = gid.x + gid.y * 16776960u;
-    if rod_i >= sim_u.rod_count {
+    let rod_i = gid.x + gid.y * (MAX_WG_X * WG_SIZE);
+    if rod_i >= sim_p.rod_count {
         return;
     }
     let info = rod_meta[rod_i];
@@ -338,7 +773,7 @@ fn update_rod_render_states(@builtin(global_invocation_id) gid: vec3<u32>) {
         max_steric = max(max_steric, st.steric_force);
         diss_sum += st.diss_step;
     }
-    let inv_dt = select(0.0, 1.0 / sim_u.dt, sim_u.dt > 0.0);
+    let inv_dt = select(0.0, 1.0 / sim_p.dt, sim_p.dt > 0.0);
     var out_st: RodRenderState;
     out_st.q = q_sum / f32(count);
     out_st.steric_force = max_steric;

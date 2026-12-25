@@ -31,7 +31,7 @@ pub use checkpoint::{
 };
 pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, PHYSICS_WGSL};
+pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, GpuWorldState, PHYSICS_WGSL};
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
     Regime, RodRole, RodSpec,

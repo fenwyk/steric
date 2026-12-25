@@ -50,9 +50,9 @@ use steric_eda::{
     synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
-    AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, LANDAUER_LIMIT_KT,
-    MaterialPreset, PresetCircuit, RodRole, RodSnapshot, SimWorld, ThermalPoint, TraceFrame,
-    adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
+    AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, GpuWorldState,
+    LANDAUER_LIMIT_KT, MaterialPreset, PresetCircuit, RodRole, RodSnapshot, SimWorld, ThermalPoint,
+    TraceFrame, adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
     build_reversible_fredkin_gate, build_reversible_pipelined_ring, format_energy_si,
     format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep,
     thermal_sweep_to_csv,
@@ -687,6 +687,28 @@ impl WorkbenchState {
                 dissipation_rate,
                 logic_level,
             })
+        } else if let Some((sel_idx, rod)) = self
+            .renderer
+            .as_ref()
+            .and_then(StericRenderer::gpu_selected_rod)
+            && sel_idx == idx
+        {
+            let q = f64::from(rod.q);
+            let logic_level = if q < 0.25 {
+                Some(false)
+            } else if q > 0.75 {
+                Some(true)
+            } else {
+                None
+            };
+            Some(RodSnapshot {
+                q,
+                v: 0.0,
+                axial_strain: 0.0,
+                steric_force: f64::from(rod.steric_force),
+                dissipation_rate: f64::from(rod.diss_rate),
+                logic_level,
+            })
         } else {
             self.world.rod_snapshot(idx)
         }
@@ -694,6 +716,12 @@ impl WorkbenchState {
 
     fn step_phase_degrees(&mut self, degrees: f64) {
         self.scrub_index = None;
+        if let Some(r) = self.renderer.as_mut()
+            && r.has_gpu_sim()
+        {
+            r.step_gpu_phase_degrees(degrees, self.settings.selected_rod);
+            return;
+        }
         let dt_target = self.world.clock().period_reduced * (degrees / 360.0);
         let steps = (dt_target / self.world.dt_reduced()).round().max(1.0) as u64;
         self.world.step_n(steps);
@@ -769,9 +797,12 @@ impl WorkbenchState {
             .cloned();
         let settings = self.settings;
         let world = &self.world;
-        self.renderer
-            .as_mut()
-            .map(|r| r.render_frame_with_gpu(world, scrub.as_ref(), settings, gpu_substeps))
+        self.renderer.as_mut().map(|r| {
+            if r.has_gpu_sim() && scrub.is_none() {
+                r.step_gpu_compute(gpu_substeps, settings.selected_rod);
+            }
+            r.render_frame_with_gpu(world, scrub.as_ref(), settings, 0)
+        })
     }
 
     fn circuit_title(&self) -> String {
@@ -2934,7 +2965,17 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         let scale = st.world.scale();
         let clk = st.world.clock();
         let scrub = st.current_scrub_frame();
-        let energy = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
+        let gpu_ws = if scrub.is_none() {
+            st.renderer
+                .as_ref()
+                .and_then(StericRenderer::gpu_world_state)
+        } else {
+            None
+        };
+        let energy = scrub.map_or_else(
+            || gpu_ws.map_or_else(|| st.world.energy(), |ws| ws.to_energy_telemetry()),
+            |tf| tf.energy,
+        );
         let freq_hz = scale.freq_to_si(1.0 / clk.period_reduced);
         let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
         let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
@@ -2952,8 +2993,15 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             MaterialPreset::DiamondNm => format!("{:.0} K", st.world.regime().temperature_k()),
             MaterialPreset::PolymerMm => "PLA macro".to_owned(),
         };
-        let contacts =
-            scrub.map_or_else(|| st.world.active_contacts().len(), |tf| tf.contacts.len());
+        let contacts = scrub.map_or_else(
+            || {
+                gpu_ws.map_or_else(
+                    || st.world.active_contacts().len(),
+                    |ws| ws.active_contacts as usize,
+                )
+            },
+            |tf| tf.contacts.len(),
+        );
         let gpu_rods = st
             .renderer
             .as_ref()
@@ -2991,33 +3039,29 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     ];
     if let Some(rods_n) = gpu_rod_count {
         chip_items.push(
-            label(format!(
-                "·  GPU Compute ({} rods)",
-                format_thousands(rods_n)
-            ))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .color(gpu_ink)
-            .build(),
-        );
-    } else {
-        chip_items.push(
-            label(format!("·  Heat {diss_short}"))
+            label(format!("·  GPU ({} rods)", format_thousands(rods_n)))
                 .caption()
                 .monospace()
                 .tabular_nums()
-                .build(),
-        );
-        chip_items.push(
-            label(format!("·  Contacts {contacts_len}"))
-                .caption()
-                .monospace()
-                .tabular_nums()
-                .color(contact_ink)
+                .color(gpu_ink)
                 .build(),
         );
     }
+    chip_items.push(
+        label(format!("·  Heat {diss_short}"))
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .build(),
+    );
+    chip_items.push(
+        label(format!("·  Contacts {}", format_thousands(contacts_len)))
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .color(contact_ink)
+            .build(),
+    );
     chip_items.push(
         label(format!("·  {fps_smooth:.0} fps"))
             .caption()
@@ -3089,26 +3133,42 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         let st = state.borrow();
         let scale = st.world.scale();
         let scrub = st.current_scrub_frame();
-        let energy = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
+        let gpu_ws = if scrub.is_none() {
+            st.renderer
+                .as_ref()
+                .and_then(StericRenderer::gpu_world_state)
+        } else {
+            None
+        };
+        let energy = scrub.map_or_else(
+            || gpu_ws.map_or_else(|| st.world.energy(), |ws| ws.to_energy_telemetry()),
+            |tf| tf.energy,
+        );
+        let t_now_red = scrub.map_or_else(
+            || gpu_ws.map_or_else(|| st.world.time_reduced(), |ws| f64::from(ws.time_red)),
+            |tf| tf.time_reduced,
+        );
         let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
         let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
-        let cycles_elapsed = (st.world.time_reduced() / st.world.clock().period_reduced).max(0.25);
+        let cycles_elapsed = (t_now_red / st.world.clock().period_reduced).max(0.25);
         let est_gate_ops = ((st.world.spec().rods.len() / 8).max(1) as f64) * cycles_elapsed;
         let landauer_ratio = if st.material == MaterialPreset::DiamondNm {
             Some((diss_kt / est_gate_ops) / LANDAUER_LIMIT_KT)
         } else {
             None
         };
-        let flywheel_summary = if matches!(
-            st.world.clock().drive_mode,
-            ClockDriveMode::ResonantFlywheel { .. }
-        ) {
-            Some((
-                energy.net_energy_recycled_fraction() * 100.0,
-                st.world.flywheel_omega_ripple().unwrap_or(0.0) * 100.0,
-            ))
-        } else {
-            None
+        let flywheel_summary = match st.world.clock().drive_mode {
+            ClockDriveMode::ResonantFlywheel { target_omega, .. } => {
+                let ripple = gpu_ws.map_or_else(
+                    || st.world.flywheel_omega_ripple().unwrap_or(0.0),
+                    |ws| ws.flywheel_omega_ripple(target_omega),
+                );
+                Some((
+                    energy.net_energy_recycled_fraction() * 100.0,
+                    ripple * 100.0,
+                ))
+            }
+            ClockDriveMode::Kinematic => None,
         };
         let (diss_primary, diss_secondary) = match st.material {
             MaterialPreset::DiamondNm => {
@@ -3156,13 +3216,19 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
 
         let mut spark = Vec::new();
         if let Some(sel_idx) = st.settings.selected_rod {
-            let trace = st.world.trace();
-            let take_n = 36usize;
-            let total = trace.len();
-            let step = (total / take_n).max(1);
-            for frame in trace.iter().step_by(step).take(take_n) {
-                if let Some(&qv) = frame.rod_q.get(sel_idx) {
-                    spark.push(qv);
+            if gpu_ws.is_some()
+                && let Some(r) = st.renderer.as_ref()
+            {
+                spark.extend_from_slice(r.gpu_selected_rod_history());
+            } else {
+                let trace = st.world.trace();
+                let take_n = 36usize;
+                let total = trace.len();
+                let step = (total / take_n).max(1);
+                for frame in trace.iter().step_by(step).take(take_n) {
+                    if let Some(&qv) = frame.rod_q.get(sel_idx) {
+                        spark.push(qv);
+                    }
                 }
             }
         }
@@ -3638,15 +3704,35 @@ fn build_drawer_analysis_body(
             }
         }
 
-        let t_now = scrub.map_or_else(|| st.world.time_reduced(), |tf| tf.time_reduced);
-        let active_contacts =
-            scrub.map_or_else(|| st.world.active_contacts().len(), |tf| tf.contacts.len());
+        let gpu_ws = if scrub.is_none() {
+            st.renderer
+                .as_ref()
+                .and_then(StericRenderer::gpu_world_state)
+        } else {
+            None
+        };
+        let t_now = scrub.map_or_else(
+            || gpu_ws.map_or_else(|| st.world.time_reduced(), |ws| f64::from(ws.time_red)),
+            |tf| tf.time_reduced,
+        );
+        let active_contacts = scrub.map_or_else(
+            || {
+                gpu_ws.map_or_else(
+                    || st.world.active_contacts().len(),
+                    |ws| ws.active_contacts as usize,
+                )
+            },
+            |tf| tf.contacts.len(),
+        );
         let active_time_str = match st.material {
             MaterialPreset::DiamondNm => format!("{:.2} ps", scale.time_to_si(t_now) * 1e12),
             MaterialPreset::PolymerMm => format!("{:.2} ms", scale.time_to_si(t_now) * 1e3),
         };
 
-        let energy_now = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
+        let energy_now = scrub.map_or_else(
+            || gpu_ws.map_or_else(|| st.world.energy(), |ws| ws.to_energy_telemetry()),
+            |tf| tf.energy,
+        );
         let flywheel = match clk.drive_mode {
             ClockDriveMode::Kinematic => FlywheelData::default(),
             ClockDriveMode::ResonantFlywheel {
@@ -3655,7 +3741,11 @@ fn build_drawer_analysis_body(
                 ..
             } => {
                 let mut omega_trace = Vec::new();
-                if trace_len > 0 {
+                if gpu_ws.is_some()
+                    && let Some(r) = st.renderer.as_ref()
+                {
+                    omega_trace.extend_from_slice(r.gpu_flywheel_omega_history());
+                } else if trace_len > 0 {
                     let bar_count = trace_len.min(64);
                     for b in 0..bar_count {
                         let idx = if bar_count <= 1 {
@@ -3672,14 +3762,19 @@ fn build_drawer_analysis_body(
                 }
                 let current_omega = scrub
                     .and_then(|tf| tf.flywheel_omega.map(f64::from))
+                    .or_else(|| gpu_ws.map(|ws| f64::from(ws.fw_omega)))
                     .or_else(|| st.world.flywheel_state().map(|(_, w)| w))
                     .unwrap_or(target_omega);
+                let omega_ripple_frac = gpu_ws.map_or_else(
+                    || st.world.flywheel_omega_ripple().unwrap_or(0.0),
+                    |ws| ws.flywheel_omega_ripple(target_omega),
+                );
                 FlywheelData {
                     active: true,
                     quality_factor,
                     current_omega,
                     target_omega,
-                    omega_ripple_frac: st.world.flywheel_omega_ripple().unwrap_or(0.0),
+                    omega_ripple_frac,
                     energy_recycled_frac: energy_now.net_energy_recycled_fraction(),
                     kinetic_str: format_energy_si(scale.energy_to_si(energy_now.flywheel_kinetic)),
                     bearing_loss_str: format_energy_si(
@@ -3696,8 +3791,15 @@ fn build_drawer_analysis_body(
         DrawerData {
             trace_len,
             scrub_index: st.scrub_index,
-            active_phase_deg: scrub
-                .map_or_else(|| st.world.current_phase_degrees(), |tf| tf.phase_deg),
+            active_phase_deg: scrub.map_or_else(
+                || {
+                    gpu_ws.map_or_else(
+                        || st.world.current_phase_degrees(),
+                        GpuWorldState::phase_degrees,
+                    )
+                },
+                |tf| tf.phase_deg,
+            ),
             active_time_str,
             active_contacts,
             selected_rod_name: sel_rod_name,

@@ -767,6 +767,12 @@ impl SimWorld {
         }
     }
 
+    /// Current conservative reaction torque `tau_load = -dU/dtheta` on the resonant flywheel (`0.0` in Kinematic mode).
+    #[must_use]
+    pub const fn flywheel_torque_reduced(&self) -> f64 {
+        self.fw_tau_cons
+    }
+
     /// Current active clock phase angle in degrees `[0, 360)` (uses flywheel angle when active).
     #[must_use]
     pub fn current_phase_degrees(&self) -> f64 {

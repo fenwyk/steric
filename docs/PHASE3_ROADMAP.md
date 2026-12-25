@@ -1,6 +1,6 @@
 # `steric` — Phase 3 Roadmap (Programmable Mechanical Silicon)
 
-> **Status:** Active — Starting **P3-A** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
+> **Status:** Active — **P3-A Complete**, ready for **P3-B** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
 > **Baseline:** `steric` ships a LAMMPS AIREBO–calibrated reduced-order BAOAB + Coulomb engine (`steric-sim`) with coupled $Q = 10^6$ resonant flywheels, entropy-scrub checkpoints, and a `198.7 M rod-steps/s` WGSL zero-scatter CSR GPU compute backend (`100k+` rods); a full reversible mechanical EDA pipeline (`steric-eda`) spanning Verilog RTL, Yosys, RevLib `.real`, Pendulum ASM, autonomous 8-phase streaming `rev_risc4` (single & TMR), parameterized 2-Tier 3D Mirror mechanical SRAM (`rev_sram(words, bits)` up to 1 Kbit), and `rev_risc16_soc`; and a native + `wasm32` WebGPU 3D CAD workbench (`steric-app`) with animated 3D flywheels/camshafts and zero-copy GPU compute rendering.
 
 ---
@@ -16,7 +16,13 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 
 ---
 
-## P3-A — GPU-Native Resonant Flywheel, Parallel Reductions & `1M`-Rod Scaling
+## P3-A — GPU-Native Resonant Flywheel, Parallel Reductions & `1M`-Rod Scaling ✅ Complete
+
+**Shipped Results:**
+- **WGSL Parallel Tree Reductions + GPU-Native Coupled `ResonantFlywheel`:** Added deterministic 2-level `@workgroup_size(256)` shared-memory reductions (`step_baoab_part1` → `finalize_part1` → `step_baoab_part2` → `finalize_part2`) and fast-math-proof 32-bit fixed-point + sub-tick phase accumulation in `crates/steric-sim/src/physics.wgsl` and `gpu.rs`.
+- **Verified against `f64` CPU Oracle:** `3.98e-6` stroke on `AdiabaticInverter`, `9.94e-7` stroke on `ShiftRegister4Bit`, `2.57e-3` stroke on 8-phase `ReversiblePipelined`, and `3.85e-3` stroke / `9.62e-5` `|Δω/ω|` / `98.65%` vs `98.66%` recycled energy on a coupled `Q = 1e6` `ResonantFlywheel` across `160,000` steps.
+- **`1,000,000`-Rod (`1M`) Metal GPU Scaling:** `p3a_gate_1m_rod_coupled_flywheel_fabric_simulates_on_gpu` passes at **`218.0 M rod-steps/s`** (`250` steps in `1.147 s`, `98,690` live steric contacts, `187,500` active high rods, zero NaNs).
+- **Live GPU Telemetry & Flywheel Scope in `steric-app`:** Single-buffer double-buffered 160-byte async readback streams live `Heat`, `Contacts`, `First-Law Energy Audit`, `Landauer Gauge`, `Flywheel Scope`, animated 3D flywheel kinematics, and selected-rod inspection for all `>= 1,024`-rod circuits (verified visually on Metal for **Mechanical SRAM (8×16)** and **100k-Rod GPU Fabric**).
 
 **Problem solved:** Eliminates the last split between GPU and CPU simulation capabilities — today `GpuSimWorld` supports kinematic clocks only, so `ResonantFlywheel` circuits stay CPU-bound, and the `102,400`-rod GPU preset reports static zeros for `Heat`, `Contacts`, and selected-rod inspection in `steric-app`.
 

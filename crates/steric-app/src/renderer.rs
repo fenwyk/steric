@@ -10,7 +10,8 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 use steric_sim::{
-    Axis, CircuitSpec, ClockDriveMode, GpuSimWorld, MotionKind, RodRole, SimWorld, TraceFrame,
+    Axis, CircuitSpec, ClockDriveMode, GpuRodRenderState, GpuSimWorld, GpuWorldState, MotionKind,
+    RodRole, SimWorld, TraceFrame,
 };
 
 use crate::camera::{OrbitCamera, circuit_bounds};
@@ -208,6 +209,10 @@ pub struct StericRenderer {
     flywheel_rim_mesh: GpuMesh,
     octa_mesh: GpuMesh,
     gpu_sim: Option<GpuSimWorld>,
+    gpu_omega_history: Vec<f32>,
+    gpu_rod_q_history: Vec<f32>,
+    gpu_last_hist_step: u32,
+    gpu_last_hist_rod: Option<usize>,
 
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
@@ -581,6 +586,10 @@ impl StericRenderer {
             flywheel_rim_mesh,
             octa_mesh,
             gpu_sim: None,
+            gpu_omega_history: Vec::with_capacity(64),
+            gpu_rod_q_history: Vec::with_capacity(36),
+            gpu_last_hist_step: 0,
+            gpu_last_hist_rod: None,
             opaque_instances: dummy_buf,
             opaque_count: 0,
             pin_instances: dummy_pin,
@@ -649,7 +658,9 @@ impl StericRenderer {
     /// Current GPU simulation time in reduced `T0` units when GPU compute mode is active.
     #[must_use]
     pub fn gpu_time_reduced(&self) -> Option<f64> {
-        self.gpu_sim.as_ref().map(GpuSimWorld::time_reduced)
+        self.gpu_sim
+            .as_ref()
+            .map(|g| f64::from(g.latest_world_state().time_red).max(g.time_reduced()))
     }
 
     /// Current GPU simulation phase angle in degrees `[0, 360)` when GPU compute mode is active.
@@ -658,6 +669,98 @@ impl StericRenderer {
         self.gpu_sim
             .as_ref()
             .map(GpuSimWorld::current_phase_degrees)
+    }
+
+    /// Latest non-blocking GPU world telemetry + coupled flywheel state snapshot.
+    #[must_use]
+    pub fn gpu_world_state(&self) -> Option<GpuWorldState> {
+        self.gpu_sim.as_ref().map(GpuSimWorld::latest_world_state)
+    }
+
+    /// Latest non-blocking GPU state snapshot for the currently selected rod.
+    #[must_use]
+    pub fn gpu_selected_rod(&self) -> Option<(usize, GpuRodRenderState)> {
+        self.gpu_sim
+            .as_ref()
+            .and_then(GpuSimWorld::latest_selected_rod)
+    }
+
+    /// Rolling angular-velocity trace sampled from GPU-coupled `ResonantFlywheel` telemetry.
+    #[must_use]
+    pub fn gpu_flywheel_omega_history(&self) -> &[f32] {
+        &self.gpu_omega_history
+    }
+
+    /// Rolling displacement sparkline sampled from GPU selected-rod telemetry.
+    #[must_use]
+    pub fn gpu_selected_rod_history(&self) -> &[f32] {
+        &self.gpu_rod_q_history
+    }
+
+    /// Polls any completed async GPU telemetry slot, dispatches `gpu_substeps` autonomous GPU
+    /// physics substeps (when `> 0`), copies the compact 160-byte telemetry + selected-rod
+    /// snapshot, submits to the shared queue, and initiates non-blocking `map_async`.
+    pub fn step_gpu_compute(&mut self, gpu_substeps: u32, selected_rod: Option<usize>) {
+        let Some(gpu) = self.gpu_sim.as_mut() else {
+            return;
+        };
+
+        gpu.poll_async_telemetry();
+        let ws = gpu.latest_world_state();
+        if selected_rod != self.gpu_last_hist_rod {
+            self.gpu_rod_q_history.clear();
+            self.gpu_last_hist_rod = selected_rod;
+        }
+        if ws.step_count != self.gpu_last_hist_step {
+            self.gpu_last_hist_step = ws.step_count;
+            if gpu.is_resonant_flywheel() && ws.fw_omega.is_finite() {
+                if self.gpu_omega_history.len() >= 64 {
+                    self.gpu_omega_history.remove(0);
+                }
+                self.gpu_omega_history.push(ws.fw_omega);
+            }
+            if let Some((idx, rod)) = gpu.latest_selected_rod()
+                && Some(idx) == selected_rod
+                && rod.q.is_finite()
+            {
+                if self.gpu_rod_q_history.len() >= 36 {
+                    self.gpu_rod_q_history.remove(0);
+                }
+                self.gpu_rod_q_history.push(rod.q);
+            }
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steric_gpu_compute_encoder"),
+            });
+        if gpu_substeps > 0 {
+            gpu.encode_batch(&mut encoder, gpu_substeps);
+        }
+        let slot = gpu.encode_async_telemetry_copy(&mut encoder, selected_rod);
+        if gpu_substeps > 0 || slot.is_some() {
+            self.queue.submit(Some(encoder.finish()));
+            if let Some(slot_idx) = slot {
+                gpu.request_async_telemetry_maps(slot_idx);
+            }
+        }
+    }
+
+    /// Advances the GPU simulation by `degrees` of clock phase (for single-step UI controls).
+    pub fn step_gpu_phase_degrees(&mut self, degrees: f64, selected_rod: Option<usize>) {
+        let Some(gpu) = self.gpu_sim.as_ref() else {
+            return;
+        };
+        let dt_target = gpu.spec().clock.period_reduced * (degrees / 360.0);
+        let dt_step = gpu.dt_reduced().max(1.0e-6);
+        let total = (dt_target / dt_step).round().clamp(1.0, 2048.0) as u32;
+        let mut remaining = total;
+        while remaining > 0 {
+            let chunk = remaining.min(128);
+            self.step_gpu_compute(chunk, selected_rod);
+            remaining -= chunk;
+        }
     }
 
     /// Uploads static geometry instances for a new [`CircuitSpec`].
@@ -669,11 +772,15 @@ impl StericRenderer {
             self.camera = OrbitCamera::frame_circuit(spec);
         }
 
-        // Automatically enable zero-copy WGSL GPU compute physics for large kinematic fabrics
-        // (>= 2,048 rods, e.g. 100k+ rod reversible arrays) sharing `rod_render_buffer()` directly
-        // with the CAD vertex shader.
-        let want_gpu_sim =
-            spec.rods.len() >= 2_048 && matches!(spec.clock.drive_mode, ClockDriveMode::Kinematic);
+        self.gpu_omega_history.clear();
+        self.gpu_rod_q_history.clear();
+        self.gpu_last_hist_step = 0;
+        self.gpu_last_hist_rod = None;
+
+        // Automatically enable zero-copy WGSL GPU compute physics (including GPU-native coupled
+        // `ResonantFlywheel` and parallel energy reductions) for large circuits (>= 1,024 rods,
+        // e.g. Mechanical SRAM 8x16, 16-bit RISC, and 100k+ rod reversible fabrics).
+        let want_gpu_sim = spec.rods.len() >= 1_024;
         self.gpu_sim = if want_gpu_sim {
             GpuSimWorld::from_device(
                 Arc::clone(&self.device),
@@ -1054,8 +1161,65 @@ impl StericRenderer {
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
+    fn upload_gpu_mode_uniforms(&self, world: &SimWorld, settings: ViewSettings) {
+        let Some(gpu) = self.gpu_sim.as_ref() else {
+            return;
+        };
+        let ws = gpu.latest_world_state();
+        let (fw_theta, fw_omega_dev) = match world.clock().drive_mode {
+            ClockDriveMode::ResonantFlywheel { target_omega, .. } if gpu.is_resonant_flywheel() => {
+                let theta = f64::from(ws.fw_theta).rem_euclid(std::f64::consts::TAU) as f32;
+                let dev = ((f64::from(ws.fw_omega) - target_omega)
+                    / target_omega.abs().max(1.0e-12)) as f32;
+                (
+                    if theta.is_finite() { theta } else { 0.0 },
+                    if dev.is_finite() {
+                        dev.clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    },
+                )
+            }
+            _ => (
+                (gpu.current_phase_degrees().rem_euclid(360.0)).to_radians() as f32,
+                0.0,
+            ),
+        };
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        let vp = self.camera.view_proj(aspect);
+        let eye = self.camera.eye();
+        let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
+        let uniforms = Uniforms {
+            view_proj: vp.to_cols_array_2d(),
+            camera_pos: [eye.x, eye.y, eye.z, 1.0],
+            clip_min: [clip_min.x, clip_min.y, clip_min.z, 0.0],
+            clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
+            params: [
+                (settings.color_mode as u32) as f32,
+                settings.selected_rod.map_or(0.0, |i| (i + 1) as f32),
+                settings.guide_alpha,
+                if settings.is_dark { 1.0 } else { 0.0 },
+            ],
+            light_dir: [0.55, -0.42, 0.72, 0.0],
+            flywheel_pose: [
+                self.flywheel_shaft_center.x,
+                self.flywheel_shaft_center.y,
+                self.flywheel_shaft_center.z,
+                fw_theta,
+            ],
+            flywheel_dyn: [
+                fw_omega_dev,
+                if self.flywheel_is_resonant { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
+        };
+        self.queue
+            .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+    }
+
     /// Renders one 3D frame, optionally stepping the shared zero-copy [`GpuSimWorld`] compute
-    /// backend inside the same `wgpu::CommandEncoder` with zero CPU→GPU rod state upload.
+    /// backend before issuing the instanced CAD render pass with zero CPU→GPU rod state upload.
     #[must_use]
     pub fn render_frame_with_gpu(
         &mut self,
@@ -1072,44 +1236,10 @@ impl StericRenderer {
 
         let use_gpu_zero_copy = self.gpu_sim.is_some() && scrub_frame.is_none();
         if use_gpu_zero_copy {
-            if let Some(gpu) = self.gpu_sim.as_mut() {
-                if gpu_substeps > 0 {
-                    gpu.encode_batch(&mut encoder, gpu_substeps);
-                }
-                let fw_theta = (gpu.current_phase_degrees().rem_euclid(360.0)).to_radians() as f32;
-                let aspect = (self.width as f32) / (self.height.max(1) as f32);
-                let vp = self.camera.view_proj(aspect);
-                let eye = self.camera.eye();
-                let (clip_min, clip_max) =
-                    compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
-                let uniforms = Uniforms {
-                    view_proj: vp.to_cols_array_2d(),
-                    camera_pos: [eye.x, eye.y, eye.z, 1.0],
-                    clip_min: [clip_min.x, clip_min.y, clip_min.z, 0.0],
-                    clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
-                    params: [
-                        (settings.color_mode as u32) as f32,
-                        settings.selected_rod.map_or(0.0, |i| (i + 1) as f32),
-                        settings.guide_alpha,
-                        if settings.is_dark { 1.0 } else { 0.0 },
-                    ],
-                    light_dir: [0.55, -0.42, 0.72, 0.0],
-                    flywheel_pose: [
-                        self.flywheel_shaft_center.x,
-                        self.flywheel_shaft_center.y,
-                        self.flywheel_shaft_center.z,
-                        fw_theta,
-                    ],
-                    flywheel_dyn: [
-                        0.0,
-                        if self.flywheel_is_resonant { 1.0 } else { 0.0 },
-                        0.0,
-                        0.0,
-                    ],
-                };
-                self.queue
-                    .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
+            if gpu_substeps > 0 {
+                self.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
+            self.upload_gpu_mode_uniforms(world, settings);
             self.contact_count = 0;
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings);
@@ -1252,7 +1382,11 @@ impl StericRenderer {
         let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
         let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
 
-        self.upload_dynamic_state(world, scrub_frame, settings);
+        if self.gpu_sim.is_some() && scrub_frame.is_none() {
+            self.upload_gpu_mode_uniforms(world, settings);
+        } else {
+            self.upload_dynamic_state(world, scrub_frame, settings);
+        }
 
         let mut encoder = self
             .device
@@ -1283,12 +1417,17 @@ impl StericRenderer {
                 ..Default::default()
             });
 
+            let pick_mesh = if self.opaque_count > 16_000 {
+                &self.simple_box_mesh
+            } else {
+                &self.box_mesh
+            };
             pass.set_bind_group(0, &self.bind_group, &[]);
             pass.set_pipeline(&self.pick_pipeline);
-            pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+            pass.set_vertex_buffer(0, pick_mesh.vb.slice(..));
             pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
-            pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-            pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.opaque_count);
+            pass.set_index_buffer(pick_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+            pass.draw_indexed(0..pick_mesh.index_count, 0, 0..self.opaque_count);
         }
 
         encoder.copy_texture_to_buffer(
