@@ -10,9 +10,55 @@
 //!   mechanical clock (`φ0..φ7`) delivering 1 op/cycle throughput at arbitrary depth $D$ with
 //!   strict forward→reverse interlock handoff (zero snap-through) and adiabatically gated detents.
 
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use serde::{Deserialize, Serialize};
+
+use crate::units::UnitScale;
+
+/// Clock actuation model: infinite-inertia kinematic prescription vs. coupled finite-inertia
+/// high-$Q$ resonant flywheel rotational DOF $(\theta, \dot\theta)$.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum ClockDriveMode {
+    /// Prescribed infinite-inertia kinematic schedule $\theta(t) = \omega t$ (default).
+    #[default]
+    Kinematic,
+    /// Symplectically coupled finite-inertia resonant flywheel / camshaft DOF $(\theta, \dot\theta)$.
+    ///
+    /// Reaction torque $\tau_{\text{load}} = -\partial U / \partial \theta$ from every clock-driven
+    /// rod and modulated detent feeds back directly into the flywheel, measuring real mechanical
+    /// energy recycling, bearing $Q$-losses, and phase ripple.
+    ResonantFlywheel {
+        /// Moment of inertia in SI `kg * m^2` (converted internally via `M0 * L0^2`).
+        inertia_kg_m2: f64,
+        /// Intrinsic mechanical quality factor $Q$ (bearing damping $\gamma = I \omega / Q$).
+        quality_factor: f64,
+        /// Target angular velocity $\omega_{\text{target}}$ in reduced `rad / T0` (`2*pi / period`).
+        target_omega: f64,
+        /// Maximum replenishment drive torque in reduced `E0 / rad`.
+        drive_torque_limit: f64,
+    },
+}
+
+impl ClockDriveMode {
+    /// Constructs a [`Self::ResonantFlywheel`] from a dimensionless reduced inertia `I_red = I / (M0 * L0^2)`.
+    #[must_use]
+    pub fn resonant_flywheel_reduced(
+        scale: UnitScale,
+        inertia_reduced: f64,
+        quality_factor: f64,
+        period_reduced: f64,
+        drive_torque_limit: f64,
+    ) -> Self {
+        let i_unit = scale.mass_kg * scale.length_m * scale.length_m;
+        Self::ResonantFlywheel {
+            inertia_kg_m2: inertia_reduced.max(1.0) * i_unit,
+            quality_factor: quality_factor.max(1.0),
+            target_omega: TAU / period_reduced.max(1.0e-6),
+            drive_torque_limit: drive_torque_limit.max(0.0),
+        }
+    }
+}
 
 /// High-level multi-phase clocking strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,16 +100,27 @@ pub struct ClockSchedule {
     pub topology: ClockTopology,
     /// Full clock cycle period in reduced time units (`T0`).
     pub period_reduced: f64,
+    /// Clock actuation mode (`Kinematic` default or `ResonantFlywheel` coupled rotational DOF).
+    #[serde(default)]
+    pub drive_mode: ClockDriveMode,
 }
 
 impl ClockSchedule {
-    /// Creates a new clock schedule.
+    /// Creates a new kinematic clock schedule.
     #[must_use]
     pub fn new(topology: ClockTopology, period_reduced: f64) -> Self {
         Self {
             topology,
             period_reduced: period_reduced.max(1.0e-6),
+            drive_mode: ClockDriveMode::Kinematic,
         }
+    }
+
+    /// Attaches a [`ClockDriveMode`] (e.g. [`ClockDriveMode::ResonantFlywheel`]) to this schedule.
+    #[must_use]
+    pub const fn with_drive_mode(mut self, drive_mode: ClockDriveMode) -> Self {
+        self.drive_mode = drive_mode;
+        self
     }
 
     /// Number of distinct phases in this schedule.
@@ -92,7 +149,21 @@ impl ClockSchedule {
     /// Evaluates the normalized waveform `c(t) in [0.0, 1.0]` for `(phase, channel)`.
     #[must_use]
     pub fn value(&self, phase: usize, channel: ClockChannel, t: f64) -> f64 {
-        let u = self.cycle_fraction(t);
+        self.value_and_deriv_at_cycle_fraction(phase, channel, self.cycle_fraction(t))
+            .0
+    }
+
+    /// Evaluates `(c(u), dc/du)` at normalized cycle fraction `u in [0.0, 1.0)` with exact
+    /// analytic derivatives for coupled flywheel reaction torque (`dc/dtheta = (dc/du) / (2*pi)`).
+    #[must_use]
+    pub fn value_and_deriv_at_cycle_fraction(
+        &self,
+        phase: usize,
+        channel: ClockChannel,
+        u_raw: f64,
+    ) -> (f64, f64) {
+        let f = u_raw.rem_euclid(1.0);
+        let u = if f >= 1.0 { 0.0 } else { f };
         match self.topology {
             ClockTopology::Retractile { num_phases } => {
                 let n = num_phases.max(1);
@@ -108,20 +179,22 @@ impl ClockSchedule {
                 let rise_end = rise_start + 1.0;
                 let fall_start = (2 * n - p) as f64;
                 let fall_end = fall_start + 1.0;
-                match channel {
+                let (val, ds) = match channel {
                     ClockChannel::Main | ClockChannel::Push => {
-                        raised_cosine_trapezoid(s, rise_start, rise_end, fall_start, fall_end)
+                        raised_cosine_trapezoid_deriv(s, rise_start, rise_end, fall_start, fall_end)
                     }
                     ClockChannel::Reset => {
                         if s >= fall_start && s <= fall_end {
-                            raised_cosine_pulse((s - fall_start) / (fall_end - fall_start))
+                            let inv_w = 1.0 / (fall_end - fall_start);
+                            let (v, dp) = raised_cosine_pulse_deriv((s - fall_start) * inv_w);
+                            (v, dp * inv_w)
                         } else {
-                            0.0
+                            (0.0, 0.0)
                         }
                     }
                     ClockChannel::DetentGate => {
                         // Ramp barrier up only after phase p finishes rising, and back to 0 before falling.
-                        raised_cosine_trapezoid(
+                        raised_cosine_trapezoid_deriv(
                             s,
                             rise_end + 0.08,
                             rise_end + 0.28,
@@ -129,7 +202,8 @@ impl ClockSchedule {
                             fall_start - 0.08,
                         )
                     }
-                }
+                };
+                (val, ds * total_slots)
             }
             ClockTopology::FourPhasePipelined => {
                 let p = phase % 4;
@@ -140,26 +214,32 @@ impl ClockSchedule {
                     // detent window [0.25, 0.49] the entire time.
                     ClockChannel::Push => {
                         if (0.0..0.24).contains(&u_local) {
-                            raised_cosine_pulse(u_local / 0.24)
+                            let inv_w = 1.0 / 0.24;
+                            let (v, dp) = raised_cosine_pulse_deriv(u_local * inv_w);
+                            (v, dp * inv_w)
                         } else {
-                            0.0
+                            (0.0, 0.0)
                         }
                     }
                     // Reset comb retracts rod 1->0 during [0.52, 0.76]: successor (p+1) finished
                     // evaluating at local 0.49, leaving a clean guard band before reset starts.
                     ClockChannel::Reset => {
                         if (0.52..0.76).contains(&u_local) {
-                            raised_cosine_pulse((u_local - 0.52) / 0.24)
+                            let inv_w = 1.0 / 0.24;
+                            let (v, dp) = raised_cosine_pulse_deriv((u_local - 0.52) * inv_w);
+                            (v, dp * inv_w)
                         } else {
-                            0.0
+                            (0.0, 0.0)
                         }
                     }
                     // Main envelope (for visual phase indicator or bidirectional clock combs):
                     // rises [0.00, 0.18], holds [0.18, 0.50], falls [0.50, 0.68].
-                    ClockChannel::Main => raised_cosine_trapezoid(u_local, 0.0, 0.18, 0.50, 0.68),
+                    ClockChannel::Main => {
+                        raised_cosine_trapezoid_deriv(u_local, 0.0, 0.18, 0.50, 0.68)
+                    }
                     // Modulated holding barrier active during undisturbed hold window [0.25, 0.50].
                     ClockChannel::DetentGate => {
-                        raised_cosine_trapezoid(u_local, 0.24, 0.28, 0.46, 0.50)
+                        raised_cosine_trapezoid_deriv(u_local, 0.24, 0.28, 0.46, 0.50)
                     }
                 }
             }
@@ -175,19 +255,21 @@ impl ClockSchedule {
                 let u_local = (u - 0.125 * (p as f64)).rem_euclid(1.0);
                 match channel {
                     ClockChannel::Main | ClockChannel::Push => {
-                        raised_cosine_trapezoid(u_local, 0.0, 0.125, 0.375, 0.500)
+                        raised_cosine_trapezoid_deriv(u_local, 0.0, 0.125, 0.375, 0.500)
                     }
                     ClockChannel::Reset => {
                         if (0.375..=0.500).contains(&u_local) {
-                            raised_cosine_pulse((u_local - 0.375) / 0.125)
+                            let inv_w = 1.0 / 0.125;
+                            let (v, dp) = raised_cosine_pulse_deriv((u_local - 0.375) * inv_w);
+                            (v, dp * inv_w)
                         } else {
-                            0.0
+                            (0.0, 0.0)
                         }
                     }
                     // Adiabatic holding well: strictly 0 during rise [0, 0.125] and fall [0.375, 0.5],
                     // smoothly ramped to 1 inside the settled hold window [0.14, 0.36].
                     ClockChannel::DetentGate => {
-                        raised_cosine_trapezoid(u_local, 0.140, 0.180, 0.320, 0.360)
+                        raised_cosine_trapezoid_deriv(u_local, 0.140, 0.180, 0.320, 0.360)
                     }
                 }
             }
@@ -195,35 +277,37 @@ impl ClockSchedule {
     }
 }
 
-/// Smooth $C^1$ raised-cosine trapezoid in `[0, 1]`.
+/// Smooth $C^1$ raised-cosine trapezoid and exact derivative `(val, dval/dx)` in `[0, 1]`.
 #[must_use]
-fn raised_cosine_trapezoid(
+fn raised_cosine_trapezoid_deriv(
     x: f64,
     rise_start: f64,
     rise_end: f64,
     fall_start: f64,
     fall_end: f64,
-) -> f64 {
+) -> (f64, f64) {
     if x <= rise_start || x >= fall_end || rise_end > fall_start {
-        0.0
+        (0.0, 0.0)
     } else if x < rise_end {
-        let s = (x - rise_start) / (rise_end - rise_start);
-        0.5 * (1.0 - (PI * s).cos())
+        let w = rise_end - rise_start;
+        let s = (x - rise_start) / w;
+        (0.5 * (1.0 - (PI * s).cos()), 0.5 * PI * (PI * s).sin() / w)
     } else if x <= fall_start {
-        1.0
+        (1.0, 0.0)
     } else {
-        let s = (x - fall_start) / (fall_end - fall_start);
-        0.5 * (1.0 + (PI * s).cos())
+        let w = fall_end - fall_start;
+        let s = (x - fall_start) / w;
+        (0.5 * (1.0 + (PI * s).cos()), -0.5 * PI * (PI * s).sin() / w)
     }
 }
 
-/// Smooth $C^1$ raised-cosine pulse `0 -> 1 -> 0` on `s in [0, 1]`.
+/// Smooth $C^1$ raised-cosine pulse and exact derivative `(val, dval/ds)` on `s in [0, 1]`.
 #[must_use]
-fn raised_cosine_pulse(s: f64) -> f64 {
+fn raised_cosine_pulse_deriv(s: f64) -> (f64, f64) {
     if !(0.0..=1.0).contains(&s) {
-        0.0
+        (0.0, 0.0)
     } else {
-        0.5 * (1.0 - (2.0 * PI * s).cos())
+        (0.5 * (1.0 - (TAU * s).cos()), PI * (TAU * s).sin())
     }
 }
 
@@ -297,6 +381,39 @@ mod tests {
                         (c_p - 1.0).abs() < 1e-12,
                         "detent gate active while phase {p} is transitioning at t={t}: c_p={c_p}, g_p={g_p}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn analytic_clock_derivatives_match_finite_difference_across_all_topologies() {
+        let schedules = [
+            ClockSchedule::new(ClockTopology::Retractile { num_phases: 4 }, 100.0),
+            ClockSchedule::new(ClockTopology::FourPhasePipelined, 100.0),
+            ClockSchedule::new(ClockTopology::ReversiblePipelined, 100.0),
+        ];
+        let eps = 1.0e-6;
+        for sched in schedules {
+            for p in 0..sched.num_phases() {
+                for ch in [
+                    ClockChannel::Main,
+                    ClockChannel::Push,
+                    ClockChannel::Reset,
+                    ClockChannel::DetentGate,
+                ] {
+                    for i in 1..200 {
+                        let u = (i as f64) / 200.0 + 0.00137;
+                        let (_, du) = sched.value_and_deriv_at_cycle_fraction(p, ch, u);
+                        let vp = sched.value_and_deriv_at_cycle_fraction(p, ch, u + eps).0;
+                        let vm = sched.value_and_deriv_at_cycle_fraction(p, ch, u - eps).0;
+                        let fd = (vp - vm) / (2.0 * eps);
+                        assert!(
+                            (du - fd).abs() < 1.0e-3,
+                            "clock deriv mismatch ({:?} p={p} {ch:?} u={u:.4}): analytic={du:.6} fd={fd:.6}",
+                            sched.topology
+                        );
+                    }
                 }
             }
         }

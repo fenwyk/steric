@@ -1,6 +1,7 @@
 //! BAOAB Langevin / Velocity-Verlet solver, First-Law energy auditor, and trace ring buffer.
 
 use std::collections::VecDeque;
+use std::f64::consts::TAU;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -113,7 +114,7 @@ impl FastRng {
     }
 }
 
-use crate::clock::{ClockChannel, ClockSchedule};
+use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
 use crate::model::{CircuitSpec, DriveKind, Regime};
 use crate::steric::{StericContact, eval_steric_box};
 use crate::units::UnitScale;
@@ -201,6 +202,21 @@ pub struct EnergyTelemetry {
     pub cumulative_dissipation: f64,
     /// Initial mechanical energy at `t = 0` (or last reset).
     pub initial_mechanical: f64,
+    /// Resonant flywheel rotational kinetic energy `0.5 * I * omega^2` (`0.0` in Kinematic mode).
+    #[serde(default)]
+    pub flywheel_kinetic: f64,
+    /// Cumulative heat dissipated in the flywheel's intrinsic $Q$-factor bearing drag.
+    #[serde(default)]
+    pub flywheel_bearing_loss: f64,
+    /// Cumulative work injected by the low-bandwidth flywheel replenishment drive torque.
+    #[serde(default)]
+    pub external_drive_work: f64,
+    /// Cumulative elastic/kinetic energy delivered FROM the flywheel into the clock springs.
+    #[serde(default)]
+    pub flywheel_energy_injected: f64,
+    /// Cumulative elastic/kinetic energy recycled back INTO the flywheel from retracting rods.
+    #[serde(default)]
+    pub flywheel_energy_returned: f64,
 }
 
 impl EnergyTelemetry {
@@ -210,18 +226,30 @@ impl EnergyTelemetry {
         self.u_axial + self.u_detent + self.u_stop + self.u_clock + self.u_steric
     }
 
-    /// Total mechanical energy `E = K + U`.
+    /// Total mechanical energy `E = K_rods + K_flywheel + U`.
     #[must_use]
     pub fn mechanical(self) -> f64 {
-        self.kinetic + self.potential()
+        self.kinetic + self.flywheel_kinetic + self.potential()
     }
 
-    /// First-Law residual `(E_mech - E_init) - (W_clock - Q_diss)`.
+    /// Fraction of peak flywheel-injected spring energy recycled back into the flywheel (`[0, 1]`).
+    #[must_use]
+    pub fn net_energy_recycled_fraction(self) -> f64 {
+        if self.flywheel_energy_injected > 1.0e-30 {
+            (self.flywheel_energy_returned / self.flywheel_energy_injected).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// First-Law residual `(E_mech - E_init) - (W_ext - Q_total)`.
     /// Should stay near `0.0` (bounded by `O(dt^2)` Velocity-Verlet shadow oscillation).
     #[must_use]
     pub fn first_law_residual(self) -> f64 {
         (self.mechanical() - self.initial_mechanical)
-            - (self.cumulative_clock_work - self.cumulative_dissipation)
+            - (self.cumulative_clock_work + self.external_drive_work
+                - self.cumulative_dissipation
+                - self.flywheel_bearing_loss)
     }
 }
 
@@ -246,6 +274,9 @@ pub struct TraceFrame {
     pub contacts: Vec<ActiveContact>,
     /// Energy snapshot at this frame.
     pub energy: EnergyTelemetry,
+    /// Instantaneous flywheel angular velocity `omega` in reduced `rad / T0` (`None` in Kinematic mode).
+    #[serde(default)]
+    pub flywheel_omega: Option<f32>,
 }
 
 /// Internal compiled rod metadata.
@@ -317,6 +348,14 @@ pub struct SimWorld {
 
     active_contacts: Vec<ActiveContact>,
     energy: EnergyTelemetry,
+
+    // Resonant flywheel coupled rotational DOF state (unused in Kinematic mode).
+    fw_theta: f64,
+    fw_omega: f64,
+    fw_tau_cons: f64,
+    fw_inertia_red: f64,
+    fw_omega_min: f64,
+    fw_omega_max: f64,
 
     trace: VecDeque<TraceFrame>,
     trace_capacity: usize,
@@ -463,6 +502,19 @@ impl SimWorld {
         let dt = spec.dt_reduced;
 
         let seg_inv_mass: Vec<f64> = seg_mass.iter().map(|&m| 1.0 / m).collect();
+        let (fw_inertia_red, fw_omega) = match clock.drive_mode {
+            ClockDriveMode::Kinematic => (0.0, 0.0),
+            ClockDriveMode::ResonantFlywheel {
+                inertia_kg_m2,
+                target_omega,
+                ..
+            } => {
+                let i_unit = scale.mass_kg * scale.length_m * scale.length_m;
+                let i_red = (inertia_kg_m2 / i_unit).max(1.0e-6);
+                (i_red, target_omega)
+            }
+        };
+
         let mut world = Self {
             spec,
             scale,
@@ -488,6 +540,12 @@ impl SimWorld {
             seg_diss_step: vec![0.0; total_segs],
             active_contacts: Vec::new(),
             energy: EnergyTelemetry::default(),
+            fw_theta: 0.0,
+            fw_omega,
+            fw_tau_cons: 0.0,
+            fw_inertia_red,
+            fw_omega_min: fw_omega,
+            fw_omega_max: fw_omega,
             trace: VecDeque::with_capacity(512),
             trace_capacity: 512,
             trace_stride: 10,
@@ -496,6 +554,8 @@ impl SimWorld {
         world.rebuild_thermostat_cache();
         world.evaluate_forces_and_potentials(0.0);
         world.energy.kinetic = world.compute_kinetic();
+        world.energy.flywheel_kinetic =
+            0.5 * world.fw_inertia_red * world.fw_omega * world.fw_omega;
         world.energy.initial_mechanical = world.energy.mechanical();
         world.record_trace_frame();
         Ok(world)
@@ -596,12 +656,53 @@ impl SimWorld {
         self.evaluate_forces_and_potentials(self.time);
     }
 
-    /// Resets cumulative clock work and dissipation counters to start a fresh measurement window.
+    /// Resets cumulative clock work, dissipation, and flywheel recycling counters to start a fresh
+    /// measurement window.
     pub fn reset_energy_counters(&mut self) {
         self.energy.kinetic = self.compute_kinetic();
+        self.energy.flywheel_kinetic = 0.5 * self.fw_inertia_red * self.fw_omega * self.fw_omega;
         self.energy.initial_mechanical = self.energy.mechanical();
         self.energy.cumulative_clock_work = 0.0;
         self.energy.cumulative_dissipation = 0.0;
+        self.energy.flywheel_bearing_loss = 0.0;
+        self.energy.external_drive_work = 0.0;
+        self.energy.flywheel_energy_injected = 0.0;
+        self.energy.flywheel_energy_returned = 0.0;
+        self.fw_omega_min = self.fw_omega;
+        self.fw_omega_max = self.fw_omega;
+    }
+
+    /// Returns the coupled resonant flywheel state `(theta_rad, omega_red)`, or `None` in
+    /// [`ClockDriveMode::Kinematic`] mode.
+    #[must_use]
+    pub const fn flywheel_state(&self) -> Option<(f64, f64)> {
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => None,
+            ClockDriveMode::ResonantFlywheel { .. } => Some((self.fw_theta, self.fw_omega)),
+        }
+    }
+
+    /// Returns peak-to-peak fractional angular velocity ripple `|(max - min) / target_omega|`
+    /// since initialization or the last [`Self::reset_energy_counters`] call.
+    #[must_use]
+    pub fn flywheel_omega_ripple(&self) -> Option<f64> {
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => None,
+            ClockDriveMode::ResonantFlywheel { target_omega, .. } => {
+                Some((self.fw_omega_max - self.fw_omega_min).abs() / target_omega.abs().max(1e-12))
+            }
+        }
+    }
+
+    /// Current active clock phase angle in degrees `[0, 360)` (uses flywheel angle when active).
+    #[must_use]
+    pub fn current_phase_degrees(&self) -> f64 {
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => self.clock.phase_degrees(self.time),
+            ClockDriveMode::ResonantFlywheel { .. } => {
+                (self.fw_theta / TAU).rem_euclid(1.0) * 360.0
+            }
+        }
     }
 
     /// Sets initial velocity for a rod (primarily for deterministic physics benchmarks).
@@ -748,33 +849,107 @@ impl SimWorld {
         let half_dt = 0.5 * dt;
         let n = self.q.len();
 
-        // 1. B (half kick with conservative forces at t) + A1 (half drift).
-        for i in 0..n {
-            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
-            self.q[i] += half_dt * self.v[i];
-        }
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => {
+                // 1. B (half kick with conservative forces at t) + A1 (half drift).
+                for i in 0..n {
+                    self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                    self.q[i] += half_dt * self.v[i];
+                }
 
-        // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
-        let dq_step = self.apply_o_step(dt, record_telemetry);
-        self.energy.cumulative_dissipation += dq_step;
+                // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
+                let dq_step = self.apply_o_step(dt, record_telemetry);
+                self.energy.cumulative_dissipation += dq_step;
 
-        // 3. Exact clock advance t -> t + dt at frozen midpoint q_1:
-        //    dW_clk = U_clk(q_1, t + dt) - U_clk(q_1, t) using pre-evaluated phase clock cache.
-        let t_next = self.time + dt;
-        let clk_prev = self.sample_clock_table(self.time);
-        let clk_next = self.sample_clock_table(t_next);
-        self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
-        self.time = t_next;
+                // 3. Exact clock advance t -> t + dt at frozen midpoint q_1:
+                //    dW_clk = U_clk(q_1, t + dt) - U_clk(q_1, t) using pre-evaluated phase clock cache.
+                let t_next = self.time + dt;
+                let clk_prev = self.sample_clock_table_at_u(self.clock.cycle_fraction(self.time));
+                let clk_next = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_next));
+                self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
+                self.time = t_next;
 
-        // 4. A2 (second half drift).
-        for i in 0..n {
-            self.q[i] += half_dt * self.v[i];
-        }
+                // 4. A2 (second half drift).
+                for i in 0..n {
+                    self.q[i] += half_dt * self.v[i];
+                }
 
-        // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
-        self.evaluate_forces_with_clock(&clk_next, record_telemetry);
-        for i in 0..n {
-            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
+                self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
+                for i in 0..n {
+                    self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                }
+            }
+            ClockDriveMode::ResonantFlywheel {
+                quality_factor,
+                target_omega,
+                drive_torque_limit,
+                ..
+            } => {
+                let i_red = self.fw_inertia_red;
+                let inv_i = 1.0 / i_red;
+
+                // 1. Coupled B + A1 for all rods AND flywheel rotational DOF (theta, omega).
+                for i in 0..n {
+                    self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                    self.q[i] += half_dt * self.v[i];
+                }
+                self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
+                self.fw_theta += half_dt * self.fw_omega;
+
+                // 2. Midpoint O-step: rod thermostat + flywheel Q-factor bearing drag + replenishment drive.
+                let dq_step = self.apply_o_step(dt, record_telemetry);
+                self.energy.cumulative_dissipation += dq_step;
+
+                let w_before = self.fw_omega;
+                let q_eff = quality_factor.max(1.0);
+                let gamma_fw = i_red * target_omega.abs() / q_eff;
+                let c_fw = (-gamma_fw * dt * inv_i).exp();
+                let w_damped = w_before * c_fw;
+                let dq_bearing = 0.5 * i_red * (w_before * w_before - w_damped * w_damped);
+
+                // Low-bandwidth replenishment proportional controller keeps mean speed near target_omega
+                // while leaving intra-cycle load ripple physically faithful.
+                let kp = 0.02 * i_red * target_omega.abs();
+                let tau_drv =
+                    (kp * (target_omega - w_damped)).clamp(-drive_torque_limit, drive_torque_limit);
+                let w_new = w_damped + dt * tau_drv * inv_i;
+                let dw_ext = 0.5 * i_red * (w_new * w_new - w_damped * w_damped);
+
+                self.fw_omega = w_new;
+                self.energy.flywheel_bearing_loss += dq_bearing;
+                self.energy.external_drive_work += dw_ext;
+
+                // 3. Coupled A2 (second half drift).
+                for i in 0..n {
+                    self.q[i] += half_dt * self.v[i];
+                }
+                self.fw_theta += half_dt * self.fw_omega;
+                self.time += dt;
+
+                // 4. Recompute conservative rod forces + reaction torque tau_load at (q_{n+1}, theta_{n+1}).
+                let tau_prev = self.fw_tau_cons;
+                let u_next = (self.fw_theta / TAU).rem_euclid(1.0);
+                let clk_next = self.sample_clock_table_at_u(u_next);
+                self.evaluate_forces_with_clock(&clk_next, record_telemetry, true);
+
+                // Track elastic/kinetic energy exchanged between flywheel and clock springs.
+                let de_exchange = -0.5 * (tau_prev + self.fw_tau_cons) * self.fw_omega * dt;
+                if de_exchange > 0.0 {
+                    self.energy.flywheel_energy_injected += de_exchange;
+                } else {
+                    self.energy.flywheel_energy_returned += -de_exchange;
+                }
+
+                // 5. Coupled second half kick B.
+                for i in 0..n {
+                    self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                }
+                self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
+                self.fw_omega_min = self.fw_omega_min.min(self.fw_omega);
+                self.fw_omega_max = self.fw_omega_max.max(self.fw_omega);
+                self.energy.flywheel_kinetic = 0.5 * i_red * self.fw_omega * self.fw_omega;
+            }
         }
 
         self.step_count += 1;
@@ -883,23 +1058,36 @@ impl SimWorld {
         total_dq
     }
 
-    /// Pre-evaluates all `(phase, channel)` clock waveforms at time `t` into a small stack table.
-    fn sample_clock_table(&self, t: f64) -> (f64, [[f64; 4]; 64]) {
-        let mut table = [[0.0_f64; 4]; 64];
+    /// Pre-evaluates all `(phase, channel)` clock waveforms and `dc/dtheta` derivatives at
+    /// normalized cycle fraction `u in [0, 1)` into a small stack table.
+    fn sample_clock_table_at_u(&self, u: f64) -> (f64, [[f64; 4]; 64], [[f64; 4]; 64]) {
+        let mut vals = [[0.0_f64; 4]; 64];
+        let mut derivs = [[0.0_f64; 4]; 64];
         let np = self.clock.num_phases().min(64);
-        for (p, slot) in table.iter_mut().enumerate().take(np) {
-            slot[0] = self.clock.value(p, ClockChannel::Main, t);
-            slot[1] = self.clock.value(p, ClockChannel::Push, t);
-            slot[2] = self.clock.value(p, ClockChannel::Reset, t);
-            slot[3] = self.clock.value(p, ClockChannel::DetentGate, t);
+        let inv_tau = 1.0 / TAU;
+        for p in 0..np {
+            let (v0, d0) = self
+                .clock
+                .value_and_deriv_at_cycle_fraction(p, ClockChannel::Main, u);
+            let (v1, d1) = self
+                .clock
+                .value_and_deriv_at_cycle_fraction(p, ClockChannel::Push, u);
+            let (v2, d2) = self
+                .clock
+                .value_and_deriv_at_cycle_fraction(p, ClockChannel::Reset, u);
+            let (v3, d3) =
+                self.clock
+                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::DetentGate, u);
+            vals[p] = [v0, v1, v2, v3];
+            derivs[p] = [d0 * inv_tau, d1 * inv_tau, d2 * inv_tau, d3 * inv_tau];
         }
-        (t, table)
+        (u, vals, derivs)
     }
 
     #[inline]
     fn clock_from_table(
         &self,
-        sample: &(f64, [[f64; 4]; 64]),
+        sample: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
         phase: usize,
         channel: ClockChannel,
     ) -> f64 {
@@ -912,13 +1100,45 @@ impl SimWorld {
         if phase < 64 {
             sample.1[phase][ch]
         } else {
-            self.clock.value(phase, channel, sample.0)
+            self.clock
+                .value_and_deriv_at_cycle_fraction(phase, channel, sample.0)
+                .0
+        }
+    }
+
+    #[inline]
+    fn clock_deriv_from_table(
+        &self,
+        sample: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
+        phase: usize,
+        channel: ClockChannel,
+    ) -> f64 {
+        let ch = match channel {
+            ClockChannel::Main => 0,
+            ClockChannel::Push => 1,
+            ClockChannel::Reset => 2,
+            ClockChannel::DetentGate => 3,
+        };
+        if phase < 64 {
+            sample.2[phase][ch]
+        } else {
+            self.clock
+                .value_and_deriv_at_cycle_fraction(phase, channel, sample.0)
+                .1
+                / TAU
+        }
+    }
+
+    fn current_cycle_fraction(&self, t: f64) -> f64 {
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => self.clock.cycle_fraction(t),
+            ClockDriveMode::ResonantFlywheel { .. } => (self.fw_theta / TAU).rem_euclid(1.0),
         }
     }
 
     /// Evaluates only the clock/input spring potential energy at time `t` (used on live input toggles).
     fn evaluate_clock_energy_only(&self, t: f64) -> f64 {
-        let clk = self.sample_clock_table(t);
+        let clk = self.sample_clock_table_at_u(self.current_cycle_fraction(t));
         let mut u_clk = 0.0;
         for d in &self.drives {
             let qi = self.q[d.seg_idx];
@@ -946,7 +1166,11 @@ impl SimWorld {
 
     /// Evaluates exact clock work delta `U_clk(q, t_next) - U_clk(q, t_prev)` plus modulated
     /// detent barrier work `U_det(q, t_next) - U_det(q, t_prev)` at frozen midpoint `q`.
-    fn clock_work_delta(&self, prev: &(f64, [[f64; 4]; 64]), next: &(f64, [[f64; 4]; 64])) -> f64 {
+    fn clock_work_delta(
+        &self,
+        prev: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
+        next: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
+    ) -> f64 {
         let mut dw = 0.0;
         for d in &self.drives {
             if matches!(d.kind, DriveKind::ConstantTarget) {
@@ -1008,11 +1232,20 @@ impl SimWorld {
 
     /// Evaluates all conservative forces and updates potential energy & active contact telemetry.
     fn evaluate_forces_and_potentials(&mut self, t: f64) {
-        let clk = self.sample_clock_table(t);
-        self.evaluate_forces_with_clock(&clk, true);
+        let clk = self.sample_clock_table_at_u(self.current_cycle_fraction(t));
+        let compute_torque = matches!(
+            self.clock.drive_mode,
+            ClockDriveMode::ResonantFlywheel { .. }
+        );
+        self.evaluate_forces_with_clock(&clk, true, compute_torque);
     }
 
-    fn evaluate_forces_with_clock(&mut self, clk: &(f64, [[f64; 4]; 64]), record_telemetry: bool) {
+    fn evaluate_forces_with_clock(
+        &mut self,
+        clk: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
+        record_telemetry: bool,
+        compute_flywheel_torque: bool,
+    ) {
         let track_side_load = matches!(self.regime, Regime::Macro { .. });
         self.f_cons.fill(0.0);
         if record_telemetry {
@@ -1028,21 +1261,27 @@ impl SimWorld {
         let mut u_stop = 0.0;
         let mut u_clock = 0.0;
         let mut u_steric = 0.0;
+        let mut tau_load = 0.0;
 
         // 1. Per-rod axial springs, bistable/modulated detents, and travel stops.
         for r in &self.rods {
             let start = r.seg_start;
             let count = r.seg_count;
-            let eff_detent = if r.detent_barrier_seg > 0.0 {
+            let (eff_detent, det_dtheta) = if r.detent_barrier_seg > 0.0 {
                 match r.detent_gate_phase {
                     Some(gate_phase) => {
-                        r.detent_barrier_seg
-                            * self.clock_from_table(clk, gate_phase, ClockChannel::DetentGate)
+                        let g = self.clock_from_table(clk, gate_phase, ClockChannel::DetentGate);
+                        let dg = if compute_flywheel_torque {
+                            self.clock_deriv_from_table(clk, gate_phase, ClockChannel::DetentGate)
+                        } else {
+                            0.0
+                        };
+                        (r.detent_barrier_seg * g, r.detent_barrier_seg * dg)
                     }
-                    None => r.detent_barrier_seg,
+                    None => (r.detent_barrier_seg, 0.0),
                 }
             } else {
-                0.0
+                (0.0, 0.0)
             };
 
             for i in 0..count {
@@ -1050,12 +1289,15 @@ impl SimWorld {
                 let qi = self.q[idx];
 
                 // Detent potential U = 16 * E_eff * q^2 * (1 - q)^2, clamped smoothly outside [-0.15, 1.15].
-                if eff_detent > 0.0 {
+                if eff_detent > 0.0 || det_dtheta != 0.0 {
                     let q_clamped = qi.clamp(-0.15, 1.15);
                     let one_minus = 1.0 - q_clamped;
-                    let u = 16.0 * eff_detent * q_clamped * q_clamped * one_minus * one_minus;
-                    u_detent += u;
-                    if (-0.15..=1.15).contains(&qi) {
+                    let base = 16.0 * q_clamped * q_clamped * one_minus * one_minus;
+                    u_detent += eff_detent * base;
+                    if compute_flywheel_torque && det_dtheta != 0.0 {
+                        tau_load -= det_dtheta * base;
+                    }
+                    if eff_detent > 0.0 && (-0.15..=1.15).contains(&qi) {
                         // -dU/dq = -32 * E_eff * q * (1 - q) * (1 - 2q)
                         let f_det = -32.0 * eff_detent * qi * one_minus * (1.0 - 2.0 * qi);
                         self.f_cons[idx] += f_det;
@@ -1085,7 +1327,7 @@ impl SimWorld {
             }
         }
 
-        // 2. Clock and input spring drives.
+        // 2. Clock and input spring drives (plus analytic reaction torque -dU_clk/dtheta).
         for d in &self.drives {
             let qi = self.q[d.seg_idx];
             match d.kind {
@@ -1094,6 +1336,10 @@ impl SimWorld {
                     let diff = qi - c;
                     u_clock += 0.5 * d.stiffness * diff * diff;
                     self.f_cons[d.seg_idx] -= d.stiffness * diff;
+                    if compute_flywheel_torque {
+                        let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                        tau_load += d.stiffness * diff * dc;
+                    }
                 }
                 DriveKind::PushForward => {
                     let c = self.clock_from_table(clk, d.phase, d.channel);
@@ -1101,6 +1347,10 @@ impl SimWorld {
                     if s > 0.0 {
                         u_clock += 0.5 * d.stiffness * s * s;
                         self.f_cons[d.seg_idx] += d.stiffness * s;
+                        if compute_flywheel_torque {
+                            let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                            tau_load -= d.stiffness * s * dc;
+                        }
                     }
                 }
                 DriveKind::ResetBackward => {
@@ -1110,6 +1360,10 @@ impl SimWorld {
                     if s > 0.0 {
                         u_clock += 0.5 * d.stiffness * s * s;
                         self.f_cons[d.seg_idx] -= d.stiffness * s;
+                        if compute_flywheel_torque {
+                            let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                            tau_load -= d.stiffness * s * dc;
+                        }
                     }
                 }
                 DriveKind::ConstantTarget => {
@@ -1172,6 +1426,9 @@ impl SimWorld {
         self.energy.u_stop = u_stop;
         self.energy.u_clock = u_clock;
         self.energy.u_steric = u_steric;
+        if compute_flywheel_torque {
+            self.fw_tau_cons = tau_load;
+        }
     }
 
     fn compute_kinetic(&self) -> f64 {
@@ -1208,7 +1465,7 @@ impl SimWorld {
         }
         self.trace.push_back(TraceFrame {
             time_reduced: self.time,
-            phase_deg: self.clock.phase_degrees(self.time),
+            phase_deg: self.current_phase_degrees(),
             rod_q,
             rod_v,
             rod_steric_force,
@@ -1216,6 +1473,10 @@ impl SimWorld {
             rod_diss_rate,
             contacts: self.active_contacts.clone(),
             energy: self.energy,
+            flywheel_omega: match self.clock.drive_mode {
+                ClockDriveMode::Kinematic => None,
+                ClockDriveMode::ResonantFlywheel { .. } => Some(self.fw_omega as f32),
+            },
         });
     }
 }

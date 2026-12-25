@@ -1098,4 +1098,134 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn r2_gate_resonant_flywheel_recycles_over_98pct_and_holds_low_ripple_on_580_rod_rev_alu4() {
+        use steric_sim::{ClockDriveMode, Regime, build_reversible_pipelined_ring};
+
+        // 1. 580-rod dual-rail rev_alu4 driven by a coupled high-Q (Q = 1e6) resonant diamondoid
+        //    flywheel (~65 nm radius): verify > 98% elastic energy recycled, < 0.5% omega ripple,
+        //    exact 300 K ADD output, and closed First-Law residual < 1e-4!
+        let period = 2800.0;
+        let mut alu_layout =
+            synthesize_rev_alu4(MaterialPreset::DiamondNm, period, SequentialPdk::Pdk0Linear)
+                .unwrap();
+        assert!(alu_layout.spec.rods.len() > 500);
+        for i in 0..4 {
+            alu_layout.set_input_in_spec(&format!("a{i}"), ((5u8 >> i) & 1) == 1);
+            alu_layout.set_input_in_spec(&format!("b{i}"), ((6u8 >> i) & 1) == 1);
+        }
+        alu_layout.set_input_in_spec("op0", false);
+        alu_layout.set_input_in_spec("op1", false);
+
+        // Attach Q = 1e6 resonant flywheel (~65 nm diamondoid nanocylinder, I_red = 8e10).
+        let scale = alu_layout.spec.scale;
+        alu_layout.spec.clock =
+            alu_layout
+                .spec
+                .clock
+                .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                    scale, 8.0e10, 1.0e6, period, 100.0,
+                ));
+        // Zero-noise deterministic phonon drag verifies exact elastic recycling & closed First-Law.
+        alu_layout.spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+
+        let mut world = SimWorld::new(alu_layout.spec.clone(), 2026).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let half_steps = (0.50 * period / world.dt_reduced()).round() as u64;
+        world.step_n(half_steps);
+
+        // Verify ALU computed exact 6 + 5 = 11 under finite-inertia flywheel drive!
+        let mut got = 0u8;
+        for i in 0..4 {
+            if alu_layout.read_output(&world, &format!("b{i}")).unwrap() {
+                got |= 1 << i;
+            }
+        }
+        assert_eq!(
+            got, 11,
+            "rev_alu4 under ResonantFlywheel computed wrong ADD"
+        );
+
+        // Complete full forward + uncompute retraction cycle.
+        world.step_n(half_steps);
+
+        let e = world.energy();
+        let recycled = e.net_energy_recycled_fraction();
+        let ripple = world.flywheel_omega_ripple().unwrap();
+        let residual = e.first_law_residual().abs();
+
+        assert!(
+            recycled > 0.98,
+            "expected > 98% elastic energy recycled into Q=1e6 flywheel, got {:.3}% (in={:.3}, out={:.3})",
+            recycled * 100.0,
+            e.flywheel_energy_injected,
+            e.flywheel_energy_returned
+        );
+        assert!(
+            ripple < 0.005,
+            "expected < 0.5% flywheel omega ripple on 580-rod dual-rail rev_alu4, got {:.4}%",
+            ripple * 100.0
+        );
+        assert!(
+            residual < 1.0e-4,
+            "closed First-Law residual (including flywheel kinetic + bearing loss) exceeded 1e-4: {residual:.3e}"
+        );
+
+        // 2. Compare dual-rail balanced 96-rod 8-phase pipeline vs an unbalanced single-rail
+        //    control with identical flywheel inertia: dual-rail balance suppresses phase ringing!
+        let pipe_period = 240.0;
+        let lanes = [true, false, true, true, false, false];
+        let mut dual_spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, pipe_period, false);
+        let fw_mode = ClockDriveMode::resonant_flywheel_reduced(
+            dual_spec.scale,
+            6.0e5,
+            1.0e6,
+            pipe_period,
+            50.0,
+        );
+        dual_spec.clock = dual_spec.clock.with_drive_mode(fw_mode);
+        dual_spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+
+        // Unbalanced single-rail control: remove half the phases' rods (all 8 stages driven on
+        // phase 0 simultaneously -> huge reactive torque swing on the exact same flywheel!).
+        let mut unbal_spec = dual_spec.clone();
+        for d in &mut unbal_spec.drives {
+            d.phase = 0;
+        }
+        unbal_spec.interlocks.clear();
+        // Block half the rods permanently via hard travel stops so spring load surges every cycle!
+        for (i, r) in unbal_spec.rods.iter_mut().enumerate() {
+            r.phase = 0;
+            r.initial_q = 0.0;
+            if i % 2 == 0 {
+                r.travel_limits[1] = 0.02;
+            }
+        }
+
+        let run_ripple = |spec: steric_sim::CircuitSpec| -> f64 {
+            let mut w = SimWorld::new(spec, 7).unwrap();
+            w.set_trace_recording(0, 1);
+            let steps = (pipe_period / w.dt_reduced()).round() as u64;
+            w.step_n(steps);
+            w.flywheel_omega_ripple().unwrap()
+        };
+
+        let dual_ripple = run_ripple(dual_spec);
+        let unbal_ripple = run_ripple(unbal_spec);
+        assert!(
+            dual_ripple < 0.005 && unbal_ripple > dual_ripple * 3.0,
+            "dual-rail balance ({:.4}%) should strongly suppress flywheel ripple vs unbalanced single-phase control ({:.4}%)",
+            dual_ripple * 100.0,
+            unbal_ripple * 100.0
+        );
+    }
 }

@@ -20,7 +20,7 @@ pub use calibrate::{
     StericPmfFit, calibrate_diamond_profile, export_lammps_diamond_deck, fit_macro_friction,
     fit_phonon_drag, fit_steric_pmf, parse_two_col_csv, synthetic_diamond_lj_pmf,
 };
-pub use clock::{ClockChannel, ClockSchedule, ClockTopology};
+pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
     Regime, RodRole, RodSpec,
