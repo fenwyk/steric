@@ -1,19 +1,39 @@
 //! Custom instanced `wgpu 31` 3D CAD renderer for `steric-app`.
 //!
-//! Renders chamfered rods, moving knobs, cutaway guide rails, and active steric contact glyphs
-//! into a shared-device `foreign_viewport` texture with zero CPU readback, plus an on-demand
-//! `R32Uint` GPU ID-picking pass.
+//! Renders chamfered rods, moving knobs, cutaway guide rails, active steric contact glyphs,
+//! and an animated 3D resonant flywheel + phase-offset eccentric camshaft into a shared-device
+//! `foreign_viewport` texture with zero CPU readback, plus an on-demand `R32Uint` GPU
+//! ID-picking pass.
 
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
-use steric_sim::{Axis, CircuitSpec, MotionKind, RodRole, SimWorld, TraceFrame};
+use steric_sim::{Axis, CircuitSpec, ClockDriveMode, MotionKind, RodRole, SimWorld, TraceFrame};
 
 use crate::camera::{OrbitCamera, circuit_bounds};
-use crate::mesh::{MeshData, MeshVertex, build_chamfered_box, build_cylinder, build_octahedron};
+use crate::mesh::{
+    MeshData, MeshVertex, build_chamfered_box, build_cylinder, build_cylinder_y,
+    build_flywheel_rim_y, build_octahedron,
+};
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
+
+/// Instance `kind_bits` (bits 4..7 of `BoxInstance::meta`) for the rotating hollow flywheel rim.
+const KIND_FLYWHEEL_RIM: u32 = 7;
+/// Instance `kind_bits` for rotating flywheel spokes, central hub boss, and camshaft axle.
+const KIND_FLYWHEEL_SPOKE: u32 = 8;
+/// Instance `kind_bits` for the rotating rim index notch & speed-deviation indicator.
+const KIND_FLYWHEEL_NOTCH: u32 = 9;
+/// Instance `kind_bits` for phase-offset rotating eccentric cam lobes.
+const KIND_CAM_LOBE: u32 = 10;
+/// Instance `kind_bits` for static camshaft bearing pillow blocks and journal collars.
+const KIND_CAM_BEARING: u32 = 11;
+
+/// Number of radial spokes on the resonant flywheel rotor.
+const FLYWHEEL_SPOKE_COUNT: usize = 6;
+/// Inner-to-outer radius ratio of the hollow machined flywheel rim mesh.
+const FLYWHEEL_INNER_RATIO: f32 = 0.76;
 
 /// Visualization color mapping mode for the 3D CAD viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +106,8 @@ struct Uniforms {
     clip_max: [f32; 4],
     params: [f32; 4],
     light_dir: [f32; 4],
+    flywheel_pose: [f32; 4],
+    flywheel_dyn: [f32; 4],
 }
 
 #[repr(C)]
@@ -179,12 +201,22 @@ pub struct StericRenderer {
 
     box_mesh: GpuMesh,
     cyl_mesh: GpuMesh,
+    cyl_y_mesh: GpuMesh,
+    flywheel_rim_mesh: GpuMesh,
     octa_mesh: GpuMesh,
 
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
     pin_instances: wgpu::Buffer,
     pin_count: u32,
+    flywheel_box_instances: wgpu::Buffer,
+    flywheel_box_count: u32,
+    flywheel_cyl_instances: wgpu::Buffer,
+    flywheel_cyl_count: u32,
+    flywheel_rim_instances: wgpu::Buffer,
+    flywheel_rim_count: u32,
+    flywheel_shaft_center: Vec3,
+    flywheel_is_resonant: bool,
     guide_instances: wgpu::Buffer,
     guide_count: u32,
     contact_instances: wgpu::Buffer,
@@ -456,6 +488,13 @@ impl StericRenderer {
         let box_mesh =
             GpuMesh::upload(&device, &queue, "chamfered_box", &build_chamfered_box(0.08));
         let cyl_mesh = GpuMesh::upload(&device, &queue, "pivot_cyl", &build_cylinder(18));
+        let cyl_y_mesh = GpuMesh::upload(&device, &queue, "camshaft_cyl_y", &build_cylinder_y(24));
+        let flywheel_rim_mesh = GpuMesh::upload(
+            &device,
+            &queue,
+            "flywheel_rim_y",
+            &build_flywheel_rim_y(36, FLYWHEEL_INNER_RATIO),
+        );
         let octa_mesh = GpuMesh::upload(&device, &queue, "contact_octa", &build_octahedron());
 
         let contact_cap = 128;
@@ -480,6 +519,24 @@ impl StericRenderer {
         });
         let dummy_pin = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_dummy_pin"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_fw_box = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_fw_box"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_fw_cyl = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_fw_cyl"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_fw_rim = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_fw_rim"),
             size: std::mem::size_of::<BoxInstance>() as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -513,11 +570,21 @@ impl StericRenderer {
             rod_state_cap,
             box_mesh,
             cyl_mesh,
+            cyl_y_mesh,
+            flywheel_rim_mesh,
             octa_mesh,
             opaque_instances: dummy_buf,
             opaque_count: 0,
             pin_instances: dummy_pin,
             pin_count: 0,
+            flywheel_box_instances: dummy_fw_box,
+            flywheel_box_count: 0,
+            flywheel_cyl_instances: dummy_fw_cyl,
+            flywheel_cyl_count: 0,
+            flywheel_rim_instances: dummy_fw_rim,
+            flywheel_rim_count: 0,
+            flywheel_shaft_center: Vec3::ZERO,
+            flywheel_is_resonant: false,
             guide_instances: dummy_guide,
             guide_count: 0,
             contact_instances,
@@ -760,6 +827,31 @@ impl StericRenderer {
         self.guide_count = guides.len() as u32;
         self.guide_instances =
             upload_instances(&self.device, &self.queue, "steric_guides", &guides);
+
+        let fw_asm = build_flywheel_camshaft_assembly(spec, bmin, bmax);
+        self.flywheel_shaft_center = fw_asm.shaft_center;
+        self.flywheel_is_resonant = fw_asm.is_resonant;
+        self.flywheel_box_count = fw_asm.box_instances.len() as u32;
+        self.flywheel_box_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_flywheel_boxes",
+            &fw_asm.box_instances,
+        );
+        self.flywheel_cyl_count = fw_asm.cyl_instances.len() as u32;
+        self.flywheel_cyl_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_flywheel_cyls",
+            &fw_asm.cyl_instances,
+        );
+        self.flywheel_rim_count = fw_asm.rim_instances.len() as u32;
+        self.flywheel_rim_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_flywheel_rims",
+            &fw_asm.rim_instances,
+        );
     }
 
     fn upload_dynamic_state(
@@ -862,6 +954,10 @@ impl StericRenderer {
         // isolating 2-Tier 3D Mirror decks, generous padding when showing the full stack).
         let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
 
+        // Update animated 3D flywheel & camshaft rotation angle and normalized speed deviation
+        // directly in uniforms (zero per-frame instance buffer reallocations).
+        let (fw_theta, fw_omega_dev) = compute_flywheel_kinematics(world, scrub_frame);
+
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -874,6 +970,18 @@ impl StericRenderer {
                 if settings.is_dark { 1.0 } else { 0.0 },
             ],
             light_dir: [0.55, -0.42, 0.72, 0.0],
+            flywheel_pose: [
+                self.flywheel_shaft_center.x,
+                self.flywheel_shaft_center.y,
+                self.flywheel_shaft_center.z,
+                fw_theta,
+            ],
+            flywheel_dyn: [
+                fw_omega_dev,
+                if self.flywheel_is_resonant { 1.0 } else { 0.0 },
+                0.0,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -950,6 +1058,41 @@ impl StericRenderer {
                 pass.set_vertex_buffer(1, self.pin_instances.slice(..));
                 pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                 pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
+            }
+
+            if self.flywheel_rim_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.flywheel_rim_instances.slice(..));
+                pass.set_index_buffer(
+                    self.flywheel_rim_mesh.ib.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(
+                    0..self.flywheel_rim_mesh.index_count,
+                    0,
+                    0..self.flywheel_rim_count,
+                );
+            }
+
+            if self.flywheel_cyl_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.flywheel_cyl_instances.slice(..));
+                pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(
+                    0..self.cyl_y_mesh.index_count,
+                    0,
+                    0..self.flywheel_cyl_count,
+                );
+            }
+
+            if self.flywheel_box_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
+                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
             }
 
             if self.guide_count > 0 && settings.guide_alpha > 0.01 {
@@ -1444,4 +1587,562 @@ fn upload_instances(
         queue.write_buffer(&buf, 0, bytemuck::cast_slice(items));
     }
     buf
+}
+
+/// Static instanced geometry for the animated 3D power-clock flywheel & eccentric camshaft.
+///
+/// Built once per circuit load in [`StericRenderer::load_circuit`] and animated at 60 fps solely
+/// through uniform updates (`flywheel_pose` / `flywheel_dyn`) with zero per-frame GPU buffer
+/// reallocations.
+#[derive(Debug, Clone)]
+struct FlywheelCamshaftAssembly {
+    /// Chamfered box instances (flywheel spokes, rim index notch, static bearing blocks).
+    box_instances: Vec<BoxInstance>,
+    /// Y-aligned beveled cylinder instances (camshaft axle, flywheel hub, eccentric cam lobes,
+    /// static bearing journal collars).
+    cyl_instances: Vec<BoxInstance>,
+    /// Hollow annular flywheel rim instances (`1` in [`ClockDriveMode::ResonantFlywheel`], `0` in
+    /// [`ClockDriveMode::Kinematic`]).
+    rim_instances: Vec<BoxInstance>,
+    /// World-space centerline anchor `[shaft_x, shaft_y_mid, shaft_z]` of the camshaft axis.
+    shaft_center: Vec3,
+    /// Whether the heavy resonant flywheel rotor is present (`ClockDriveMode::ResonantFlywheel`).
+    is_resonant: bool,
+}
+
+/// Builds static 3D CAD instances for the power-clock flywheel rotor and phase-offset eccentric
+/// camshaft placed along the `-X` side of `[bounds_min, bounds_max]` with guaranteed clearance.
+///
+/// - [`ClockDriveMode::ResonantFlywheel`]: emits a prominent machined hollow flywheel rim,
+///   6 radial spokes, central hub boss, high-contrast speed-deviation index notch, main Y-aligned
+///   camshaft axle, `N = num_phases.clamp(1, 8)` eccentric cam lobes offset by `2*pi * p / N`,
+///   and two static bearing pillow blocks.
+/// - [`ClockDriveMode::Kinematic`]: omits the heavy resonant flywheel rotor and emits the compact
+///   horizontal eccentric camshaft, `N` phase-offset cam lobes, and static bearing blocks.
+#[must_use]
+fn build_flywheel_camshaft_assembly(
+    spec: &CircuitSpec,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> FlywheelCamshaftAssembly {
+    let is_resonant = matches!(
+        spec.clock.drive_mode,
+        ClockDriveMode::ResonantFlywheel { .. }
+    );
+    let lobe_count = spec.clock.num_phases().clamp(1, 8);
+
+    let span_x = (bounds_max.x - bounds_min.x).max(2.0);
+    let span_y = (bounds_max.y - bounds_min.y).max(2.0);
+    let ref_span = span_x.min(span_y).max(2.5);
+
+    let fw_radius = (ref_span * 0.14).clamp(1.15, 7.5);
+    let fw_inner_radius = fw_radius * FLYWHEEL_INNER_RATIO;
+    let fw_hub_radius = fw_radius * 0.25;
+    let fw_rim_width = (fw_radius * 0.24).clamp(0.28, 1.8);
+
+    let cam_scale = (fw_radius * 0.44).clamp(0.48, 2.8);
+    let axle_radius = (cam_scale * 0.26).clamp(0.12, 0.72);
+    let cam_radius = (cam_scale * 0.70).clamp(0.32, 1.95);
+    let cam_ecc = (cam_scale * 0.34).clamp(0.15, 0.95);
+
+    let notch_protrusion = fw_radius * 0.05;
+    let notch_outer = fw_radius + notch_protrusion;
+    let notch_z = (fw_radius * 0.14).clamp(0.14, 0.90);
+    let bearing_half_x = (axle_radius * 2.1).max(0.26);
+
+    let cam_max_r = cam_radius + cam_ecc;
+    let max_reach_x = if is_resonant {
+        notch_outer
+            .hypot(0.5 * notch_z)
+            .max(cam_max_r)
+            .max(bearing_half_x)
+    } else {
+        cam_max_r.max(bearing_half_x)
+    };
+    let clearance_x = (fw_radius * 0.45).clamp(0.85, 3.0);
+
+    let shaft_x = bounds_min.x - clearance_x - max_reach_x;
+    let shaft_z = 0.5 * (bounds_min.z + bounds_max.z);
+    let y_mid = 0.5 * (bounds_min.y + bounds_max.y);
+    let cam_span_y = (span_y * 0.76).clamp(2.8, (span_y * 0.90).max(2.8));
+
+    let cam_width = if lobe_count > 1 {
+        let pitch = cam_span_y / ((lobe_count - 1) as f32);
+        (pitch * 0.42)
+            .clamp(axle_radius * 0.75, cam_radius * 0.95)
+            .min(pitch * 0.65)
+    } else {
+        (cam_radius * 0.75).clamp(0.24, 1.2)
+    };
+
+    let bearing_width = (axle_radius * 1.5).clamp(0.20, 0.90);
+    let y_bearing_front = y_mid - 0.5 * cam_span_y - cam_width * 0.6 - bearing_width * 0.8;
+    let y_bearing_rear = y_mid + 0.5 * cam_span_y + cam_width * 0.6 + bearing_width * 0.8;
+    let y_fw = y_bearing_front - bearing_width * 0.75 - fw_rim_width * 0.95;
+
+    let y_axle_start = if is_resonant {
+        y_fw - fw_rim_width * 0.78
+    } else {
+        y_bearing_front - bearing_width * 0.75
+    };
+    let y_axle_end = y_bearing_rear + bearing_width * 0.75;
+    let axle_len = (y_axle_end - y_axle_start).max(1.0);
+    let axle_y_mid = 0.5 * (y_axle_start + y_axle_end);
+
+    let mut box_instances = Vec::with_capacity(if is_resonant {
+        FLYWHEEL_SPOKE_COUNT + 3
+    } else {
+        2
+    });
+    let mut cyl_instances = Vec::with_capacity(lobe_count + if is_resonant { 4 } else { 3 });
+    let mut rim_instances = Vec::with_capacity(usize::from(is_resonant));
+
+    // Main horizontal camshaft axle running along Y.
+    cyl_instances.push(BoxInstance {
+        base_center: [shaft_x, axle_y_mid, shaft_z],
+        size: [2.0 * axle_radius, axle_len, 2.0 * axle_radius],
+        meta: 3 | (KIND_FLYWHEEL_SPOKE << 4),
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+
+    // Phase-offset eccentric cam lobes distributed evenly along the camshaft.
+    for p in 0..lobe_count {
+        let phase_angle = (p as f32) * std::f32::consts::TAU / (lobe_count as f32);
+        let y_p = if lobe_count == 1 {
+            y_mid
+        } else {
+            y_mid - 0.5 * cam_span_y + cam_span_y * (p as f32) / ((lobe_count - 1) as f32)
+        };
+        let phase_bits = (p as u32) & 15;
+        cyl_instances.push(BoxInstance {
+            base_center: [shaft_x + cam_ecc, y_p, shaft_z],
+            size: [2.0 * cam_radius, cam_width, 2.0 * cam_radius],
+            meta: 3 | (KIND_CAM_LOBE << 4) | (phase_bits << 12),
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+    }
+
+    // Two static bearing pillow blocks + journal collars supporting the camshaft ends.
+    let collar_r = axle_radius * 1.55;
+    let block_w = 2.0 * bearing_half_x;
+    let block_h = axle_radius * 2.2;
+    for y_b in [y_bearing_front, y_bearing_rear] {
+        cyl_instances.push(BoxInstance {
+            base_center: [shaft_x, y_b, shaft_z],
+            size: [2.0 * collar_r, bearing_width, 2.0 * collar_r],
+            meta: 3 | (KIND_CAM_BEARING << 4),
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x, y_b, shaft_z - axle_radius * 0.85],
+            size: [block_w, bearing_width * 0.85, block_h],
+            meta: 3 | (KIND_CAM_BEARING << 4),
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+    }
+
+    if is_resonant {
+        // Hollow beveled flywheel rim mounted on the front (-Y) end of the camshaft.
+        rim_instances.push(BoxInstance {
+            base_center: [shaft_x, y_fw, shaft_z],
+            size: [2.0 * fw_radius, fw_rim_width, 2.0 * fw_radius],
+            meta: 3 | (KIND_FLYWHEEL_RIM << 4),
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+
+        // Central machined flywheel hub boss.
+        cyl_instances.push(BoxInstance {
+            base_center: [shaft_x, y_fw, shaft_z],
+            size: [
+                2.0 * fw_hub_radius,
+                fw_rim_width * 1.32,
+                2.0 * fw_hub_radius,
+            ],
+            meta: 3 | (KIND_FLYWHEEL_SPOKE << 4),
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+
+        // Six radial spokes connecting hub to inner rim wall.
+        let spoke_inner = fw_hub_radius * 0.82;
+        let spoke_outer = fw_inner_radius + fw_radius * 0.04;
+        let spoke_len = (spoke_outer - spoke_inner).max(0.1);
+        let spoke_mid_r = 0.5 * (spoke_inner + spoke_outer);
+        let spoke_y = fw_rim_width * 0.44;
+        let spoke_z = (fw_radius * 0.11).clamp(0.12, 0.75);
+        for k in 0..FLYWHEEL_SPOKE_COUNT {
+            let angle = (k as f32) * std::f32::consts::TAU / (FLYWHEEL_SPOKE_COUNT as f32);
+            box_instances.push(BoxInstance {
+                base_center: [shaft_x + spoke_mid_r, y_fw, shaft_z],
+                size: [spoke_len, spoke_y, spoke_z],
+                meta: 3 | (KIND_FLYWHEEL_SPOKE << 4),
+                rod_id: u32::MAX,
+                extra: angle,
+            });
+        }
+
+        // High-contrast rim index notch & speed-deviation indicator at angular reference 0 rad.
+        let notch_inner = fw_inner_radius + fw_radius * 0.03;
+        let notch_len = (notch_outer - notch_inner).max(0.1);
+        let notch_mid_r = 0.5 * (notch_inner + notch_outer);
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x + notch_mid_r, y_fw, shaft_z],
+            size: [notch_len, fw_rim_width * 1.14, notch_z],
+            meta: 3 | (KIND_FLYWHEEL_NOTCH << 4),
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+    }
+
+    FlywheelCamshaftAssembly {
+        box_instances,
+        cyl_instances,
+        rim_instances,
+        shaft_center: Vec3::new(shaft_x, y_mid, shaft_z),
+        is_resonant,
+    }
+}
+
+/// Computes `(theta_rad, omega_dev_norm)` driving the 3D flywheel & camshaft uniforms.
+///
+/// - Live [`ClockDriveMode::ResonantFlywheel`]: reads exact `(theta, omega)` from
+///   [`SimWorld::flywheel_state()`] and normalizes `(omega - target_omega) / target_omega`.
+/// - Live [`ClockDriveMode::Kinematic`]: reads [`SimWorld::current_phase_degrees()`] with zero
+///   speed deviation.
+/// - Scrubbed replay (`Some(frame)`): smoothly derives `theta_rad` from `frame.phase_deg` and
+///   replays normalized speed deviation from `frame.flywheel_omega` when resonant.
+#[must_use]
+fn compute_flywheel_kinematics(world: &SimWorld, scrub_frame: Option<&TraceFrame>) -> (f32, f32) {
+    let target_omega = match world.clock().drive_mode {
+        ClockDriveMode::ResonantFlywheel { target_omega, .. } => Some(target_omega),
+        ClockDriveMode::Kinematic => None,
+    };
+
+    let (theta_rad, omega_dev) = if let Some(tf) = scrub_frame {
+        let theta = (tf.phase_deg.rem_euclid(360.0)).to_radians() as f32;
+        let dev = match (target_omega, tf.flywheel_omega) {
+            (Some(t_omega), Some(w)) => {
+                ((f64::from(w) - t_omega) / t_omega.abs().max(1.0e-12)) as f32
+            }
+            _ => 0.0,
+        };
+        (theta, dev)
+    } else if let Some((theta_f64, omega_f64)) = world.flywheel_state() {
+        let theta = theta_f64.rem_euclid(std::f64::consts::TAU) as f32;
+        let dev = match target_omega {
+            Some(t_omega) => ((omega_f64 - t_omega) / t_omega.abs().max(1.0e-12)) as f32,
+            None => 0.0,
+        };
+        (theta, dev)
+    } else {
+        let theta = (world.current_phase_degrees().rem_euclid(360.0)).to_radians() as f32;
+        (theta, 0.0)
+    };
+
+    let safe_theta = if theta_rad.is_finite() {
+        theta_rad
+    } else {
+        0.0
+    };
+    let safe_dev = if omega_dev.is_finite() {
+        omega_dev.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (safe_theta, safe_dev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use steric_eda::{SequentialPdk, synthesize_rev_risc4};
+    use steric_sim::{MaterialPreset, PresetCircuit, build_preset_circuit};
+
+    /// Evaluates the exact world-space X coordinate of a vertex transformed identically to
+    /// `vs_main` in `shaders.wgsl` at flywheel rotation angle `theta_fw`.
+    fn transformed_world_x(
+        inst: &BoxInstance,
+        local_corner: Vec3,
+        shaft_center: Vec3,
+        theta_fw: f32,
+    ) -> f32 {
+        let p0 = Vec3::from_array(inst.base_center) + local_corner * Vec3::from_array(inst.size);
+        let kind_bits = (inst.meta >> 4) & 15;
+        if (KIND_FLYWHEEL_RIM..=KIND_CAM_LOBE).contains(&kind_bits) {
+            let theta = theta_fw + inst.extra;
+            let (s, c) = theta.sin_cos();
+            let rx = p0.x - shaft_center.x;
+            let rz = p0.z - shaft_center.z;
+            shaft_center.x + c * rx + s * rz
+        } else {
+            p0.x
+        }
+    }
+
+    fn assert_assembly_disjoint_from_bounds(
+        label: &str,
+        asm: &FlywheelCamshaftAssembly,
+        bounds_min: Vec3,
+    ) {
+        let box_mesh = build_chamfered_box(0.08);
+        let cyl_mesh = build_cylinder_y(24);
+        let rim_mesh = build_flywheel_rim_y(36, FLYWHEEL_INNER_RATIO);
+
+        let groups: [(&str, &[BoxInstance], &[MeshVertex]); 3] = [
+            ("box", &asm.box_instances, &box_mesh.vertices),
+            ("cyl", &asm.cyl_instances, &cyl_mesh.vertices),
+            ("rim", &asm.rim_instances, &rim_mesh.vertices),
+        ];
+
+        for (group_name, instances, vertices) in groups {
+            for inst in instances {
+                assert_eq!(
+                    inst.rod_id,
+                    u32::MAX,
+                    "{label}/{group_name}: flywheel/camshaft instances must not collide with pickable rod IDs"
+                );
+                for step in 0..16 {
+                    let theta = (step as f32) * std::f32::consts::TAU / 16.0;
+                    for v in vertices {
+                        let wx = transformed_world_x(
+                            inst,
+                            Vec3::from_array(v.pos),
+                            asm.shaft_center,
+                            theta,
+                        );
+                        assert!(
+                            wx.is_finite(),
+                            "{label}/{group_name}: non-finite world X at theta={theta}"
+                        );
+                        assert!(
+                            wx <= bounds_min.x - 0.8,
+                            "{label}/{group_name}: mesh vertex intersects or crowds circuit bounds_min.x ({}): wx={wx:.4} at theta={theta:.3}",
+                            bounds_min.x
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resonant_flywheel_assembly_for_rev_risc4_has_expected_parts_and_clearance() {
+        let period = 2800.0;
+        let res =
+            synthesize_rev_risc4(MaterialPreset::DiamondNm, period, SequentialPdk::Pdk1Rotary);
+        assert!(res.is_ok(), "synthesize_rev_risc4 failed: {res:?}");
+        let Ok(mut layout) = res else {
+            return;
+        };
+        let scale = layout.spec.scale;
+        layout.spec.clock =
+            layout
+                .spec
+                .clock
+                .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                    scale, 6.0e10, 1.0e6, period, 100.0,
+                ));
+
+        let (bmin, bmax) = circuit_bounds(&layout.spec);
+        let asm = build_flywheel_camshaft_assembly(&layout.spec, bmin, bmax);
+
+        assert!(asm.is_resonant);
+        assert_eq!(
+            asm.rim_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_RIM)
+                .count(),
+            1
+        );
+        assert_eq!(
+            asm.box_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_NOTCH)
+                .count(),
+            1
+        );
+        // 1 horizontal camshaft axle + 1 central flywheel hub boss in `cyl_instances`.
+        assert_eq!(
+            asm.cyl_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_SPOKE)
+                .count(),
+            2
+        );
+        // 2 static bearing pillow blocks + 2 static bearing journal collars.
+        assert_eq!(
+            asm.box_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_CAM_BEARING)
+                .count(),
+            2
+        );
+        assert_eq!(
+            asm.cyl_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_CAM_BEARING)
+                .count(),
+            2
+        );
+
+        let spoke_angles: Vec<f32> = asm
+            .box_instances
+            .iter()
+            .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_SPOKE)
+            .map(|i| i.extra)
+            .collect();
+        assert_eq!(spoke_angles.len(), FLYWHEEL_SPOKE_COUNT);
+        for (k, &ang) in spoke_angles.iter().enumerate() {
+            let expected = (k as f32) * std::f32::consts::TAU / (FLYWHEEL_SPOKE_COUNT as f32);
+            assert!((ang - expected).abs() < 1.0e-5);
+        }
+
+        let lobe_angles: Vec<f32> = asm
+            .cyl_instances
+            .iter()
+            .filter(|i| ((i.meta >> 4) & 15) == KIND_CAM_LOBE)
+            .map(|i| i.extra)
+            .collect();
+        assert_eq!(lobe_angles.len(), 8);
+        for (p, &ang) in lobe_angles.iter().enumerate() {
+            let expected = (p as f32) * std::f32::consts::TAU / 8.0;
+            assert!((ang - expected).abs() < 1.0e-5);
+        }
+
+        assert_assembly_disjoint_from_bounds("rev_risc4_resonant", &asm, bmin);
+    }
+
+    #[test]
+    fn kinematic_camshaft_assembly_omits_flywheel_rotor_and_spaces_phase_lobes() {
+        let shift_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm);
+        let (sbmin, sbmax) = circuit_bounds(&shift_spec);
+        let shift_asm = build_flywheel_camshaft_assembly(&shift_spec, sbmin, sbmax);
+
+        assert!(!shift_asm.is_resonant);
+        assert_eq!(shift_asm.rim_instances.len(), 0);
+        assert_eq!(
+            shift_asm
+                .box_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_SPOKE)
+                .count(),
+            0
+        );
+        assert_eq!(
+            shift_asm
+                .box_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_NOTCH)
+                .count(),
+            0
+        );
+        // Compact kinematic camshaft has 1 main axle cylinder (no flywheel hub boss).
+        assert_eq!(
+            shift_asm
+                .cyl_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_SPOKE)
+                .count(),
+            1
+        );
+
+        let lobe_angles: Vec<f32> = shift_asm
+            .cyl_instances
+            .iter()
+            .filter(|i| ((i.meta >> 4) & 15) == KIND_CAM_LOBE)
+            .map(|i| i.extra)
+            .collect();
+        assert_eq!(lobe_angles.len(), 4);
+        for (p, &ang) in lobe_angles.iter().enumerate() {
+            let expected = (p as f32) * std::f32::consts::TAU / 4.0;
+            assert!((ang - expected).abs() < 1.0e-5);
+        }
+        assert_assembly_disjoint_from_bounds("shift_register_kinematic", &shift_asm, sbmin);
+
+        let nor_spec = build_preset_circuit(PresetCircuit::NorGate, MaterialPreset::DiamondNm);
+        let (nbmin, nbmax) = circuit_bounds(&nor_spec);
+        let nor_asm = build_flywheel_camshaft_assembly(&nor_spec, nbmin, nbmax);
+        assert!(!nor_asm.is_resonant);
+        assert_eq!(nor_asm.rim_instances.len(), 0);
+        assert_eq!(
+            nor_asm
+                .cyl_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_FLYWHEEL_SPOKE)
+                .count(),
+            1
+        );
+        assert_eq!(
+            nor_asm
+                .cyl_instances
+                .iter()
+                .filter(|i| ((i.meta >> 4) & 15) == KIND_CAM_LOBE)
+                .count(),
+            nor_spec.clock.num_phases().clamp(1, 8)
+        );
+        assert_assembly_disjoint_from_bounds("nor_gate_kinematic", &nor_asm, nbmin);
+    }
+
+    #[test]
+    fn flywheel_kinematics_tracks_live_flywheel_kinematic_and_scrub_frames() {
+        // 1. ResonantFlywheel live + scrub
+        let mut fw_spec = build_preset_circuit(PresetCircuit::NorGate, MaterialPreset::DiamondNm);
+        let period = 120.0;
+        let scale = fw_spec.scale;
+        fw_spec.clock = fw_spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                scale, 1.0e5, 1.0e6, period, 100.0,
+            ));
+        let fw_res = SimWorld::new(fw_spec, 42);
+        assert!(fw_res.is_ok(), "SimWorld::new failed for resonant flywheel");
+        let Ok(mut fw_world) = fw_res else {
+            return;
+        };
+        fw_world.set_trace_recording(64, 1);
+        fw_world.step_n(25);
+
+        let (live_theta, live_dev) = compute_flywheel_kinematics(&fw_world, None);
+        assert!(live_theta > 0.0 && live_theta < std::f32::consts::TAU);
+        assert!(live_dev.is_finite() && live_dev.abs() <= 1.0);
+
+        let last_frame = fw_world.trace().back();
+        assert!(last_frame.is_some(), "expected recorded trace frames");
+        if let Some(frame) = last_frame {
+            let (scrub_theta, scrub_dev) = compute_flywheel_kinematics(&fw_world, Some(frame));
+            let expected_theta = (frame.phase_deg.rem_euclid(360.0)).to_radians() as f32;
+            assert!((scrub_theta - expected_theta).abs() < 1.0e-4);
+            assert!(scrub_dev.is_finite() && scrub_dev.abs() <= 1.0);
+        }
+
+        // 2. Kinematic live + scrub
+        let kin_spec = build_preset_circuit(PresetCircuit::NorGate, MaterialPreset::DiamondNm);
+        let kin_res = SimWorld::new(kin_spec, 7);
+        assert!(kin_res.is_ok(), "SimWorld::new failed for kinematic test");
+        let Ok(mut kin_world) = kin_res else {
+            return;
+        };
+        kin_world.set_trace_recording(64, 1);
+        kin_world.step_n(25);
+
+        let (kin_theta, kin_dev) = compute_flywheel_kinematics(&kin_world, None);
+        let expected_kin =
+            (kin_world.current_phase_degrees().rem_euclid(360.0)).to_radians() as f32;
+        assert!((kin_theta - expected_kin).abs() < 1.0e-4);
+        assert_eq!(kin_dev, 0.0);
+
+        let first_frame = kin_world.trace().front();
+        assert!(first_frame.is_some(), "expected recorded kinematic frames");
+        if let Some(frame) = first_frame {
+            let (scrub_theta, scrub_dev) = compute_flywheel_kinematics(&kin_world, Some(frame));
+            assert!((scrub_theta - (frame.phase_deg as f32).to_radians()).abs() < 1.0e-4);
+            assert_eq!(scrub_dev, 0.0);
+        }
+    }
 }

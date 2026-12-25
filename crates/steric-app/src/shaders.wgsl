@@ -9,6 +9,12 @@ struct Uniforms {
     // z = guide_alpha, w = is_dark_theme (1.0=dark, 0.0=light)
     params: vec4<f32>,
     light_dir: vec4<f32>,
+    // x = shaft_x, y = shaft_y_center, z = shaft_z, w = flywheel_theta_rad
+    flywheel_pose: vec4<f32>,
+    // x = normalized speed deviation (omega - target_omega) / target_omega,
+    // y = is_resonant_flywheel (1.0 = resonant flywheel, 0.0 = kinematic camshaft),
+    // z = reserved, w = reserved
+    flywheel_dyn: vec4<f32>,
 }
 
 struct RodGpuState {
@@ -37,9 +43,10 @@ struct InstanceIn {
     @location(2) base_center: vec3<f32>,
     @location(3) size: vec3<f32>,
     // bits 0..2: axis (0=X, 1=Y, 2=Z, 3=Static)
-    // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact, 4=PivotPin, 5=CrankArm, 6=WristPin)
+    // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact, 4=PivotPin, 5=CrankArm, 6=WristPin,
+    //                  7=FlywheelRim, 8=FlywheelSpoke/Hub/Axle, 9=FlywheelNotch, 10=CamLobe, 11=CamBearing)
     // bits 8..11: role (0=Input, 1=Logic, 2=Output, 3=ClockBar)
-    // bits 12..15: phase (0..3)
+    // bits 12..15: phase (0..15)
     // bits 16..17: motion_mode (0=Linear, 1=Rotary, 2=ParallelCrank)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
@@ -133,6 +140,25 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
                 world_pos = p0 + axis_vec(axis_bits) * q;
             }
         }
+    } else if kind_bits >= 7u && kind_bits <= 10u {
+        // Rotating resonant flywheel & phase-offset eccentric camshaft parts around the
+        // horizontal Y-aligned shaft axis `(u.flywheel_pose.x, *, u.flywheel_pose.z)`.
+        // `inst.extra` carries the per-spoke or per-cam-lobe fixed angular offset (`2*pi*p/N`).
+        let theta = u.flywheel_pose.w + inst.extra;
+        let c = cos(theta);
+        let s = sin(theta);
+        let rx = p0.x - u.flywheel_pose.x;
+        let rz = p0.z - u.flywheel_pose.z;
+        world_pos = vec3<f32>(
+            u.flywheel_pose.x + c * rx + s * rz,
+            p0.y,
+            u.flywheel_pose.z - s * rx + c * rz
+        );
+        world_normal = normalize(vec3<f32>(
+            c * n0.x + s * n0.z,
+            n0.y,
+            -s * n0.x + c * n0.z
+        ));
     }
 
     var out: VsOut;
@@ -167,11 +193,61 @@ fn heat_ramp(t_in: f32) -> vec3<f32> {
     return mix(c1, c2, (t - 0.5) * 2.0);
 }
 
+fn flywheel_dev_signal() -> f32 {
+    if u.flywheel_dyn.y < 0.5 {
+        return 0.0;
+    }
+    let x = u.flywheel_dyn.x * 400.0;
+    return x / (1.0 + abs(x));
+}
+
+fn cam_phase_color(phase: u32) -> vec3<f32> {
+    let base = phase_palette(phase);
+    if (phase & 4u) != 0u {
+        return clamp(mix(base, vec3<f32>(0.92, 0.90, 0.98), 0.28), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    return base;
+}
+
 fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     let kind_bits = (flags >> 4u) & 15u;
     let role_bits = (flags >> 8u) & 15u;
     let phase_bits = (flags >> 12u) & 15u;
     let mode = i32(round(u.params.x));
+
+    // Power-clock flywheel & eccentric camshaft hardware keeps realistic metallic shading
+    // across all diagnostic view modes while highlighting speed deviation and cam phases.
+    if kind_bits >= 7u {
+        let dev_sig = flywheel_dev_signal();
+        if kind_bits == 7u {
+            // Machined tungsten-steel flywheel rim with subtle load-dip / energy-return sheen.
+            let base = vec3<f32>(0.54, 0.59, 0.66);
+            let dip_tint = vec3<f32>(0.96, 0.44, 0.18);
+            let ret_tint = vec3<f32>(0.20, 0.88, 0.68);
+            let accent = select(dip_tint, ret_tint, dev_sig >= 0.0);
+            return mix(base, accent, abs(dev_sig) * 0.24);
+        }
+        if kind_bits == 8u {
+            // Brushed titanium spokes, hub boss, and horizontal camshaft axle.
+            return vec3<f32>(0.64, 0.69, 0.76);
+        }
+        if kind_bits == 9u {
+            // High-contrast flywheel rim index notch & speed-deviation indicator.
+            let nominal = vec3<f32>(0.96, 0.78, 0.28);
+            let dip_col = vec3<f32>(1.00, 0.36, 0.16);
+            let ret_col = vec3<f32>(0.18, 0.94, 0.72);
+            let target = select(dip_col, ret_col, dev_sig >= 0.0);
+            return mix(nominal, target, abs(dev_sig) * 0.82);
+        }
+        if kind_bits == 10u {
+            // Phase-offset eccentric cam lobe: phase-coded anodized metallic finish.
+            let phase_col = cam_phase_color(phase_bits);
+            let blend = select(0.56, 0.92, mode == 1);
+            return mix(vec3<f32>(0.48, 0.53, 0.60), phase_col, blend);
+        }
+        // kind_bits == 11u: static anodized bearing pillow blocks & journal collars.
+        return vec3<f32>(0.26, 0.30, 0.36);
+    }
 
     if mode == 1 {
         let base = phase_palette(phase_bits);
@@ -226,7 +302,8 @@ fn check_clip(wp: vec3<f32>) -> bool {
 
 @fragment
 fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
-    if check_clip(frag.world_pos) {
+    let kind_bits = (frag.flags >> 4u) & 15u;
+    if kind_bits < 7u && check_clip(frag.world_pos) {
         discard;
     }
 
@@ -244,15 +321,22 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let ambient = mix(vec3<f32>(0.16, 0.18, 0.23), vec3<f32>(0.34, 0.37, 0.42), hemi);
 
     let h_key = normalize(l_key + v);
-    let spec_key = pow(max(dot(n, h_key), 0.0), 48.0);
+    let spec_pow = select(48.0, 64.0, kind_bits >= 7u && kind_bits <= 10u);
+    let spec_mult = select(1.0, 1.35, kind_bits >= 7u && kind_bits <= 10u);
+    let spec_key = pow(max(dot(n, h_key), 0.0), spec_pow) * spec_mult;
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim) * 0.5 + 0.5, 0.0);
 
     var col = albedo * (ambient + vec3<f32>(0.78, 0.76, 0.73) * diff_key + vec3<f32>(0.24, 0.28, 0.36) * diff_fill)
         + vec3<f32>(0.42, 0.45, 0.50) * spec_key
         + vec3<f32>(0.22, 0.28, 0.36) * rim;
 
+    if kind_bits == 9u {
+        let dev_mag = abs(flywheel_dev_signal());
+        col += albedo * (0.14 + 0.24 * dev_mag);
+    }
+
     let sel_id = i32(round(u.params.y)) - 1;
-    if sel_id >= 0 && frag.rod_id == u32(sel_id) {
+    if sel_id >= 0 && frag.rod_id != 0xffffffffu && frag.rod_id == u32(sel_id) {
         let fresnel = pow(1.0 - max(dot(n, v), 0.0), 1.6);
         col = mix(col, vec3<f32>(1.0, 0.90, 0.42), 0.34 + 0.56 * fresnel);
     }
