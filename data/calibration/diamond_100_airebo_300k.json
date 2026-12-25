@@ -1,0 +1,32 @@
+{
+  "name": "diamond-100-calibrated",
+  "source": "LAMMPS CSV (data/calibration/airebo_diamond100_pmf.csv)",
+  "scale": {
+    "length_m": 4e-10,
+    "mass_kg": 3.5e-23,
+    "time_s": 1e-12
+  },
+  "regime": {
+    "Nanoscale": {
+      "temp_k": 300.0,
+      "drag_kgps": 5.927955002848327e-13
+    }
+  },
+  "steric_stiffness_npm": 80.33812803002803,
+  "steric_onset_stroke": 0.21918660639145315,
+  "pmf_fit": {
+    "onset_m": 8.767464255658127e-11,
+    "onset_stroke": 0.21918660639145315,
+    "stiffness_npm": 80.33812803002803,
+    "rmse_n": 1.2887724080468338e-10,
+    "r_squared": 0.9875880041463813,
+    "active_samples": 10
+  },
+  "drag_fit": {
+    "drag_kgps": 5.927955002848327e-13,
+    "damping_time_s": 5.904228352472788e-11,
+    "rmse_n": 1.1386755505718e-18,
+    "r_squared": 0.9999999999999998
+  },
+  "macro_fit": null
+}

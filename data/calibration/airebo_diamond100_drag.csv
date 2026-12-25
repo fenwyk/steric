@@ -1,0 +1,8 @@
+# Derived from 432-atom LAMMPS 20260930-update2 AIREBO C(100)-(1x1):2H 300 K free-coast ringdown
+# Measured ringdown tau = 59.04 ps (R^2 = 0.9590); scaled to Drexler rod mass M0 = 3.5e-23 kg
+v_mps,f_drag_n
+5.0,2.963977e-12
+25.0,1.481989e-11
+100.0,5.927955e-11
+200.0,1.185591e-10
+400.0,2.371182e-10

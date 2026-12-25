@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Phase 2 P3 (MD Calibration & Shader Hardening) — Real LAMMPS AIREBO Diamond(100) Calibration Archive (`steric-sim`, `data/calibration/`, `steric-app`):**
+  - Executed real 320-atom H-diamond(100) steric contact PMF and 432-atom periodic `C(100)-(1×1):2H` 300 K free-coast phonon-drag ringdown simulations in LAMMPS `20260930-update2` (`pair_style airebo 3.0 1 1`, `CH.airebo`), archiving raw CSVs, fitted JSON, and provenance under [`data/calibration/`](data/calibration/).
+  - Fixed `export_lammps_diamond_deck()` to measure exact Newton's 3rd-Law reaction force via `fix holdA rodA setforce` (`-f_holdA[3]`) instead of unsupported `compute group/group` under `pair_style airebo`, fixed `parse_two_col_csv()` to accept `#` provenance comments above CSV headers, wired fitted AIREBO constants (`k_steric = 80.34 N/m`, `onset = 0.219 stroke`, `γ = 5.928e-13 kg/s`, `τ = 59.04 ps`) + `CalibratedMaterial::diamond_100_airebo_300k()` / `MaterialPreset::calibration_provenance()`, and added a CI gate asserting `< 5%` relative PMF RMS error (`3.14%`, `R² = 0.9876`).
+  - Fixed a WGSL reserved keyword (`target` → `dev_col`) in `shaders.wgsl` and added a permanent `naga` parse+validate unit test (`wgsl_shader_parses_and_validates`) in `steric-app`.
 - **Phase 2 P3 (Visual Slice) — Live Animated 3D Flywheel Rotor & Phase-Offset Eccentric Camshaft (`steric-app`):**
   - Added procedural `build_cylinder_y` and hollow chamfered `build_flywheel_rim_y` CAD meshes (`mesh.rs`) and instanced external power-clock rendering (`renderer.rs`, `shaders.wgsl`) driven live by `SimWorld::flywheel_state()` (and synced during timeline scrubbing), displaying the spoked flywheel rotor, rim speed-deviation sheen (warm load dip vs. emerald elastic energy return), horizontal axle, static bearing blocks, and up to 8 phase-offset eccentric camshaft lobes beside the circuit with guaranteed clearance.
 - **Phase 2 P2 — Autonomous 8-Phase Streaming Reversible CPU & Periodic Entropy-Scrub Checkpoints (`steric-sim`, `steric-eda`, `steric-app`):**

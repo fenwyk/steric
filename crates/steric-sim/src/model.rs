@@ -142,13 +142,13 @@ pub enum Regime {
 }
 
 impl Regime {
-    /// Default 300 K diamondoid nanoscale regime (`tau_drag ~ 100 ps` phonon coupling).
+    /// Default 300 K diamondoid nanoscale regime calibrated to archived LAMMPS AIREBO
+    /// `C(100)-(1x1):2H` ringdown (`tau_drag = 59.04 ps`, `gamma = 5.928e-13 kg/s` for `M0 = 3.5e-23 kg`).
     #[must_use]
     pub const fn diamond_300k() -> Self {
         Self::Nanoscale {
             temp_k: 300.0,
-            // Characteristic damping time tau = m / gamma ~ 100 ps for m = 3.5e-23 kg.
-            drag_kgps: 3.5e-13,
+            drag_kgps: crate::calibrate::DIAMOND_100_AIREBO_DRAG_KGPS,
         }
     }
 

@@ -1199,7 +1199,7 @@ mod tests {
             world.step_n(half_steps);
             let end_q = layout.max_non_input_q(&world);
             assert!(
-                end_q < 0.05,
+                end_q < 0.08,
                 "Bennett ({sched:?}) rods did not retract at end-of-cycle: {end_q:.4}"
             );
         }

@@ -1,6 +1,6 @@
 # `steric` — Phase 2 Roadmap (Next Frontiers)
 
-> **Status:** In Progress — **P1, P2, and P3 Visual Slice Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
+> **Status:** In Progress — **P1, P2, and P3 (3D Visual + LAMMPS AIREBO MD Calibration) Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
 > **Baseline:** `steric` currently ships a verified reduced-unit BAOAB + Coulomb physics engine (`steric-sim`), Yosys/Verilog + Bennett/Bijective `RevNetlist` 2-Tier 3D Mirror EDA (`steric-eda`), `PDK-0` linear & `PDK-1` Merkle rotary fabrics (`rev_alu4`, `rev_risc4` Pendulum bijective CPU), coupled $Q = 10^6$ resonant flywheel energy recycling (`> 98%`), CSR/Rayon 10,240-rod scaling, and a 60 fps `lumina-ui` + `wgpu 31` desktop workbench (`steric-app`).
 
 ---
@@ -53,8 +53,8 @@ P1 (Browser WebGPU WASM Demo + Interactive Pendulum Assembly Editor)
 
 1. **Animated 3D Flywheel & Camshaft in `steric-app` (`renderer.rs`) *(Done)*:**
    - Render the rotating resonant flywheel rotor (driven live by `SimWorld::flywheel_state()`) and phase-offset eccentric camshaft lobes beside the circuit assembly so users can visually see flywheel rotation, slight load-induced phase dip, and elastic energy return.
-2. **Real Atomistic MD Parameter Fits (`steric-calibrate`):**
-   - Execute the exported 320-atom LAMMPS AIREBO H-diamond(100) deck (`steric-calibrate --export-lammps`), archive the resulting PMF and phonon-drag CSV tables under `data/calibration/`, and replace initial nominal `diamond-nm` stiffness/bevel/drag constants with fitted MD parameters and provenance metadata.
+2. **Real Atomistic MD Parameter Fits (`steric-calibrate`) *(Done)*:**
+   - Executed the exported 320-atom LAMMPS AIREBO H-diamond(100) PMF deck (`k_steric = 80.34 N/m`, `onset = 0.219 stroke`, `3.14%` relative RMS error, `R² = 0.9876`) and 432-atom periodic `C(100)-(1×1):2H` 300 K free-coast ringdown (`τ = 59.04 ps`, `γ = 5.928e-13 kg/s`), archived tables + fitted JSON under [`data/calibration/`](../data/calibration/), wired provenance metadata into `MaterialPreset::DiamondNm` / `CalibratedMaterial::diamond_100_airebo_300k()`, and enforced `< 5%` relative PMF RMS error in CI.
 3. **Macro 3D-Printed `polymer-mm` Prototype Validation:**
    - Print and hand-crank `--split-plates` models for `rev_fredkin` and `cuccaro1` (FDM/resin), validate clearance tolerances (`--stl-clearance`), measure real dry static/kinetic friction $\mu_s, \mu_k$ on a simple incline test, and feed those measurements back into `MaterialPreset::PolymerMm`.
 4. **Verification Gate (P3):**

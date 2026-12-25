@@ -17,9 +17,12 @@ pub mod sweep;
 pub mod units;
 
 pub use calibrate::{
-    CalibratedMaterial, CalibrationError, LammpsDeck, MacroFrictionFit, PhononDragFit,
-    StericPmfFit, calibrate_diamond_profile, export_lammps_diamond_deck, fit_macro_friction,
-    fit_phonon_drag, fit_steric_pmf, parse_two_col_csv, synthetic_diamond_lj_pmf,
+    ARCHIVED_AIREBO_DRAG_CSV, ARCHIVED_AIREBO_PMF_CSV, ARCHIVED_AIREBO_RINGDOWN_CSV,
+    CalibratedMaterial, CalibrationError, DIAMOND_100_AIREBO_DRAG_KGPS,
+    DIAMOND_100_AIREBO_ONSET_STROKE, DIAMOND_100_AIREBO_PROVENANCE,
+    DIAMOND_100_AIREBO_STIFFNESS_NPM, LammpsDeck, MacroFrictionFit, PhononDragFit, StericPmfFit,
+    calibrate_diamond_profile, export_lammps_diamond_deck, fit_macro_friction, fit_phonon_drag,
+    fit_steric_pmf, parse_two_col_csv, synthetic_diamond_lj_pmf,
 };
 pub use checkpoint::{
     EntropyScrubConfig, EntropyScrubTracker, ScrubGroup, ScrubReport, syndrome_landauer_kt,

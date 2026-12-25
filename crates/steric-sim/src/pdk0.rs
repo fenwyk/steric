@@ -50,6 +50,26 @@ impl MaterialPreset {
             Self::PolymerMm => Regime::polymer_pla(),
         }
     }
+
+    /// Calibrated steric contact wall stiffness in SI `N/m`.
+    #[must_use]
+    pub const fn steric_stiffness_npm(self) -> f64 {
+        match self {
+            Self::DiamondNm => crate::calibrate::DIAMOND_100_AIREBO_STIFFNESS_NPM,
+            Self::PolymerMm => 3_500.0,
+        }
+    }
+
+    /// Human-readable calibration provenance metadata for this material preset.
+    #[must_use]
+    pub const fn calibration_provenance(self) -> &'static str {
+        match self {
+            Self::DiamondNm => crate::calibrate::DIAMOND_100_AIREBO_PROVENANCE,
+            Self::PolymerMm => {
+                "Nominal 3D-printed PLA rod-sleeve macro preset (mu_s=0.22, mu_k=0.16)"
+            }
+        }
+    }
 }
 
 /// Built-in M1 demonstration and benchmark circuits.

@@ -2145,4 +2145,24 @@ mod tests {
             assert_eq!(scrub_dev, 0.0);
         }
     }
+
+    #[test]
+    fn wgsl_shader_parses_and_validates() {
+        let module = naga::front::wgsl::parse_str(SHADER_WGSL).unwrap_or_else(|err| {
+            panic!(
+                "WGSL parse error in shaders.wgsl:\n{}",
+                err.emit_to_string(SHADER_WGSL)
+            );
+        });
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        if let Err(err) = validator.validate(&module) {
+            panic!(
+                "WGSL validation error in shaders.wgsl:\n{}",
+                err.emit_to_string(SHADER_WGSL)
+            );
+        }
+    }
 }

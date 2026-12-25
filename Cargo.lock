@@ -3916,6 +3916,7 @@ dependencies = [
  "js-sys",
  "lumina-engine",
  "lumina-ui",
+ "naga",
  "rfd",
  "steric-eda",
  "steric-sim",

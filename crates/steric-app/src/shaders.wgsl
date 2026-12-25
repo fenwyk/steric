@@ -236,8 +236,8 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
             let nominal = vec3<f32>(0.96, 0.78, 0.28);
             let dip_col = vec3<f32>(1.00, 0.36, 0.16);
             let ret_col = vec3<f32>(0.18, 0.94, 0.72);
-            let target = select(dip_col, ret_col, dev_sig >= 0.0);
-            return mix(nominal, target, abs(dev_sig) * 0.82);
+            let dev_col = select(dip_col, ret_col, dev_sig >= 0.0);
+            return mix(nominal, dev_col, abs(dev_sig) * 0.82);
         }
         if kind_bits == 10u {
             // Phase-offset eccentric cam lobe: phase-coded anodized metallic finish.
