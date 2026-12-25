@@ -255,6 +255,7 @@ struct CompiledRod {
     seg_count: usize,
     axial_k_seg: f64,
     detent_barrier_seg: f64,
+    detent_gate_phase: Option<usize>,
     travel_min: f64,
     travel_max: f64,
     stop_k: f64,
@@ -386,6 +387,7 @@ impl SimWorld {
                 seg_count: n,
                 axial_k_seg,
                 detent_barrier_seg,
+                detent_gate_phase: rod.detent_gate_phase,
                 travel_min: rod.travel_limits[0],
                 travel_max: rod.travel_limits[1],
                 stop_k,
@@ -612,6 +614,22 @@ impl SimWorld {
             }
             self.energy.kinetic = self.compute_kinetic();
             self.energy.initial_mechanical = self.energy.mechanical();
+        }
+    }
+
+    /// Fault-injection harness primitive: instantaneously flips `rod`'s displacement `q -> 1.0 - q`
+    /// to simulate a rare catastrophic thermal escape / bit flip mid-computation.
+    ///
+    /// Intentionally does **not** alter `cumulative_clock_work`, so any resulting steric collision
+    /// or First-Law energy residual spike is observable by fault-detection and recovery tests.
+    pub fn inject_thermal_bit_flip(&mut self, rod: usize) {
+        if let Some(r) = self.rods.get(rod) {
+            for s in r.seg_start..(r.seg_start + r.seg_count) {
+                if let Some(qs) = self.q.get_mut(s) {
+                    *qs = (1.0 - *qs).clamp(r.travel_min, r.travel_max);
+                }
+            }
+            self.evaluate_forces_and_potentials(self.time);
         }
     }
 
@@ -866,23 +884,25 @@ impl SimWorld {
     }
 
     /// Pre-evaluates all `(phase, channel)` clock waveforms at time `t` into a small stack table.
-    fn sample_clock_table(&self, t: f64) -> [[f64; 3]; 16] {
-        let mut table = [[0.0_f64; 3]; 16];
+    fn sample_clock_table(&self, t: f64) -> [[f64; 4]; 16] {
+        let mut table = [[0.0_f64; 4]; 16];
         let np = self.clock.num_phases().min(16);
         for (p, slot) in table.iter_mut().enumerate().take(np) {
             slot[0] = self.clock.value(p, ClockChannel::Main, t);
             slot[1] = self.clock.value(p, ClockChannel::Push, t);
             slot[2] = self.clock.value(p, ClockChannel::Reset, t);
+            slot[3] = self.clock.value(p, ClockChannel::DetentGate, t);
         }
         table
     }
 
     #[inline]
-    fn clock_from_table(&self, table: &[[f64; 3]; 16], phase: usize, channel: ClockChannel) -> f64 {
+    fn clock_from_table(&self, table: &[[f64; 4]; 16], phase: usize, channel: ClockChannel) -> f64 {
         let ch = match channel {
             ClockChannel::Main => 0,
             ClockChannel::Push => 1,
             ClockChannel::Reset => 2,
+            ClockChannel::DetentGate => 3,
         };
         if phase < 16 {
             table[phase][ch]
@@ -919,8 +939,9 @@ impl SimWorld {
         u_clk
     }
 
-    /// Evaluates exact clock spring work delta `U_clk(q, t_next) - U_clk(q, t_prev)` in a single pass.
-    fn clock_work_delta(&self, prev: &[[f64; 3]; 16], next: &[[f64; 3]; 16]) -> f64 {
+    /// Evaluates exact clock work delta `U_clk(q, t_next) - U_clk(q, t_prev)` plus modulated
+    /// detent barrier work `U_det(q, t_next) - U_det(q, t_prev)` at frozen midpoint `q`.
+    fn clock_work_delta(&self, prev: &[[f64; 4]; 16], next: &[[f64; 4]; 16]) -> f64 {
         let mut dw = 0.0;
         for d in &self.drives {
             if matches!(d.kind, DriveKind::ConstantTarget) {
@@ -951,6 +972,32 @@ impl SimWorld {
                 }
             }
         }
+        // Symplectic work from time-modulated detent barriers `U_det(q, t) = g(t) * 16 * E_b * q^2 (1-q)^2`.
+        for r in &self.rods {
+            if r.detent_barrier_seg <= 0.0 {
+                continue;
+            }
+            let Some(gate_phase) = r.detent_gate_phase else {
+                continue;
+            };
+            let g0 = self.clock_from_table(prev, gate_phase, ClockChannel::DetentGate);
+            let g1 = self.clock_from_table(next, gate_phase, ClockChannel::DetentGate);
+            let dg = g1 - g0;
+            if dg == 0.0 {
+                continue;
+            }
+            for &qi in &self.q[r.seg_start..(r.seg_start + r.seg_count)] {
+                let q_clamped = qi.clamp(-0.15, 1.15);
+                let one_minus = 1.0 - q_clamped;
+                dw += dg
+                    * 16.0
+                    * r.detent_barrier_seg
+                    * q_clamped
+                    * q_clamped
+                    * one_minus
+                    * one_minus;
+            }
+        }
         dw
     }
 
@@ -960,7 +1007,7 @@ impl SimWorld {
         self.evaluate_forces_with_clock(&clk, true);
     }
 
-    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 3]; 16], record_telemetry: bool) {
+    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 4]; 16], record_telemetry: bool) {
         let track_side_load = matches!(self.regime, Regime::Macro { .. });
         self.f_cons.fill(0.0);
         if record_telemetry {
@@ -977,26 +1024,35 @@ impl SimWorld {
         let mut u_clock = 0.0;
         let mut u_steric = 0.0;
 
-        // 1. Per-rod axial springs, bistable detents, and travel stops.
+        // 1. Per-rod axial springs, bistable/modulated detents, and travel stops.
         for r in &self.rods {
             let start = r.seg_start;
             let count = r.seg_count;
+            let eff_detent = if r.detent_barrier_seg > 0.0 {
+                match r.detent_gate_phase {
+                    Some(gate_phase) => {
+                        r.detent_barrier_seg
+                            * self.clock_from_table(clk, gate_phase, ClockChannel::DetentGate)
+                    }
+                    None => r.detent_barrier_seg,
+                }
+            } else {
+                0.0
+            };
 
             for i in 0..count {
                 let idx = start + i;
                 let qi = self.q[idx];
 
-                // Detent potential U = 16 * E_b * q^2 * (1 - q)^2, clamped smoothly outside [-0.15, 1.15].
-                if r.detent_barrier_seg > 0.0 {
+                // Detent potential U = 16 * E_eff * q^2 * (1 - q)^2, clamped smoothly outside [-0.15, 1.15].
+                if eff_detent > 0.0 {
                     let q_clamped = qi.clamp(-0.15, 1.15);
                     let one_minus = 1.0 - q_clamped;
-                    let u =
-                        16.0 * r.detent_barrier_seg * q_clamped * q_clamped * one_minus * one_minus;
+                    let u = 16.0 * eff_detent * q_clamped * q_clamped * one_minus * one_minus;
                     u_detent += u;
                     if (-0.15..=1.15).contains(&qi) {
-                        // -dU/dq = -32 * E_b * q * (1 - q) * (1 - 2q)
-                        let f_det =
-                            -32.0 * r.detent_barrier_seg * qi * one_minus * (1.0 - 2.0 * qi);
+                        // -dU/dq = -32 * E_eff * q * (1 - q) * (1 - 2q)
+                        let f_det = -32.0 * eff_detent * qi * one_minus * (1.0 - 2.0 * qi);
                         self.f_cons[idx] += f_det;
                     }
                 }

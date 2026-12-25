@@ -1,11 +1,14 @@
 //! Smooth multi-phase mechanical power-clock schedules.
 //!
-//! Supports both:
+//! Supports three clocking topologies:
 //! - [`ClockTopology::Retractile`]: Bennett/Drexler reversible cascades where phases ramp up in
 //!   order `0..N-1`, hold, and retract in reverse order `N-1..0` for sub-`kT` adiabatic operation.
 //! - [`ClockTopology::FourPhasePipelined`]: 4-phase overlapping push-comb and reset-comb pulses
 //!   with 18-degree guard bands between adjacent phases for continuous streaming pipelines and
 //!   shift registers with active mechanical restoration.
+//! - [`ClockTopology::ReversiblePipelined`]: Constant 8-phase SCRL / split-level reversible
+//!   mechanical clock (`φ0..φ7`) delivering 1 op/cycle throughput at arbitrary depth $D$ with
+//!   strict forward→reverse interlock handoff (zero snap-through) and adiabatically gated detents.
 
 use std::f64::consts::PI;
 
@@ -21,9 +24,16 @@ pub enum ClockTopology {
     },
     /// 4-phase streaming pipeline with separate push-comb and reset-comb pulses per phase.
     FourPhasePipelined,
+    /// Constant 8-phase SCRL / split-level reversible pipeline (`φ0..φ7`).
+    ///
+    /// Each phase `p` rises during slot `0` (while `p-1` holds `1.0`), holds `1.0` across slots
+    /// `1..=2` (allowing `p+1` to rise in slot `1` and engage its reverse mirror lock before
+    /// `p-1` retracts in slot `2`), falls during slot `3` (while `p+1` holds `1.0`), and rests
+    /// at `0.0` during slots `4..=7`.
+    ReversiblePipelined,
 }
 
-/// Which clock sub-channel drives a rod segment.
+/// Which clock sub-channel drives a rod segment or modulated detent barrier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClockChannel {
     /// Bidirectional / main phase waveform `c_p(t) in [0, 1]`.
@@ -32,6 +42,9 @@ pub enum ClockChannel {
     Push,
     /// One-sided backward reset comb `reset_p(t) in [0, 1]` (pipelined mode).
     Reset,
+    /// Adiabatic detent barrier gating envelope `g_p(t) in [0, 1]`: `0` during logic transitions
+    /// (zero snap-through) and smoothly ramped to `1` only while the rod sits settled in a well.
+    DetentGate,
 }
 
 /// Complete multi-phase clock configuration in reduced time units.
@@ -59,6 +72,7 @@ impl ClockSchedule {
         match self.topology {
             ClockTopology::Retractile { num_phases } => num_phases,
             ClockTopology::FourPhasePipelined => 4,
+            ClockTopology::ReversiblePipelined => 8,
         }
     }
 
@@ -99,12 +113,21 @@ impl ClockSchedule {
                         raised_cosine_trapezoid(s, rise_start, rise_end, fall_start, fall_end)
                     }
                     ClockChannel::Reset => {
-                        // In retractile mode, reset is the inverse fall pulse.
                         if s >= fall_start && s <= fall_end {
                             raised_cosine_pulse((s - fall_start) / (fall_end - fall_start))
                         } else {
                             0.0
                         }
+                    }
+                    ClockChannel::DetentGate => {
+                        // Ramp barrier up only after phase p finishes rising, and back to 0 before falling.
+                        raised_cosine_trapezoid(
+                            s,
+                            rise_end + 0.08,
+                            rise_end + 0.28,
+                            fall_start - 0.28,
+                            fall_start - 0.08,
+                        )
                     }
                 }
             }
@@ -134,6 +157,38 @@ impl ClockSchedule {
                     // Main envelope (for visual phase indicator or bidirectional clock combs):
                     // rises [0.00, 0.18], holds [0.18, 0.50], falls [0.50, 0.68].
                     ClockChannel::Main => raised_cosine_trapezoid(u_local, 0.0, 0.18, 0.50, 0.68),
+                    // Modulated holding barrier active during undisturbed hold window [0.25, 0.50].
+                    ClockChannel::DetentGate => {
+                        raised_cosine_trapezoid(u_local, 0.24, 0.28, 0.46, 0.50)
+                    }
+                }
+            }
+            ClockTopology::ReversiblePipelined => {
+                // 8 equal phase slots (each 0.125 of a cycle = 45°).
+                // For phase p:
+                // - slot 0 [0.000, 0.125]: rise 0 -> 1 (predecessor p-1 holds 1.0)
+                // - slot 1 [0.125, 0.250]: hold 1.0 (successor p+1 rises 0 -> 1)
+                // - slot 2 [0.250, 0.375]: hold 1.0 (handoff: p+1 holds 1.0 while p-1 falls 1 -> 0)
+                // - slot 3 [0.375, 0.500]: fall 1 -> 0 (successor p+1 holds 1.0)
+                // - slots 4..7 [0.500, 1.000]: rest 0.0
+                let p = phase % 8;
+                let u_local = (u - 0.125 * (p as f64)).rem_euclid(1.0);
+                match channel {
+                    ClockChannel::Main | ClockChannel::Push => {
+                        raised_cosine_trapezoid(u_local, 0.0, 0.125, 0.375, 0.500)
+                    }
+                    ClockChannel::Reset => {
+                        if (0.375..=0.500).contains(&u_local) {
+                            raised_cosine_pulse((u_local - 0.375) / 0.125)
+                        } else {
+                            0.0
+                        }
+                    }
+                    // Adiabatic holding well: strictly 0 during rise [0, 0.125] and fall [0.375, 0.5],
+                    // smoothly ramped to 1 inside the settled hold window [0.14, 0.36].
+                    ClockChannel::DetentGate => {
+                        raised_cosine_trapezoid(u_local, 0.140, 0.180, 0.320, 0.360)
+                    }
                 }
             }
         }
@@ -149,7 +204,7 @@ fn raised_cosine_trapezoid(
     fall_start: f64,
     fall_end: f64,
 ) -> f64 {
-    if x <= rise_start || x >= fall_end {
+    if x <= rise_start || x >= fall_end || rise_end > fall_start {
         0.0
     } else if x < rise_end {
         let s = (x - rise_start) / (rise_end - rise_start);
@@ -179,14 +234,10 @@ mod tests {
     #[test]
     fn retractile_order_holds_and_retracts_in_reverse() {
         let clk = ClockSchedule::new(ClockTopology::Retractile { num_phases: 2 }, 10.0);
-        // Total slots = 6. Phase 0 rises [0,1], holds [1,4], falls [4,5].
-        // Phase 1 rises [1,2], holds [2,3], falls [3,4].
         assert!(clk.value(0, ClockChannel::Main, 0.0) < 1e-12);
         assert!((clk.value(0, ClockChannel::Main, 10.0 * 1.5 / 6.0) - 1.0).abs() < 1e-12);
-        // At slot 2.5 both are high.
         assert!((clk.value(0, ClockChannel::Main, 10.0 * 2.5 / 6.0) - 1.0).abs() < 1e-12);
         assert!((clk.value(1, ClockChannel::Main, 10.0 * 2.5 / 6.0) - 1.0).abs() < 1e-12);
-        // At slot 4.0 phase 1 has retracted while phase 0 is still high.
         assert!((clk.value(0, ClockChannel::Main, 10.0 * 4.0 / 6.0) - 1.0).abs() < 1e-12);
         assert!(clk.value(1, ClockChannel::Main, 10.0 * 4.0 / 6.0) < 1e-12);
     }
@@ -194,7 +245,6 @@ mod tests {
     #[test]
     fn four_phase_push_and_reset_have_clean_guard_bands() {
         let clk = ClockSchedule::new(ClockTopology::FourPhasePipelined, 1.0);
-        // Verify that whenever phase (p+1) push is active, phase p push AND reset are zero.
         for i in 0..1000 {
             let t = i as f64 / 1000.0;
             for p in 0..4 {
@@ -209,6 +259,43 @@ mod tests {
                         clk.value(p, ClockChannel::Reset, t),
                         0.0,
                         "phase {p} reset overlaps phase {next_p} push at t={t}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reversible_pipelined_guarantees_unbroken_forward_reverse_handoff_and_clean_detent_gate() {
+        let clk = ClockSchedule::new(ClockTopology::ReversiblePipelined, 1.0);
+        assert_eq!(clk.num_phases(), 8);
+
+        for i in 0..1600 {
+            let t = i as f64 / 1600.0;
+            for p in 0..8 {
+                let prev = (p + 7) % 8;
+                let next = (p + 1) % 8;
+                let c_p = clk.value(p, ClockChannel::Main, t);
+                let c_prev = clk.value(prev, ClockChannel::Main, t);
+                let c_next = clk.value(next, ClockChannel::Main, t);
+                let g_p = clk.value(p, ClockChannel::DetentGate, t);
+
+                // Invariant 1: Whenever phase p is energized (c_p > 0), at least one neighbor
+                // (predecessor p-1 during compute, or successor p+1 during uncompute) is held
+                // strictly at 1.0, preventing any snap-through on blocked dual-rail rods.
+                if c_p > 1e-12 {
+                    assert!(
+                        (c_prev - 1.0).abs() < 1e-12 || (c_next - 1.0).abs() < 1e-12,
+                        "unprotected clock phase {p} at t={t}: c_p={c_p}, c_prev={c_prev}, c_next={c_next}"
+                    );
+                }
+
+                // Invariant 2: DetentGate is strictly zero whenever phase p is rising or falling
+                // (c_p < 1.0), eliminating detent snap-through dissipation completely.
+                if g_p > 0.0 {
+                    assert!(
+                        (c_p - 1.0).abs() < 1e-12,
+                        "detent gate active while phase {p} is transitioning at t={t}: c_p={c_p}, g_p={g_p}"
                     );
                 }
             }

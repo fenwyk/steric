@@ -224,6 +224,14 @@ pub struct RodSpec {
     pub axial_stiffness_npm: f64,
     /// Bistable detent barrier height `E_b` in SI joules (`0.0` = no detent, free adiabatic rod).
     pub detent_barrier_j: f64,
+    /// Optional clock phase that adiabatically modulates this rod's detent barrier via
+    /// [`ClockChannel::DetentGate`](crate::clock::ClockChannel::DetentGate).
+    ///
+    /// When `None` (default), `detent_barrier_j` is a static bistable well.
+    /// When `Some(phase)`, the barrier scales smoothly by `g_phase(t) in [0, 1]` (zero during
+    /// transitions, full height only while settled), preventing thermal escape without snap-through.
+    #[serde(default)]
+    pub detent_gate_phase: Option<usize>,
     /// Travel limit `[q_min, q_max]` in stroke units (default `[-0.08, 1.08]`).
     pub travel_limits: [f64; 2],
     /// Hard-stop wall stiffness in SI `N/m`.
@@ -259,6 +267,7 @@ impl RodSpec {
             mass_kg: scale.mass_kg,
             axial_stiffness_npm: 200.0 * k0,
             detent_barrier_j: 0.0,
+            detent_gate_phase: None,
             travel_limits: [-0.08, 1.08],
             stop_stiffness_npm: 120.0 * k0,
             initial_q: 0.0,

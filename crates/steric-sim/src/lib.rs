@@ -29,6 +29,7 @@ pub use pdk0::{MaterialPreset, PresetCircuit, build_preset_circuit};
 pub use pdk1::build_merkle_rotary_shift_register;
 pub use reversible::{
     LANDAUER_LIMIT_KT, build_bennett_reversible_counter_step, build_reversible_fredkin_gate,
+    build_reversible_pipelined_ring,
 };
 pub use solver::{ActiveContact, EnergyTelemetry, RodSnapshot, SimError, SimWorld, TraceFrame};
 pub use sweep::{

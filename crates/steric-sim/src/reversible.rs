@@ -15,6 +15,7 @@ use crate::model::{
     RodSpec,
 };
 use crate::pdk0::MaterialPreset;
+use crate::units::BOLTZMANN_J_PER_K;
 
 /// Landauer's irreversible bit-erasure limit in units of `k_B T`: `ln(2) ≈ 0.693147`.
 pub const LANDAUER_LIMIT_KT: f64 = std::f64::consts::LN_2;
@@ -455,6 +456,293 @@ pub fn build_bennett_reversible_counter_step(
     )
 }
 
+/// Builds a multi-lane **8-stage Pipelined Reversible Dual-Rail Möbius Ring** (`16 * lanes` rods;
+/// 6 lanes = **96 rods**) driven by [`ClockTopology::ReversiblePipelined`] (`φ0..φ7`) with
+/// symmetric mutual-exclusion interlocks (serving simultaneously as forward compute and reverse
+/// mirror uncompute locks) and optional adiabatically modulated `30 kT` holding detents.
+///
+/// Each lane circulates a dual-rail bit `(pos, neg)` around 8 alternating X/Y stages (`s = 0..7`)
+/// with a single dual-rail inversion on the closing link `7 -> 0`, toggling `b -> !b` every full
+/// clock cycle at 1 complete wave per cycle throughput regardless of pipeline depth.
+///
+/// Rod layout per lane `l` (`base = 16 * l`):
+/// - Stage `s` (`0..8`): `pos = base + 2*s`, `neg = base + 2*s + 1` (phase `s`, even = X, odd = Y).
+#[must_use]
+pub fn build_reversible_pipelined_ring(
+    material: MaterialPreset,
+    lane_initial_bits: &[bool],
+    period_reduced: f64,
+    use_modulated_detents: bool,
+) -> CircuitSpec {
+    let lanes = if lane_initial_bits.is_empty() {
+        &[true][..]
+    } else {
+        lane_initial_bits
+    };
+    let scale = material.unit_scale();
+    let regime = material.regime();
+    let k0 = scale.stiffness_npm();
+    let layer_z = 0.52_f32;
+    let knob_z = 0.26_f32;
+
+    // 30 kT holding barrier at 300 K (p_escape < 1e-13 per cycle when gated during hold, and
+    // genuinely bistable if left un-gated statically since 32 * 30 kT / E0 = 0.71 k0 > k_clk = 0.35 k0).
+    let detent_j = if use_modulated_detents {
+        match material {
+            MaterialPreset::DiamondNm => 30.0 * BOLTZMANN_J_PER_K * 300.0,
+            MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
+        }
+    } else {
+        0.0
+    };
+
+    let mut rods: Vec<RodSpec> = Vec::with_capacity(lanes.len() * 16);
+    let mut knobs: Vec<KnobSpec> = Vec::new();
+    let mut drives: Vec<ClockDriveSpec> = Vec::new();
+    let mut interlocks: Vec<InterlockSpec> = Vec::new();
+    let mut guides: Vec<GuideSpec> = Vec::new();
+
+    // Pairwise rail pitch & stage spacing inside each 8-stage meander tile.
+    let rail_pitch = 1.6_f32;
+    let stage_step = 3.6_f32;
+    let tile_stride = 16.5_f32;
+    let cols_per_row = 3usize;
+
+    for (lane_idx, &init_bit) in lanes.iter().enumerate() {
+        let tile_x = ((lane_idx % cols_per_row) as f32) * tile_stride;
+        let tile_y = ((lane_idx / cols_per_row) as f32) * tile_stride;
+        let lane_base = rods.len();
+
+        // Create 8 stages x 2 dual rails = 16 rods per lane.
+        // At t = 0 under ReversiblePipelined, phases 5, 6, 7 hold c = 1.0 and phases 0..=4 rest at 0.0.
+        for s in 0..8usize {
+            let is_x = s % 2 == 0;
+            let axis = if is_x { Axis::X } else { Axis::Y };
+            let z = if is_x { 0.0_f32 } else { layer_z };
+            let group_coord = ((s / 2) as f32) * stage_step;
+            let is_active_at_t0 = s >= 5;
+
+            for rail in 0..2usize {
+                let is_pos = rail == 0;
+                let suffix = if is_pos { "p" } else { "n" };
+                let role = if s == 0 && is_pos {
+                    RodRole::Output
+                } else {
+                    RodRole::Logic
+                };
+                let track = group_coord + (rail as f32) * rail_pitch;
+                let origin = if is_x {
+                    [tile_x, tile_y + track, z]
+                } else {
+                    [tile_x + track, tile_y, z]
+                };
+                let initial_q = if is_active_at_t0 {
+                    if is_pos == init_bit { 1.0 } else { 0.0 }
+                } else {
+                    0.0
+                };
+
+                let mut rod = RodSpec::default_for_scale(
+                    format!("l{lane_idx}_s{s}_{suffix}"),
+                    role,
+                    axis,
+                    s,
+                    origin,
+                    2.4,
+                    scale,
+                );
+                rod.cross_section = [0.30, 0.30];
+                rod.initial_q = initial_q;
+                rod.detent_barrier_j = detent_j;
+                rod.detent_gate_phase = if use_modulated_detents { Some(s) } else { None };
+                rods.push(rod);
+            }
+        }
+
+        // Collect all 16 symmetric mutual-exclusion crossings (2 per stage boundary s -> (s+1)%8).
+        let mut rod_knob_coords: Vec<Vec<f32>> = vec![Vec::new(); 16];
+        let mut edges: Vec<(usize, usize, f32, f32)> = Vec::with_capacity(16);
+
+        for s in 0..8usize {
+            let next = (s + 1) % 8;
+            // Closing link 7 -> 0 performs a dual-rail inversion (Möbius toggle) so every full
+            // cycle actively flips the wave bit `b -> !b` and proves live propagation.
+            let invert = s == 7;
+            let pairs = if invert {
+                [(0usize, 0usize), (1usize, 1usize)]
+            } else {
+                [(0usize, 1usize), (1usize, 0usize)]
+            };
+
+            for (r_a, r_b) in pairs {
+                let local_a = 2 * s + r_a;
+                let local_b = 2 * next + r_b;
+                let ra = &rods[lane_base + local_a];
+                let rb = &rods[lane_base + local_b];
+                let (cross_x, cross_y) = if ra.axis == Axis::X {
+                    (rb.origin[0], ra.origin[1])
+                } else {
+                    (ra.origin[0], rb.origin[1])
+                };
+                let ca = if ra.axis == Axis::X { cross_x } else { cross_y };
+                let cb = if rb.axis == Axis::X { cross_x } else { cross_y };
+                // Symmetric collinear mutual-exclusion knobs: clear at (0,0), (1,0), (0,1); collide at (1,1).
+                rod_knob_coords[local_a].push(ca - 1.0);
+                rod_knob_coords[local_b].push(cb - 1.0);
+                edges.push((lane_base + local_a, lane_base + local_b, cross_x, cross_y));
+            }
+        }
+
+        // Size each rod tightly around its two stage crossings and emit knobs, guides, and drives.
+        for (local_i, knob_coords) in rod_knob_coords.iter().enumerate() {
+            let rod_idx = lane_base + local_i;
+            let rod = &mut rods[rod_idx];
+            let is_x = rod.axis == Axis::X;
+            let knob_dz = if is_x { knob_z } else { -knob_z };
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for &c in knob_coords {
+                lo = lo.min(c);
+                hi = hi.max(c);
+            }
+            let body_min = lo - 0.55;
+            let body_max = hi + 0.55;
+            let length = (body_max - body_min).max(2.4);
+            rod.length = length;
+            if is_x {
+                rod.origin[0] = body_min;
+            } else {
+                rod.origin[1] = body_min;
+            }
+            let segs = 1usize;
+            rod.segments = segs;
+            rod.axial_stiffness_npm = 420.0 * k0;
+
+            for &c in knob_coords {
+                let off = c - body_min;
+                let local_offset = if is_x {
+                    [off, 0.0, knob_dz]
+                } else {
+                    [0.0, off, knob_dz]
+                };
+                let size = if is_x {
+                    [0.72, 0.42, 0.42]
+                } else {
+                    [0.42, 0.72, 0.42]
+                };
+                knobs.push(KnobSpec {
+                    rod: rod_idx,
+                    local_offset,
+                    size,
+                });
+            }
+
+            let guide = if is_x {
+                GuideSpec {
+                    center: [0.5 * (body_min + body_max) + 0.5, rod.origin[1], -0.30],
+                    size: [length + 1.0, 0.52, 0.14],
+                }
+            } else {
+                GuideSpec {
+                    center: [
+                        rod.origin[0],
+                        0.5 * (body_min + body_max) + 0.5,
+                        layer_z + 0.30,
+                    ],
+                    size: [0.52, length + 1.0, 0.14],
+                }
+            };
+            guides.push(guide);
+
+            drives.push(ClockDriveSpec {
+                rod: rod_idx,
+                segment: 0,
+                phase: rod.phase,
+                channel: ClockChannel::Main,
+                kind: DriveKind::Bidirectional,
+                constant_target: 0.0,
+                stiffness_npm: 0.35 * k0,
+            });
+        }
+
+        // Emit a single time-reversible symmetric mutual-exclusion interlock `[0.015, 1.45]^2`
+        // with smooth circular bevel (`r = 0.22`) per crossing (`ra` <-> `rb`).
+        //
+        // Because the forbidden box is strictly invariant under `rod_a <-> rod_b` and `t -> -t`:
+        // - Resting `0`-rails sit at `q = 0.0 < 0.015` (> 8 sigma clear of contact at 300 K).
+        // - A held `1`-rail (`q = 1.0`) sits deep on the flat wall (`0.235..1.23`) and rigidly
+        //   pins its partner `0`-rail at `q = 0.015 + k_clk/k_steric ≈ 0.01573`.
+        // - When the successor `1`-rail rises past that pinned `0`-rail, the `r = 0.22` corner bevel
+        //   gently unloads the `0`-rail by `0.00073` (`ΔE_wedge ~ k_clk^2 / (r * k_steric) < 0.08 kT`)
+        //   and shares the exact same `b = 0.015` wall (`Δb = 0`), eliminating handoff snap-through!
+        for (ra_idx, rb_idx, cross_x, cross_y) in edges {
+            interlocks.push(InterlockSpec {
+                rod_a: ra_idx,
+                seg_a: 0,
+                rod_b: rb_idx,
+                seg_b: 0,
+                a_range: [0.015, 1.45],
+                b_range: [0.015, 1.45],
+                bevel_radius: 0.22,
+                stiffness_npm: 480.0 * k0,
+                world_anchor: [cross_x, cross_y, knob_z],
+                pressure_angle_rad: 0.0,
+            });
+        }
+    }
+
+    // Center the full multi-lane array neatly around (0, 0).
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for r in &rods {
+        if r.axis == Axis::X {
+            min_x = min_x.min(r.origin[0]);
+            max_x = max_x.max(r.origin[0] + r.length);
+            min_y = min_y.min(r.origin[1]);
+            max_y = max_y.max(r.origin[1]);
+        } else {
+            min_x = min_x.min(r.origin[0]);
+            max_x = max_x.max(r.origin[0]);
+            min_y = min_y.min(r.origin[1]);
+            max_y = max_y.max(r.origin[1] + r.length);
+        }
+    }
+    let sx = -0.5 * (min_x + max_x);
+    let sy = -0.5 * (min_y + max_y);
+    for r in &mut rods {
+        r.origin[0] += sx;
+        r.origin[1] += sy;
+    }
+    for g in &mut guides {
+        g.center[0] += sx;
+        g.center[1] += sy;
+    }
+    for il in &mut interlocks {
+        il.world_anchor[0] += sx;
+        il.world_anchor[1] += sy;
+    }
+
+    CircuitSpec {
+        name: format!(
+            "Reversible 8-Phase Pipelined Ring ({} lanes, {} rods)",
+            lanes.len(),
+            rods.len()
+        ),
+        description: "Constant-phase 8-camshaft SCRL reversible dual-rail pipeline with symmetric forward/reverse interlocks and adiabatically modulated 30 kT holding detents.".to_owned(),
+        scale,
+        regime,
+        clock: ClockSchedule::new(ClockTopology::ReversiblePipelined, period_reduced),
+        dt_reduced: 0.0015,
+        rods,
+        knobs,
+        drives,
+        interlocks,
+        guides,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -602,6 +890,159 @@ mod tests {
             q_kt < LANDAUER_LIMIT_KT,
             "expected sub-Landauer (< {:.3} kT) Bennett counter step, got {q_kt:.4} kT",
             LANDAUER_LIMIT_KT
+        );
+    }
+
+    #[test]
+    fn r1_gate_96_rod_8_stage_reversible_pipeline_300k_20_cycles_sub_kt_and_first_law() {
+        // R1 Verification Gate:
+        // - 6 lanes x 8 stages x 2 dual rails = 96 rods running on constant 8-phase ReversiblePipelined
+        // - 30 kT adiabatically modulated detents (detent_gate_phase = Some(s))
+        // - 20 full clock cycles at 300 K with 0 logic errors (every lane toggles b -> !b each cycle)
+        // - Exact First-Law energy residual < 1e-4
+        let lane_bits = [true, false, true, true, false, false];
+        let period_300k = 240.0;
+        let spec = build_reversible_pipelined_ring(
+            MaterialPreset::DiamondNm,
+            &lane_bits,
+            period_300k,
+            true,
+        );
+        assert_eq!(spec.rods.len(), 96);
+
+        let mut world = SimWorld::new(spec, 2026).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let steps_per_cycle = (period_300k / world.dt_reduced()).round() as u64;
+        // Sample stage 0 at u = 0.25 (exact midpoint of stage 0's hold window [0.125, 0.375]).
+        let sample_offset = (0.25 * period_300k / world.dt_reduced()).round() as u64;
+        world.step_n(sample_offset);
+
+        let mut bit_errors = 0usize;
+        for cycle in 0..20usize {
+            // Stage 0 receives inverted bit from stage 7 on cycle 0, then toggles every cycle!
+            let flip = (cycle % 2) == 0;
+            for (lane, &init_b) in lane_bits.iter().enumerate() {
+                let expected = if flip { !init_b } else { init_b };
+                let pos_idx = lane * 16;
+                let neg_idx = lane * 16 + 1;
+                let qp = world.rod_snapshot(pos_idx).unwrap().q;
+                let qn = world.rod_snapshot(neg_idx).unwrap().q;
+                let got = if qp > 0.65 && qn < 0.35 {
+                    Some(true)
+                } else if qp < 0.35 && qn > 0.65 {
+                    Some(false)
+                } else {
+                    None
+                };
+                if got != Some(expected) {
+                    bit_errors += 1;
+                }
+            }
+            if cycle + 1 < 20 {
+                world.step_n(steps_per_cycle);
+            }
+        }
+        assert_eq!(
+            bit_errors, 0,
+            "96-rod 8-stage reversible pipeline had {bit_errors} bit errors across 20 cycles at 300 K"
+        );
+
+        let residual = world.energy().first_law_residual().abs();
+        assert!(
+            residual < 1.0e-4,
+            "First-Law residual with modulated detents exceeded 1e-4: {residual:.3e}"
+        );
+
+        // Adiabatic sub-Landauer energy check (< 0.50 kT / gate-op) with modulated 45 kT detents!
+        let slow_period = 2400.0;
+        let mut slow_spec = build_reversible_pipelined_ring(
+            MaterialPreset::DiamondNm,
+            &lane_bits,
+            slow_period,
+            true,
+        );
+        slow_spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        let mut slow_world = SimWorld::new(slow_spec, 2026).unwrap();
+        slow_world.set_trace_recording(0, 1);
+        let slow_steps = (slow_period / slow_world.dt_reduced()).round() as u64;
+        // Let 1 warmup cycle settle, then measure 1 exact steady-state cycle (6 lanes * 8 stages = 48 gate-ops).
+        slow_world.step_n(slow_steps);
+        slow_world.reset_energy_counters();
+        slow_world.step_n(slow_steps);
+
+        let total_kt = slow_world
+            .scale()
+            .energy_in_kt(slow_world.energy().cumulative_dissipation, 300.0);
+        let gate_ops = (lane_bits.len() * 8) as f64;
+        let kt_per_gate_op = total_kt / gate_ops;
+        let slow_residual = slow_world.energy().first_law_residual().abs();
+
+        assert!(
+            slow_residual < 1.0e-4,
+            "adiabatic modulated-detent First-Law residual {slow_residual:.3e} >= 1e-4"
+        );
+        assert!(
+            kt_per_gate_op < 0.50,
+            "expected < 0.50 kT/gate-op on 96-rod reversible pipeline, got {kt_per_gate_op:.4} kT/gate-op (total {total_kt:.2} kT)"
+        );
+    }
+
+    #[test]
+    fn r1_modulated_detent_eliminates_static_detent_snap_through_and_detects_injected_fault() {
+        // 1. Compare static 45 kT detent vs adiabatically modulated 45 kT detent over 1 cycle.
+        let period = 2400.0;
+        let lanes = [true, false];
+        let mut mod_spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, period, true);
+        mod_spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+        let mut static_spec = mod_spec.clone();
+        for r in &mut static_spec.rods {
+            r.detent_gate_phase = None; // static un-gated 30 kT barrier forces snap-through!
+        }
+
+        let run_cycle_kt = |spec: CircuitSpec| -> f64 {
+            let mut w = SimWorld::new(spec, 7).unwrap();
+            w.set_trace_recording(0, 1);
+            let steps = (period / w.dt_reduced()).round() as u64;
+            w.step_n(steps);
+            w.reset_energy_counters();
+            w.step_n(steps);
+            w.scale()
+                .energy_in_kt(w.energy().cumulative_dissipation, 300.0)
+                / (lanes.len() as f64 * 8.0)
+        };
+
+        let mod_kt = run_cycle_kt(mod_spec);
+        let static_kt = run_cycle_kt(static_spec);
+        assert!(
+            mod_kt < 0.50 && static_kt > mod_kt * 10.0,
+            "modulated detent ({mod_kt:.4} kT/op) should drastically beat static detent snap-through ({static_kt:.4} kT/op)"
+        );
+
+        // 2. Fault injection: flipping a held rod mid-hold triggers immediate steric/residual spike.
+        let spec = build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &[true], 240.0, true);
+        let mut world = SimWorld::new(spec, 42).unwrap();
+        world.set_trace_recording(0, 1);
+        let hold_steps = (0.25 * 240.0 / world.dt_reduced()).round() as u64;
+        world.step_n(hold_steps);
+        let res_before = world.energy().first_law_residual().abs();
+        assert!(res_before < 1.0e-4);
+
+        // Flip stage 0 positive rail (pinned at 0.0 after Möbius inversion -> 1.0), colliding
+        // directly with active stage 7 and producing a huge >100 kT energy/contact anomaly!
+        world.inject_thermal_bit_flip(0);
+        let res_after = world.energy().first_law_residual().abs();
+        assert!(
+            res_after > 0.1 && !world.active_contacts().is_empty(),
+            "fault injection must trigger observable energy and steric contact anomaly (res={res_after:.3e}, contacts={})",
+            world.active_contacts().len()
         );
     }
 }

@@ -285,6 +285,17 @@ pub fn place_and_route(
                         stiffness_npm: 18.0 * k0,
                     });
                 }
+                ClockTopology::ReversiblePipelined => {
+                    drives.push(ClockDriveSpec {
+                        rod: i,
+                        segment: drive_seg,
+                        phase: phase % 8,
+                        channel: ClockChannel::Main,
+                        kind: DriveKind::Bidirectional,
+                        constant_target: 0.0,
+                        stiffness_npm: 0.35 * k0,
+                    });
+                }
             }
         }
 
@@ -325,6 +336,7 @@ pub fn place_and_route(
             (np + 0.5) / (2.0 * np + 2.0)
         }
         ClockTopology::FourPhasePipelined => 0.37,
+        ClockTopology::ReversiblePipelined => 0.25,
     };
 
     let spec = CircuitSpec {
