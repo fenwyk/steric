@@ -559,7 +559,7 @@ struct WorkbenchUi {
     scrub_frac: Signal<f32>,
     viewport_res: Signal<String>,
     rod_filter: TextFieldState,
-    rod_scroll: ScrollController,
+    left_scroll: ScrollController,
     inspector_scroll: ScrollController,
     toolbar_overflow: ToolbarOverflow,
     toasts: ToastHost,
@@ -603,7 +603,7 @@ impl WorkbenchUi {
             scrub_frac: Signal::new(1.0_f32),
             viewport_res: Signal::new("—".to_owned()),
             rod_filter: TextFieldState::new(""),
-            rod_scroll: ScrollController::new(0.0, 0.0),
+            left_scroll: ScrollController::new(0.0, 0.0),
             inspector_scroll: ScrollController::new(0.0, 0.0),
             toolbar_overflow: ToolbarOverflow::new(),
             toasts: ToastHost::new(),
@@ -1400,10 +1400,13 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         "Clock Phases",
         &ui.phases_open,
         clone!([state, ui], move || {
-            component(
+            // Wrap `component(...)` in a static container so `disclosure_group`'s body padding
+            // attaches to the wrapper rather than the component root (preventing padding snap/jitter
+            // between `blink_tick` full rebuilds and 10 Hz `patch_subtree` updates).
+            View::new().fill_width().child(component(
                 "left-phase-meters",
                 clone!([state, ui], move || build_phase_meters(&state, &ui)),
-            )
+            ))
         }),
     )
     .key("disc-clock-phases")
@@ -1414,7 +1417,7 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         "3D Cutaway & Guides",
         &ui.cutaway_open,
         clone!([state, ui], move || {
-            component(
+            View::new().fill_width().child(component(
                 "left-cutaway-sliders",
                 clone!([state, ui], move || {
                     let cur_tier = ui.tier_cutaway.get();
@@ -1487,7 +1490,7 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                     .gap(Space::Xs)
                     .build()
                 }),
-            )
+            ))
         }),
     )
     .key("disc-cutaway")
@@ -1504,18 +1507,14 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     });
 
     let rod_list_comp = View::new()
-        .with_style(|s| {
-            s.flex_grow(1.0)
-                .min_height(120.0)
-                .overflow(Overflow::Hidden)
-        })
+        .with_style(|s| s.flex_shrink(0.0))
         .fill_width()
         .child(component(
             "left-rod-list",
             clone!([state, ui], move || build_rod_list(&state, &ui)),
         ));
 
-    vstack([
+    let sidebar_content = vstack([
         header,
         circuit_controls,
         divider().build(),
@@ -1528,9 +1527,19 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     .gap(Space::Sm)
     .padding(Space::Md)
     .build()
-    .with_style(|s| s.background(tc.surface).overflow(Overflow::Hidden))
-    .fill_width()
-    .fill_height()
+    .fill_width();
+
+    let scroller = scroll_view(sidebar_content)
+        .controller(&ui.left_scroll)
+        .key_prefix("steric-left-sidebar")
+        .fill()
+        .build();
+
+    View::new()
+        .with_style(|s| s.background(tc.surface).overflow(Overflow::Hidden))
+        .fill_width()
+        .fill_height()
+        .child(scroller)
 }
 
 /// Auto-generated Input toggles & Output bus readouts discovered from any active [`CircuitSpec`].
@@ -2185,55 +2194,47 @@ fn build_rod_list(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View
         vstack(rod_views).gap(Space::Xs).build().fill_width()
     };
 
-    let scroller = scroll_view(list_body)
-        .controller(&ui.rod_scroll)
-        .key_prefix("steric-rods")
-        .fill()
-        .keyboard_scroll(false)
-        .build()
-        .on_key_down(clone!([state, ui], move |e: &KeyEvent| {
-            let Some(key) = e.key() else {
-                return EventResult::Propagate;
-            };
-            let delta: isize = match key {
-                Key::Down => 1,
-                Key::Up => -1,
-                _ => return EventResult::Propagate,
-            };
-            let changed = {
-                let mut st = state.borrow_mut();
-                if st.visible_rod_indices.is_empty() {
-                    false
-                } else {
-                    let cur_pos = st
-                        .settings
-                        .selected_rod
-                        .and_then(|sel| st.visible_rod_indices.iter().position(|&r| r == sel));
-                    let next_pos = match cur_pos {
-                        Some(p) => (p as isize + delta)
-                            .clamp(0, (st.visible_rod_indices.len() - 1) as isize)
-                            as usize,
-                        None => 0,
-                    };
-                    let next_rod = st.visible_rod_indices[next_pos];
-                    st.settings.selected_rod = Some(next_rod);
-                    true
-                }
-            };
-            if changed {
-                ui.bump_hud();
-                EventResult::Consume
+    let list_container = list_body.on_key_down(clone!([state, ui], move |e: &KeyEvent| {
+        let Some(key) = e.key() else {
+            return EventResult::Propagate;
+        };
+        let delta: isize = match key {
+            Key::Down => 1,
+            Key::Up => -1,
+            _ => return EventResult::Propagate,
+        };
+        let changed = {
+            let mut st = state.borrow_mut();
+            if st.visible_rod_indices.is_empty() {
+                false
             } else {
-                EventResult::Propagate
+                let cur_pos = st
+                    .settings
+                    .selected_rod
+                    .and_then(|sel| st.visible_rod_indices.iter().position(|&r| r == sel));
+                let next_pos = match cur_pos {
+                    Some(p) => (p as isize + delta)
+                        .clamp(0, (st.visible_rod_indices.len() - 1) as isize)
+                        as usize,
+                    None => 0,
+                };
+                let next_rod = st.visible_rod_indices[next_pos];
+                st.settings.selected_rod = Some(next_rod);
+                true
             }
-        }));
+        };
+        if changed {
+            ui.bump_hud();
+            EventResult::Consume
+        } else {
+            EventResult::Propagate
+        }
+    }));
 
-    vstack([hdr, scroller])
+    vstack([hdr, list_container])
         .gap(Space::Xs)
         .build()
-        .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
         .fill_width()
-        .fill_height()
 }
 
 fn build_3d_viewport(
@@ -2493,12 +2494,12 @@ fn build_right_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let content = component(
+    let content = View::new().fill_width().child(component(
         "right-inspector-body",
         clone!([state, ui], move || build_right_inspector_content(
             &state, &ui
         )),
-    );
+    ));
 
     let scroller = scroll_view(content)
         .controller(&ui.inspector_scroll)
