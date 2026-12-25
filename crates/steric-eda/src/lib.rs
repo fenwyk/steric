@@ -7,6 +7,7 @@ pub mod mirror_pnr;
 pub mod netlist;
 pub mod pdk;
 pub mod place_route;
+pub mod reversible_cpu;
 pub mod reversible_synth;
 pub mod sequential;
 pub mod verilog;
@@ -29,6 +30,10 @@ pub use netlist::{
 };
 pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
+pub use reversible_cpu::{
+    PendulumInstr, PendulumState, RevAluOp, build_cuccaro_mod16_rev, build_pendulum_risc4_rev,
+    build_rev_alu4_rev, run_rev_risc4_physical_step, synthesize_rev_alu4, synthesize_rev_risc4,
+};
 pub use reversible_synth::{
     MirrorTier, PebbleSchedule, RevGate, RevNetlist, RevNodeKind, RevStericGraph, RevStericNode,
     RevSynthError, WireRole, WireSpec, bennett_compile_netlist, build_cuccaro_adder_rev,

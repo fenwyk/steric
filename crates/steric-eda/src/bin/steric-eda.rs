@@ -6,17 +6,22 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, Pdk0Rules, SequentialPdk, StlExportOptions, build_accumulator_4bit_netlist,
-    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_full_adder_netlist,
-    build_mini_risc_4bit_netlist, compute_layout_stats, export_printable_assembly_stl,
-    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, parse_yosys_json,
-    place_and_route, place_and_route_sequential_with_pdk, run_full_drc,
+    DrcSeverity, MirrorPnrOptions, Pdk0Rules, PebbleSchedule, SequentialPdk, StlExportOptions,
+    bennett_compile_netlist, build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist,
+    build_counter_2bit_netlist, build_cuccaro_adder_rev, build_fredkin_rev,
+    build_full_adder_netlist, build_mini_risc_4bit_netlist, build_pendulum_risc4_rev,
+    build_rev_alu4_rev, compute_layout_stats, export_printable_assembly_stl,
+    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, lower_rev_netlist,
+    parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
+    place_and_route_sequential_with_pdk, run_full_drc, run_reversible_drc,
 };
 use steric_sim::MaterialPreset;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut yosys_path: Option<PathBuf> = None;
+    let mut real_path: Option<PathBuf> = None;
+    let mut bennett_mode = false;
     let mut builtin_name = String::from("full-adder");
     let mut top_module: Option<String> = None;
     let mut material = MaterialPreset::DiamondNm;
@@ -38,6 +43,15 @@ fn main() {
                 if let Some(p) = args.get(i) {
                     yosys_path = Some(PathBuf::from(p));
                 }
+            }
+            "--real" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    real_path = Some(PathBuf::from(p));
+                }
+            }
+            "--bennett" => {
+                bennett_mode = true;
             }
             "--builtin" => {
                 i += 1;
@@ -117,11 +131,13 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4|alu4|risc4] [--top MODULE]\n\
-                     \x20                 [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
+                    "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
+                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4]\n\
+                     \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
-                     Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R."
+                     Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
+                     and reversible targets (--real, --bennett, rev_alu4, rev_risc4, cuccaro*) to 2-Tier 3D Mirror P&R."
                 );
                 return;
             }
@@ -130,68 +146,164 @@ fn main() {
         i += 1;
     }
 
-    let netlist = if let Some(path) = yosys_path {
-        let raw = match fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(err) => {
-                eprintln!("Failed to read {}: {err}", path.display());
-                std::process::exit(1);
-            }
-        };
-        match parse_yosys_json(&raw, top_module.as_deref()) {
-            Ok(nl) => nl,
-            Err(err) => {
-                eprintln!("Yosys parse error: {err}");
-                std::process::exit(1);
-            }
-        }
-    } else {
-        match builtin_name.as_str() {
-            "counter2" | "counter-2bit" => build_counter_2bit_netlist(),
-            "acc4" | "accumulator4" | "acc-4bit" => build_accumulator_4bit_netlist(),
-            "alu4" | "alu-4bit" | "cpu4" => build_alu_cpu_4bit_netlist(),
-            "risc4" | "mini-risc" | "fib4" => build_mini_risc_4bit_netlist(),
-            _ => build_full_adder_netlist(),
-        }
-    };
-
     let rules = Pdk0Rules::for_material(material);
-    let (spec, seq_summary) = if netlist.is_sequential() {
+
+    // Check if target is a reversible 2-Tier 3D Mirror circuit (--real, --bennett, or rev_* / cuccaro*).
+    let is_rev_builtin = matches!(
+        builtin_name.as_str(),
+        "rev_alu4"
+            | "rev-alu4"
+            | "rev_risc4"
+            | "rev-risc4"
+            | "cuccaro4"
+            | "cuccaro1"
+            | "rev_fredkin"
+    );
+
+    let (spec, drc, seq_summary) = if real_path.is_some()
+        || (yosys_path.is_some() && bennett_mode)
+        || (yosys_path.is_none() && is_rev_builtin)
+    {
         if !period_explicit {
-            period_reduced = 200.0;
+            period_reduced = 2800.0;
         }
-        let balanced = match lower_and_balance_sequential(&netlist) {
-            Ok(b) => b,
+        let rev = if let Some(path) = real_path {
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("revlib");
+            match parse_real_revlib(stem, &raw) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("RevLib .real parse error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else if let Some(path) = yosys_path {
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            let nl = match parse_yosys_json(&raw, top_module.as_deref()) {
+                Ok(nl) => nl,
+                Err(err) => {
+                    eprintln!("Yosys parse error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            match bennett_compile_netlist(&nl, PebbleSchedule::Linear) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("Bennett reversible synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match builtin_name.as_str() {
+                "rev_alu4" | "rev-alu4" => build_rev_alu4_rev(),
+                "rev_risc4" | "rev-risc4" => build_pendulum_risc4_rev(),
+                "cuccaro1" => build_cuccaro_adder_rev(1),
+                "rev_fredkin" => build_fredkin_rev(),
+                _ => build_cuccaro_adder_rev(4),
+            }
+        };
+
+        let graph = match lower_rev_netlist(&rev) {
+            Ok(g) => g,
             Err(err) => {
-                eprintln!("Sequential synthesis error: {err}");
+                eprintln!("Reversible lowering error: {err}");
                 std::process::exit(1);
             }
         };
-        let layout = place_and_route_sequential_with_pdk(&balanced, rules, period_reduced, pdk);
-        let pdk_label = match pdk {
-            SequentialPdk::Pdk0Linear => "PDK-0 linear",
-            SequentialPdk::Pdk1Rotary => "PDK-1 Merkle rotary 4-bar (zero sliding sleeves)",
+        let opts = match pdk {
+            SequentialPdk::Pdk0Linear => MirrorPnrOptions::retractile_pdk0(period_reduced),
+            SequentialPdk::Pdk1Rotary => MirrorPnrOptions::retractile_pdk1(period_reduced),
         };
+        let layout = place_and_route_mirror(&graph, rules, opts);
+        let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
         let summary = format!(
-            "Sequential: {} state bit(s), {} clock cycle(s) / state update ({} feedback levels, {pdk_label})",
-            layout.state_rods.len(),
-            layout.cycles_per_state_step,
-            balanced.feedback_level + 1
+            "Reversible 2-Tier 3D Mirror: {} Tier-0 rods, {} Z-couplers, {} Tier-1 mirror rods, {} bijective gates",
+            layout.audit.tier0_rod_count,
+            layout.audit.z_coupler_count,
+            layout.audit.tier1_rod_count,
+            layout.gate_count
         );
-        (layout.spec, Some(summary))
+        (layout.spec, drc, Some(summary))
     } else {
-        let balanced = match lower_and_balance(&netlist, true) {
-            Ok(b) => b,
-            Err(err) => {
-                eprintln!("Synthesis error: {err}");
-                std::process::exit(1);
+        let netlist = if let Some(path) = yosys_path {
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            };
+            match parse_yosys_json(&raw, top_module.as_deref()) {
+                Ok(nl) => nl,
+                Err(err) => {
+                    eprintln!("Yosys parse error: {err}");
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            match builtin_name.as_str() {
+                "counter2" | "counter-2bit" => build_counter_2bit_netlist(),
+                "acc4" | "accumulator4" | "acc-4bit" => build_accumulator_4bit_netlist(),
+                "alu4" | "alu-4bit" | "cpu4" => build_alu_cpu_4bit_netlist(),
+                "risc4" | "mini-risc" | "fib4" => build_mini_risc_4bit_netlist(),
+                _ => build_full_adder_netlist(),
             }
         };
-        let layout = place_and_route(&balanced, rules, period_reduced);
-        (layout.spec, None)
+
+        let (spec, seq_summary) = if netlist.is_sequential() {
+            if !period_explicit {
+                period_reduced = 200.0;
+            }
+            let balanced = match lower_and_balance_sequential(&netlist) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Sequential synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let layout = place_and_route_sequential_with_pdk(&balanced, rules, period_reduced, pdk);
+            let pdk_label = match pdk {
+                SequentialPdk::Pdk0Linear => "PDK-0 linear",
+                SequentialPdk::Pdk1Rotary => "PDK-1 Merkle rotary 4-bar (zero sliding sleeves)",
+            };
+            let summary = format!(
+                "Sequential: {} state bit(s), {} clock cycle(s) / state update ({} feedback levels, {pdk_label})",
+                layout.state_rods.len(),
+                layout.cycles_per_state_step,
+                balanced.feedback_level + 1
+            );
+            (layout.spec, Some(summary))
+        } else {
+            let balanced = match lower_and_balance(&netlist, true) {
+                Ok(b) => b,
+                Err(err) => {
+                    eprintln!("Synthesis error: {err}");
+                    std::process::exit(1);
+                }
+            };
+            let layout = place_and_route(&balanced, rules, period_reduced);
+            (layout.spec, None)
+        };
+
+        let drc = run_full_drc(&spec, rules);
+        (spec, drc, seq_summary)
     };
 
-    let drc = run_full_drc(&spec, rules);
     let stats = compute_layout_stats(&spec);
 
     let errors = drc

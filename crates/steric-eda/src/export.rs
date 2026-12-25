@@ -381,7 +381,7 @@ pub fn export_printable_assembly_stl(
 
         // 5. 4-Phase side camshaft clock driver with eccentric phase cams + hand-crank boss.
         if opts.include_camshaft_clock {
-            let num_phases = spec.clock.num_phases().clamp(1, 6);
+            let num_phases = spec.clock.num_phases().clamp(1, 8);
             let shaft_x = fx0 - 0.95;
             let shaft_z = 0.5 * (min_b[2] + max_b[2]);
             let shaft_len = fh + 1.8;
@@ -728,7 +728,7 @@ pub fn export_split_plates_stl(
     let cam_solid = format!("{}_plate_camshaft", sanitize_stl_name(&spec.name));
     let _ = writeln!(cam_stl, "solid {cam_solid}");
 
-    let num_phases = spec.clock.num_phases().clamp(1, 6);
+    let num_phases = spec.clock.num_phases().clamp(1, 8);
     let shaft_r = 0.24 * s;
     let shaft_len = (fh + 1.8) * s;
     write_cylinder_y_stl(
