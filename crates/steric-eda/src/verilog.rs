@@ -16,6 +16,7 @@
 //! locations), compilation transparently falls back to `yosys` + [`parse_yosys_json`].
 
 use std::collections::{BTreeMap, HashMap};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
@@ -23,9 +24,9 @@ use steric_sim::{CircuitSpec, MaterialPreset};
 use thiserror::Error;
 
 use crate::drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats, run_full_drc};
-use crate::netlist::{
-    LogicGateKind, Netlist, NetlistBuilder, NetlistError, lower_and_balance, parse_yosys_json,
-};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::netlist::parse_yosys_json;
+use crate::netlist::{LogicGateKind, Netlist, NetlistBuilder, NetlistError, lower_and_balance};
 use crate::pdk::Pdk0Rules;
 use crate::place_route::place_and_route;
 use crate::sequential::{
@@ -293,6 +294,7 @@ fn map_netlist_err(err: &NetlistError) -> VerilogCompileError {
     VerilogCompileError::new(1, 1, format!("steric synthesis error: {err}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn find_yosys_binary() -> Option<String> {
     for candidate in ["yosys", "/opt/homebrew/bin/yosys", "/usr/local/bin/yosys"] {
         if Command::new(candidate)
@@ -306,6 +308,12 @@ fn find_yosys_binary() -> Option<String> {
     None
 }
 
+#[cfg(target_arch = "wasm32")]
+fn find_yosys_binary() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn compile_via_yosys(yosys_bin: &str, source: &str) -> Result<Netlist, String> {
     let tmp = std::env::temp_dir();
     let stamp = std::process::id();
@@ -331,6 +339,11 @@ fn compile_via_yosys(yosys_bin: &str, source: &str) -> Result<Netlist, String> {
     let json = std::fs::read_to_string(&json_path).map_err(|e| format!("read Yosys JSON: {e}"))?;
     let _ = std::fs::remove_file(&json_path);
     parse_yosys_json(&json, None).map_err(|e| e.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn compile_via_yosys(_yosys_bin: &str, _source: &str) -> Result<Netlist, String> {
+    Err("external yosys fallback is unavailable on wasm32".to_owned())
 }
 
 // =============================================================================

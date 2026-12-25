@@ -6,6 +6,7 @@ pub mod export;
 pub mod mirror_pnr;
 pub mod netlist;
 pub mod pdk;
+pub mod pendulum_asm;
 pub mod place_route;
 pub mod reversible_cpu;
 pub mod reversible_synth;
@@ -29,6 +30,13 @@ pub use netlist::{
     parse_yosys_json,
 };
 pub use pdk::Pdk0Rules;
+pub use pendulum_asm::{
+    MAX_PENDULUM_PROGRAM_LEN, PENDULUM_TEMPLATES, PendulumAsmError, PendulumCoreControl,
+    PendulumProgram, PendulumTemplate, assemble_pendulum, build_pendulum_program_core_rev,
+    build_pendulum_programmable_core_rev, disassemble_pendulum_instr,
+    run_pendulum_program_physical_step, synthesize_pendulum_program_core,
+    synthesize_pendulum_programmable_core,
+};
 pub use place_route::{SynthesizedLayout, place_and_route};
 pub use reversible_cpu::{
     PendulumInstr, PendulumState, RevAluOp, build_cuccaro_mod16_rev, build_pendulum_risc4_rev,

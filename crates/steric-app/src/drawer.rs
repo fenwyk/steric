@@ -133,6 +133,7 @@ pub fn build_drawer_shell(
                     "Thermal Stability",
                     "Verilog RTL",
                     "Flywheel Scope",
+                    "Pendulum ASM",
                 ],
                 drawer_tab,
             )

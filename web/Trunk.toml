@@ -1,0 +1,12 @@
+[build]
+target = "index.html"
+dist = "dist"
+public_url = "./"
+
+[watch]
+watch = ["index.html", "../crates/steric-app/src", "../crates/steric-eda/src", "../crates/steric-sim/src"]
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8092
+open = false

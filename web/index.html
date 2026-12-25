@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>steric — Nanomechanical Reversible Computing Workbench (WebGPU)</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    :root {
+      --bg: #111318;
+      --panel: #1a1e26;
+      --border: rgba(255, 255, 255, 0.12);
+      --text: #eef1f6;
+      --text-muted: #98a2b3;
+      --accent: #38bdf8;
+      color-scheme: dark;
+    }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Inter", system-ui, sans-serif;
+    }
+    canvas {
+      width: 100% !important;
+      height: 100% !important;
+      display: block;
+      outline: none;
+    }
+    #loading {
+      position: fixed;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text-muted);
+      font-size: 14px;
+      gap: 14px;
+      transition: opacity 0.25s ease;
+      z-index: 2;
+    }
+    .spinner {
+      width: 28px;
+      height: 28px;
+      border: 2.5px solid rgba(255, 255, 255, 0.14);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    #fallback {
+      position: fixed;
+      inset: 0;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      z-index: 3;
+    }
+    #fallback.visible { display: flex; }
+    .fallback-card {
+      max-width: 520px;
+      padding: 28px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      line-height: 1.55;
+    }
+    .fallback-card h1 {
+      font-size: 18px;
+      margin-bottom: 10px;
+      color: var(--text);
+    }
+    .fallback-card p {
+      font-size: 14px;
+      color: var(--text-muted);
+      margin-bottom: 12px;
+    }
+    .fallback-card code {
+      background: rgba(255, 255, 255, 0.08);
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 12.5px;
+      color: var(--text);
+    }
+  </style>
+</head>
+<body>
+  <div id="loading" role="status" aria-live="polite">
+    <div class="spinner" aria-hidden="true"></div>
+    <p>Initializing steric WebGPU workbench &amp; 2-Tier 3D Mirror Pendulum CPU&hellip;</p>
+  </div>
+
+  <div id="fallback" role="alert">
+    <div class="fallback-card">
+      <h1>WebGPU Required</h1>
+      <p>
+        <strong>steric</strong> renders its 3D nanomechanical rod-logic CAD viewport and
+        <code>lumina-ui</code> interface directly on WebGPU.
+      </p>
+      <p>
+        Please open this demo in a WebGPU-enabled browser (Chrome 113+, Edge 113+, Safari 26+, or
+        Firefox with WebGPU enabled), or build the native desktop workbench with
+        <code>cargo run --release -p steric-app</code>.
+      </p>
+    </div>
+  </div>
+
+  <link
+    data-trunk
+    rel="rust"
+    href="../crates/steric-app/Cargo.toml"
+    data-wasm-opt="z"
+    data-wasm-opt-params="--enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals"
+  />
+
+  <script>
+    window.__steric_ready = false;
+
+    function hideLoading() {
+      var el = document.getElementById('loading');
+      if (el) {
+        el.style.opacity = '0';
+        setTimeout(function() { if (el.parentNode) el.remove(); }, 260);
+      }
+    }
+
+    function markReady() {
+      if (window.__steric_ready) return;
+      window.__steric_ready = true;
+      hideLoading();
+    }
+
+    function showFallback() {
+      if (window.__steric_ready) return;
+      hideLoading();
+      var fb = document.getElementById('fallback');
+      if (fb) fb.classList.add('visible');
+    }
+
+    window.addEventListener('steric-ready', markReady);
+
+    if (!('gpu' in navigator)) {
+      showFallback();
+    } else {
+      window.addEventListener('TrunkApplicationStarted', function() {
+        navigator.gpu.requestAdapter().then(function(adapter) {
+          if (!adapter) showFallback();
+        }).catch(function() {
+          showFallback();
+        });
+
+        var observer = new MutationObserver(function() {
+          var canvas = document.querySelector('canvas');
+          if (canvas && canvas.width > 0 && canvas.height > 0) {
+            observer.disconnect();
+            requestAnimationFrame(function() {
+              requestAnimationFrame(markReady);
+            });
+          }
+        });
+        observer.observe(document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true
+        });
+        setTimeout(function() {
+          observer.disconnect();
+          var canvas = document.querySelector('canvas');
+          if (canvas && canvas.width > 0 && canvas.height > 0) {
+            markReady();
+          }
+        }, 12000);
+      });
+    }
+  </script>
+</body>
+</html>

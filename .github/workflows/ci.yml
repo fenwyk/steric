@@ -17,11 +17,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy (strict)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Check WebGPU wasm32 build (zero warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo check --target wasm32-unknown-unknown --workspace
       - name: Run physics, calibration & EDA tests (release)
         run: cargo test --release --workspace
       - name: Run headless benchmarks

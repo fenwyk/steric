@@ -4,16 +4,22 @@ mod camera;
 mod drawer;
 mod icons;
 mod mesh;
+mod pendulum_ui;
 mod pins;
+mod platform_io;
 mod renderer;
 mod verilog_ui;
 
 use std::cell::RefCell;
+#[cfg(not(target_arch = "wasm32"))]
 use std::env;
+#[cfg(not(target_arch = "wasm32"))]
 use std::fs;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Instant;
+
+use web_time::Instant;
 
 use lumina::{
     AlignItems, Color, ColorScheme, CursorStyle, EventResult, ForeignTextureId, JustifyContent,
@@ -33,10 +39,12 @@ use lumina_ui::widgets::{
     split_view, status_bar, text_input, toolbar, with_control_size,
 };
 use steric_eda::{
-    DrcSeverity, SequentialPdk, StlExportOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
-    compile_verilog_to_circuit, compute_layout_stats, export_printable_assembly_stl,
-    export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit,
-    synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit, synthesize_full_adder,
+    DrcSeverity, MirrorLayout, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram,
+    PendulumState, SequentialPdk, StlExportOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
+    assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
+    disassemble_pendulum_instr, export_printable_assembly_stl, export_split_plates_stl,
+    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
+    synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
     synthesize_rev_alu4, synthesize_rev_risc4,
 };
 use steric_sim::{
@@ -51,6 +59,10 @@ use crate::drawer::{
     DrawerActions, DrawerData, FlywheelData, RibbonSample, build_analysis_tab,
     build_drawer_mode_badge, build_drawer_shell,
 };
+use crate::pendulum_ui::{
+    PendulumAsmStatus, PendulumLiveReadout, PendulumTabProps, build_pendulum_readout_strip,
+    build_pendulum_tab, install_pendulum_highlighter, span_to_byte_range,
+};
 use crate::pins::CircuitPinMap;
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 use crate::verilog_ui::{
@@ -60,6 +72,8 @@ use crate::verilog_ui::{
 
 /// Default starter Verilog template index (`3` = Programmable 4-Bit Accumulator).
 const DEFAULT_VERILOG_TEMPLATE: usize = 3;
+/// Default starter Pendulum assembly template index (`0` = Bijective Fibonacci).
+const DEFAULT_PENDULUM_TEMPLATE: usize = 0;
 
 /// Workbench circuit choices (PDK-0 linear, PDK-1 Merkle rotary, reversible sub-kT, and synthesized circuits).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,6 +230,84 @@ impl WorkbenchCircuit {
     }
 }
 
+/// Active custom Pendulum reversible assembly session bound to a 2-Tier 3D Mirror core.
+struct PendulumSession {
+    program: PendulumProgram,
+    layout: MirrorLayout,
+    initial_state: PendulumState,
+    state: PendulumState,
+    net_steps: i64,
+    total_steps: u64,
+    last_ancilla_q: Option<f64>,
+    last_cycle_index: u64,
+    sampled_mid_cycle: bool,
+}
+
+impl PendulumSession {
+    fn is_exact_reset_verified(&self) -> bool {
+        self.total_steps > 0
+            && self.net_steps == 0
+            && self.state.regs == self.initial_state.regs
+            && self.state.pc == self.initial_state.pc
+            && self.state.br == self.initial_state.br
+    }
+
+    fn apply_inputs_live(&self, pins: &mut CircuitPinMap, world: &mut SimWorld) {
+        let ctrl = self
+            .program
+            .next_effective_instr(&self.state)
+            .map_or_else(PendulumCoreControl::default, |(_, instr)| {
+                PendulumCoreControl::decode(instr)
+            });
+        for (r_idx, &reg_val) in self.state.regs.iter().enumerate() {
+            for bit in 0..4 {
+                pins.set_input_live(
+                    world,
+                    &format!("r{r_idx}_{bit}"),
+                    ((reg_val >> bit) & 1) == 1,
+                );
+            }
+        }
+        for bit in 0..4 {
+            pins.set_input_live(
+                world,
+                &format!("br_{bit}"),
+                ((self.state.br >> bit) & 1) == 1,
+            );
+            pins.set_input_live(world, &format!("imm_{bit}"), ((ctrl.imm >> bit) & 1) == 1);
+        }
+        pins.set_input_live(world, "sel_rd1", ctrl.sel_rd1);
+        pins.set_input_live(world, "sel_rd2", ctrl.sel_rd2);
+        pins.set_input_live(world, "sel_rd3", ctrl.sel_rd3);
+        pins.set_input_live(world, "sel_rs2", ctrl.sel_rs2);
+        pins.set_input_live(world, "sel_rs3", ctrl.sel_rs3);
+        pins.set_input_live(world, "en_arith", ctrl.en_arith);
+        pins.set_input_live(world, "en_sub", ctrl.en_sub);
+        pins.set_input_live(world, "en_xor", ctrl.en_xor);
+        pins.set_input_live(world, "en_rotl", ctrl.en_rotl);
+        pins.set_input_live(world, "en_rotr", ctrl.en_rotr);
+        pins.set_input_live(world, "en_swap", ctrl.en_swap);
+        pins.set_input_live(world, "en_br", ctrl.en_br);
+    }
+
+    fn readout(&self) -> PendulumLiveReadout {
+        let next_instr = self
+            .program
+            .next_effective_instr(&self.state)
+            .map_or_else(|| "—".to_owned(), |(_, i)| disassemble_pendulum_instr(i));
+        PendulumLiveReadout {
+            active: true,
+            state: self.state,
+            net_steps: self.net_steps,
+            total_steps: self.total_steps,
+            exact_reset_verified: self.is_exact_reset_verified(),
+            next_instr,
+            program_len: self.program.instructions.len(),
+            last_ancilla_residual: self.last_ancilla_q.map(|q| format!("{q:.3}q")),
+        }
+    }
+}
+
 /// Shared simulation + viewport controller state owned on the UI thread.
 struct WorkbenchState {
     world: SimWorld,
@@ -227,6 +319,7 @@ struct WorkbenchState {
     cycles_per_sec: f64,
     custom_circuit_label: Option<String>,
     custom_circuit_spec: Option<CircuitSpec>,
+    pendulum: Option<PendulumSession>,
 
     renderer: Option<StericRenderer>,
     settings: ViewSettings,
@@ -258,6 +351,7 @@ struct WorkbenchState {
 }
 
 impl WorkbenchState {
+    #[cfg(not(target_arch = "wasm32"))]
     fn new(initial_json: Option<PathBuf>) -> Result<Self, steric_sim::SimError> {
         let preset = WorkbenchCircuit::ShiftRegister4Bit;
         let mut material = MaterialPreset::DiamondNm;
@@ -294,6 +388,31 @@ impl WorkbenchState {
         } else {
             preset.build_spec(material)
         };
+        Self::from_initial_parts(
+            preset,
+            material,
+            spec,
+            custom_circuit_label,
+            custom_circuit_spec,
+        )
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn new_web() -> Result<Self, steric_sim::SimError> {
+        // Showcase the 2-Tier 3D Mirror Pendulum Reversible CPU on initial browser load.
+        let preset = WorkbenchCircuit::ReversibleRisc4;
+        let material = MaterialPreset::DiamondNm;
+        let spec = preset.build_spec(material);
+        Self::from_initial_parts(preset, material, spec, None, None)
+    }
+
+    fn from_initial_parts(
+        preset: WorkbenchCircuit,
+        material: MaterialPreset,
+        spec: CircuitSpec,
+        custom_circuit_label: Option<String>,
+        custom_circuit_spec: Option<CircuitSpec>,
+    ) -> Result<Self, steric_sim::SimError> {
         let drc = run_basic_drc(&spec);
         let drc_errors = drc
             .iter()
@@ -322,6 +441,7 @@ impl WorkbenchState {
             cycles_per_sec: 0.45,
             custom_circuit_label,
             custom_circuit_spec,
+            pendulum: None,
             renderer: None,
             settings: ViewSettings::default(),
             pointer_down: false,
@@ -344,6 +464,13 @@ impl WorkbenchState {
             adiabatic_points: Vec::new(),
             thermal_points: Vec::new(),
         })
+    }
+
+    fn preset_index(&self) -> usize {
+        WorkbenchCircuit::ALL
+            .iter()
+            .position(|&c| c == self.preset)
+            .unwrap_or(0)
     }
 
     fn load_spec_into_world(
@@ -417,6 +544,7 @@ impl WorkbenchState {
     }
 
     fn load_custom_spec(&mut self, spec: CircuitSpec, label: String) {
+        self.pendulum = None;
         self.material = if spec.scale.length_m < 1.0e-6 {
             MaterialPreset::DiamondNm
         } else {
@@ -425,6 +553,20 @@ impl WorkbenchState {
         self.custom_circuit_label = Some(label);
         self.custom_circuit_spec = Some(spec.clone());
         self.load_spec_into_world(spec, true, false);
+    }
+
+    fn load_pendulum_session(&mut self, session: PendulumSession, label: String) {
+        let spec = session.layout.spec.clone();
+        self.material = if spec.scale.length_m < 1.0e-6 {
+            MaterialPreset::DiamondNm
+        } else {
+            MaterialPreset::PolymerMm
+        };
+        self.custom_circuit_label = Some(label);
+        self.custom_circuit_spec = Some(spec.clone());
+        self.load_spec_into_world(spec, true, false);
+        session.apply_inputs_live(&mut self.pins, &mut self.world);
+        self.pendulum = Some(session);
     }
 
     fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
@@ -507,6 +649,27 @@ impl WorkbenchState {
                     break;
                 }
             }
+
+            // Live Pendulum ASM program cycle-commit: sample ancillas at 180° hold and latch
+            // the next bijective instruction automatically on each full 360° retraction wrap.
+            let t_now = self.world.time_reduced();
+            let cycle_idx = (t_now / period).floor().max(0.0) as u64;
+            let cycle_frac = (t_now / period).fract();
+            if let Some(mut sess) = self.pendulum.take() {
+                if cycle_frac >= 0.48 && !sess.sampled_mid_cycle {
+                    sess.last_ancilla_q = Some(sess.layout.max_ancilla_pos_q(&self.world));
+                    sess.sampled_mid_cycle = true;
+                }
+                if cycle_idx > sess.last_cycle_index {
+                    sess.state.step_arch(&sess.program.instructions);
+                    sess.net_steps += i64::from(sess.state.dir);
+                    sess.total_steps = sess.total_steps.saturating_add(1);
+                    sess.last_cycle_index = cycle_idx;
+                    sess.sampled_mid_cycle = false;
+                    sess.apply_inputs_live(&mut self.pins, &mut self.world);
+                }
+                self.pendulum = Some(sess);
+            }
         }
 
         let scrub = self
@@ -568,15 +731,25 @@ struct WorkbenchUi {
     verilog_template_open: Signal<bool>,
     verilog_pdk_idx: Signal<usize>,
     verilog_status: Signal<VerilogCompileStatus>,
+    pendulum_editor: CodeEditorState,
+    pendulum_template_idx: Signal<Option<usize>>,
+    pendulum_template_open: Signal<bool>,
+    pendulum_status: Signal<PendulumAsmStatus>,
 }
 
 impl WorkbenchUi {
-    fn new(initial_mat_idx: usize) -> Self {
+    fn new(initial_mat_idx: usize, initial_circuit_idx: Option<usize>) -> Self {
         let initial_verilog = VERILOG_TEMPLATES
             .get(DEFAULT_VERILOG_TEMPLATE)
             .map_or("", |t| t.source);
         let verilog_editor = CodeEditorState::new(initial_verilog);
         install_verilog_highlighter(&verilog_editor);
+
+        let initial_pendulum = PENDULUM_TEMPLATES
+            .get(DEFAULT_PENDULUM_TEMPLATE)
+            .map_or("", |t| t.source);
+        let pendulum_editor = CodeEditorState::new(initial_pendulum);
+        install_pendulum_highlighter(&pendulum_editor);
 
         Self {
             hud_tick: Signal::new(0_u64),
@@ -584,7 +757,7 @@ impl WorkbenchUi {
             playing_sig: Signal::new(true),
             dark_mode: Signal::new(true),
             file_menu_open: Signal::new(false),
-            circuit_select: Signal::new(Some(0)),
+            circuit_select: Signal::new(initial_circuit_idx),
             material_select: Signal::new(Some(initial_mat_idx)),
             speed_select: Signal::new(Some(1)),
             color_select: Signal::new(Some(0)),
@@ -612,6 +785,10 @@ impl WorkbenchUi {
             verilog_template_open: Signal::new(false),
             verilog_pdk_idx: Signal::new(0_usize),
             verilog_status: Signal::new(VerilogCompileStatus::Idle),
+            pendulum_editor,
+            pendulum_template_idx: Signal::new(Some(DEFAULT_PENDULUM_TEMPLATE)),
+            pendulum_template_open: Signal::new(false),
+            pendulum_status: Signal::new(PendulumAsmStatus::Idle),
         }
     }
 
@@ -628,6 +805,14 @@ impl WorkbenchUi {
         self.drawer_tab.set(3);
         if self.drawer_height.get_untracked() < 280.0 {
             self.drawer_height.set(290.0);
+        }
+        self.drawer_open.set(true);
+    }
+
+    fn open_pendulum_editor(&self) {
+        self.drawer_tab.set(5);
+        if self.drawer_height.get_untracked() < 290.0 {
+            self.drawer_height.set(310.0);
         }
         self.drawer_open.set(true);
     }
@@ -716,85 +901,223 @@ fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     }
 }
 
-fn open_circuit_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open steric Circuit JSON")
-        .add_filter("steric Circuit JSON", &["json"])
-        .pick_file()
-    {
-        match fs::read_to_string(&path)
-            .map_err(|e| e.to_string())
-            .and_then(|raw| CircuitSpec::from_json(&raw).map_err(|e| e.to_string()))
-        {
-            Ok(spec) => {
-                let title = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .map_or_else(|| spec.name.clone(), |f| format!("{} ({f})", spec.name));
-                let mat_i = usize::from(spec.scale.length_m >= 1.0e-6);
-                state.borrow_mut().load_custom_spec(spec, title.clone());
-                ui.circuit_select.set(None);
-                ui.material_select.set(Some(mat_i));
-                ui.scrub_frac.set(1.0);
-                ui.rod_filter.set("");
-                ui.toasts.success(format!("Loaded {title}"));
-                ui.bump_circuit();
+fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
+    let source = ui.pendulum_editor.snapshot().to_string();
+    match assemble_pendulum(&source) {
+        Ok(program) => {
+            ui.pendulum_editor.set_diagnostics(Vec::new());
+            let material = state.borrow().material;
+            let period = 2400.0;
+            let mut layout = match synthesize_pendulum_program_core(
+                &program,
+                material,
+                period,
+                SequentialPdk::Pdk1Rotary,
+            ) {
+                Ok(l) => l,
+                Err(err) => {
+                    let msg = format!("Synthesis error: {err}");
+                    ui.pendulum_status
+                        .set(PendulumAsmStatus::Error(msg.clone()));
+                    ui.toasts.error(msg);
+                    return false;
+                }
+            };
+            let scale = layout.spec.scale;
+            layout.spec.clock =
+                layout
+                    .spec
+                    .clock
+                    .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                        scale, 6.0e10, 1.0e6, period, 100.0,
+                    ));
+            let initial_state = program.initial_state();
+            if let Some((_, first_instr)) = program.next_effective_instr(&initial_state) {
+                PendulumCoreControl::decode(first_instr)
+                    .apply_to_layout(&mut layout, &initial_state);
             }
-            Err(err) => {
-                ui.toasts.error(format!("Could not open circuit: {err}"));
-            }
+            let rod_count = layout.spec.rods.len();
+            let instr_count = program.instructions.len();
+            let title = format!("Pendulum Program ({instr_count} instrs · 2-Tier PDK-1)");
+            let summary = format!("{instr_count} instrs · {rod_count} rods");
+            let session = PendulumSession {
+                program,
+                layout,
+                initial_state,
+                state: initial_state,
+                net_steps: 0,
+                total_steps: 0,
+                last_ancilla_q: None,
+                last_cycle_index: 0,
+                sampled_mid_cycle: false,
+            };
+            state.borrow_mut().load_pendulum_session(session, title);
+            ui.circuit_select.set(None);
+            ui.rev_dir_sig.set(0);
+            ui.scrub_frac.set(1.0);
+            ui.rod_filter.set("");
+            ui.pendulum_status
+                .set(PendulumAsmStatus::Ready(summary.clone()));
+            ui.toasts
+                .success(format!("Assembled & loaded Pendulum CPU ({summary})"));
+            ui.bump_circuit();
+            true
+        }
+        Err(err) => {
+            let range = span_to_byte_range(&source, err.line, err.col, err.len);
+            ui.pendulum_editor
+                .set_diagnostics(vec![EditorDiagnostic::new(
+                    range,
+                    DiagnosticSeverity::Error,
+                    err.message.clone(),
+                )]);
+            let short = format!("Line {}: {}", err.line, err.message);
+            ui.pendulum_status
+                .set(PendulumAsmStatus::Error(short.clone()));
+            ui.toasts.error(format!("Pendulum ASM error — {short}"));
+            false
         }
     }
 }
 
+fn step_pendulum_cycles(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, count: usize) {
+    let has_session = state.borrow().pendulum.is_some();
+    if !has_session && !assemble_and_load_pendulum(state, ui) {
+        return;
+    }
+    let want_dir = if ui.rev_dir_sig.get_untracked() == 1 {
+        -1
+    } else {
+        1
+    };
+    let mut verified_reset = false;
+    {
+        let mut st = state.borrow_mut();
+        let st_ref = &mut *st;
+        st_ref.scrub_index = None;
+        if let Some(mut sess) = st_ref.pendulum.take() {
+            sess.state.dir = want_dir;
+            for _ in 0..count.max(1) {
+                sess.state.step_arch(&sess.program.instructions);
+                sess.net_steps += i64::from(sess.state.dir);
+                sess.total_steps = sess.total_steps.saturating_add(1);
+            }
+            sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
+            // Advance a small visual physics burst so 3D rods immediately respond to the new step.
+            st_ref.world.step_n(24);
+            let period = st_ref.world.clock().period_reduced.max(1.0);
+            sess.last_cycle_index = (st_ref.world.time_reduced() / period).floor().max(0.0) as u64;
+            sess.sampled_mid_cycle = false;
+            verified_reset = sess.is_exact_reset_verified();
+            st_ref.pendulum = Some(sess);
+        }
+    }
+    ui.scrub_frac.set(1.0);
+    if verified_reset {
+        ui.toasts
+            .success("Reversed back to exact initial state (R0..R3, PC=0, BR=0) with zero garbage");
+    }
+    ui.bump_hud();
+}
+
+fn reset_pendulum_program(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let has_session = state.borrow().pendulum.is_some();
+    if !has_session {
+        let _ = assemble_and_load_pendulum(state, ui);
+        return;
+    }
+    {
+        let mut st = state.borrow_mut();
+        let st_ref = &mut *st;
+        st_ref.scrub_index = None;
+        if let Some(mut sess) = st_ref.pendulum.take() {
+            sess.state = sess.initial_state;
+            sess.net_steps = 0;
+            sess.total_steps = 0;
+            sess.last_ancilla_q = None;
+            sess.sampled_mid_cycle = false;
+            let spec = sess.layout.spec.clone();
+            st_ref.load_spec_into_world(spec, false, false);
+            sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
+            sess.last_cycle_index = 0;
+            st_ref.pendulum = Some(sess);
+        }
+    }
+    ui.rev_dir_sig.set(0);
+    ui.scrub_frac.set(1.0);
+    ui.toasts.info("Pendulum program reset to .init state");
+    ui.bump_hud();
+}
+
+fn open_circuit_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::open_json_file(move |result| {
+        match result.and_then(|(fname, raw)| {
+            CircuitSpec::from_json(&raw)
+                .map(|spec| (fname, spec))
+                .map_err(|e| e.to_string())
+        }) {
+            Ok((fname, spec)) => {
+                let title = format!("{} ({fname})", spec.name);
+                let mat_i = usize::from(spec.scale.length_m >= 1.0e-6);
+                state_cb.borrow_mut().load_custom_spec(spec, title.clone());
+                ui_cb.circuit_select.set(None);
+                ui_cb.material_select.set(Some(mat_i));
+                ui_cb.scrub_frac.set(1.0);
+                ui_cb.rod_filter.set("");
+                ui_cb.toasts.success(format!("Loaded {title}"));
+                ui_cb.bump_circuit();
+            }
+            Err(err) => {
+                ui_cb.toasts.error(format!("Could not open circuit: {err}"));
+            }
+        }
+    });
+}
+
 fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, split_plates: bool) {
-    let (spec, mm_per_stroke, default_name) = {
+    let (spec, mm_per_stroke, base_name, default_name) = {
         let st = state.borrow();
         let s = st.world.spec().clone();
         let mm = match st.material {
             MaterialPreset::PolymerMm => (s.scale.length_m * 1000.0) as f32,
             MaterialPreset::DiamondNm => 4.0,
         };
-        let fname = format!("{}.stl", s.name.replace(' ', "_"));
-        (s, mm, fname)
+        let base = s.name.replace(' ', "_");
+        let fname = format!("{base}.stl");
+        (s, mm, base, fname)
     };
     let opts = StlExportOptions {
         mm_per_stroke,
         ..StlExportOptions::default()
     };
     if split_plates {
-        if let Some(dir) = rfd::FileDialog::new()
-            .set_title("Choose Folder for Flat-Bed Split-Plate STLs")
-            .pick_folder()
-        {
-            let plates = export_split_plates_stl(&spec, opts);
-            let mut written = 0usize;
-            for (fname, content) in plates {
-                let path = dir.join(&fname);
-                if let Err(err) = fs::write(&path, content) {
-                    ui.toasts.error(format!("Failed writing {fname}: {err}"));
-                    return;
-                }
-                written += 1;
+        let plates_map = export_split_plates_stl(&spec, opts);
+        let plates: Vec<(String, String)> = plates_map.into_iter().collect();
+        match platform_io::save_split_plates(&base_name, &plates) {
+            Ok(Some(desc)) => {
+                ui.toasts.success(format!("Exported {desc}"));
             }
-            ui.toasts
-                .success(format!("Exported {written} flat-bed STL plates"));
+            Ok(None) => {}
+            Err(err) => {
+                ui.toasts.error(format!("STL export failed: {err}"));
+            }
         }
-    } else if let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Printable Assembly STL")
-        .set_file_name(&default_name)
-        .add_filter("STL Mesh", &["stl"])
-        .save_file()
-    {
+    } else {
         let stl = export_printable_assembly_stl(&spec, None, opts);
-        match fs::write(&path, stl) {
-            Ok(()) => {
-                let name = path
-                    .file_name()
-                    .and_then(|f| f.to_str())
-                    .unwrap_or("assembly.stl");
+        match platform_io::save_text_file(
+            "Export Printable Assembly STL",
+            &default_name,
+            "STL Mesh",
+            "stl",
+            "model/stl",
+            &stl,
+        ) {
+            Ok(Some(name)) => {
                 ui.toasts.success(format!("Exported {name}"));
             }
+            Ok(None) => {}
             Err(err) => {
                 ui.toasts.error(format!("STL export failed: {err}"));
             }
@@ -847,26 +1170,32 @@ fn reset_camera_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
 }
 
 fn main() {
-    let cli_args: Vec<String> = env::args().skip(1).collect();
-    let mut load_json_path: Option<PathBuf> = None;
-    let mut i = 0;
-    while i < cli_args.len() {
-        match cli_args[i].as_str() {
-            "--load" => {
-                i += 1;
-                if let Some(p) = cli_args.get(i) {
-                    load_json_path = Some(PathBuf::from(p));
+    #[cfg(not(target_arch = "wasm32"))]
+    let initial = {
+        let cli_args: Vec<String> = env::args().skip(1).collect();
+        let mut load_json_path: Option<PathBuf> = None;
+        let mut i = 0;
+        while i < cli_args.len() {
+            match cli_args[i].as_str() {
+                "--load" => {
+                    i += 1;
+                    if let Some(p) = cli_args.get(i) {
+                        load_json_path = Some(PathBuf::from(p));
+                    }
                 }
+                arg if !arg.starts_with('-') && load_json_path.is_none() => {
+                    load_json_path = Some(PathBuf::from(arg));
+                }
+                _ => {}
             }
-            arg if !arg.starts_with('-') && load_json_path.is_none() => {
-                load_json_path = Some(PathBuf::from(arg));
-            }
-            _ => {}
+            i += 1;
         }
-        i += 1;
-    }
+        WorkbenchState::new(load_json_path)
+    };
+    #[cfg(target_arch = "wasm32")]
+    let initial = WorkbenchState::new_web();
 
-    let initial = match WorkbenchState::new(load_json_path) {
+    let initial = match initial {
         Ok(s) => s,
         Err(err) => {
             eprintln!("Failed to initialize steric simulation: {err}");
@@ -874,8 +1203,13 @@ fn main() {
         }
     };
     let initial_mat_idx = usize::from(initial.material == MaterialPreset::PolymerMm);
+    let initial_circuit_idx = if initial.custom_circuit_spec.is_some() {
+        None
+    } else {
+        Some(initial.preset_index())
+    };
     let state = Rc::new(RefCell::new(initial));
-    let ui = WorkbenchUi::new(initial_mat_idx);
+    let ui = WorkbenchUi::new(initial_mat_idx, initial_circuit_idx);
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
     ThemeContext::set_current(ThemeContext::new(FrostedTheme::new(), ObsidianTheme::new()));
@@ -915,6 +1249,11 @@ fn main() {
             Shortcut::key_only(Key::V),
             "Open Verilog RTL Editor",
             clone!([ui], move || ui.open_verilog_editor()),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::P),
+            "Open Pendulum Assembly Editor",
+            clone!([ui], move || ui.open_pendulum_editor()),
         )
         // Escape steps back cleanly (never kills the app!).
         .global_shortcut(
@@ -995,6 +1334,12 @@ fn main() {
                         }
                         cmd
                     });
+                }
+                #[cfg(target_arch = "wasm32")]
+                if let Some(window) = web_sys::window()
+                    && let Ok(ev) = web_sys::Event::new("steric-ready")
+                {
+                    let _ = window.dispatch_event(&ev);
                 }
             }
         })
@@ -1111,6 +1456,10 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         menu_item("New / Compile Verilog…")
                             .shortcut(Shortcut::key_only(Key::V))
                             .action(clone!([ui], move || ui.open_verilog_editor()))
+                            .into(),
+                        menu_item("Pendulum Assembly…")
+                            .shortcut(Shortcut::key_only(Key::P))
+                            .action(clone!([ui], move || ui.open_pendulum_editor()))
                             .into(),
                         menu_item("Open Circuit JSON…")
                             .action(clone!([state, ui], move || {
@@ -1230,6 +1579,7 @@ fn build_top_toolbar(
                 {
                     let mut st = state.borrow_mut();
                     let reset_cam = st.preset != target || st.custom_circuit_spec.is_some();
+                    st.pendulum = None;
                     st.custom_circuit_label = None;
                     st.custom_circuit_spec = None;
                     st.preset = target;
@@ -1593,6 +1943,63 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .set_input_live(&mut st_ref.world, "dir", want_rev);
             }
         }
+        let want_dir = if cur_rev_dir == 1 { -1 } else { 1 };
+        let st_ref = &mut *st;
+        if let Some(mut sess) = st_ref.pendulum.take() {
+            if sess.state.dir != want_dir {
+                sess.state.dir = want_dir;
+                sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
+            }
+            st_ref.pendulum = Some(sess);
+        }
+    }
+
+    // If a custom Pendulum ASM program is active, render its clean architectural register file,
+    // PC/BR readout, and direction switch instead of raw internal decoder control wires.
+    let pendulum_readout = state
+        .borrow()
+        .pendulum
+        .as_ref()
+        .map(PendulumSession::readout);
+    if let Some(ro) = pendulum_readout {
+        let st = ro.state;
+        let summary = format!(
+            "R0={} R1={} R2={} R3={} · PC={}/{} BR={}",
+            st.regs[0], st.regs[1], st.regs[2], st.regs[3], st.pc, ro.program_len, st.br
+        );
+        let mut items: Vec<View> = vec![
+            alert(summary)
+                .variant(if ro.exact_reset_verified {
+                    AlertVariant::Success
+                } else {
+                    AlertVariant::Info
+                })
+                .compact()
+                .build(),
+            vstack([
+                label("Execution Direction").caption().secondary().build(),
+                with_control_size(ControlSize::Small, || {
+                    segmented_control(&["Forward (+1)", "Reverse (-1)"], &ui.rev_dir_sig)
+                        .size(ControlSize::Small)
+                        .full_width(true)
+                        .build()
+                }),
+            ])
+            .gap(Space::Xs)
+            .build()
+            .fill_width(),
+            badge(format!("Next: {}", ro.next_instr))
+                .variant(BadgeVariant::Default)
+                .build(),
+        ];
+        if ro.exact_reset_verified {
+            items.push(
+                badge("Exact Reset Verified (0 Garbage)")
+                    .variant(BadgeVariant::Success)
+                    .build(),
+            );
+        }
+        return vstack(items).gap(Space::Xs).build().fill_width();
     }
 
     // Snapshot discovered output readouts and input buses without holding borrow while building views.
@@ -2949,6 +3356,67 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     })
                 }),
             ))
+    } else if tab == 5 {
+        // Pendulum ASM tab — editor NEVER tracks `hud_tick`; live registers stay inside a child component.
+        View::new()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+            .fill_width()
+            .child(component(
+                "drawer-pendulum-tab",
+                clone!([state, ui], move || {
+                    let readout_view = component(
+                        "pendulum-live-readout",
+                        clone!([state, ui], move || {
+                            let _tick = ui.hud_tick.get();
+                            let want_dir = if ui.rev_dir_sig.get() == 1 { -1 } else { 1 };
+                            let readout = {
+                                let mut st = state.borrow_mut();
+                                let st_ref = &mut *st;
+                                if let Some(mut sess) = st_ref.pendulum.take() {
+                                    if sess.state.dir != want_dir {
+                                        sess.state.dir = want_dir;
+                                        sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
+                                    }
+                                    let ro = sess.readout();
+                                    st_ref.pendulum = Some(sess);
+                                    ro
+                                } else {
+                                    PendulumLiveReadout::default()
+                                }
+                            };
+                            build_pendulum_readout_strip(&readout)
+                        }),
+                    );
+                    let on_assemble: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+                        let _ = assemble_and_load_pendulum(&state, &ui);
+                    }));
+                    let on_step_cycles: Rc<dyn Fn(usize)> =
+                        Rc::new(clone!([state, ui], move |n: usize| {
+                            step_pendulum_cycles(&state, &ui, n);
+                        }));
+                    let on_reset_program: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+                        reset_pendulum_program(&state, &ui);
+                    }));
+                    build_pendulum_tab(PendulumTabProps {
+                        editor: &ui.pendulum_editor,
+                        template_idx: &ui.pendulum_template_idx,
+                        template_open: &ui.pendulum_template_open,
+                        rev_dir_sig: &ui.rev_dir_sig,
+                        status: &ui.pendulum_status,
+                        readout_view,
+                        on_select_template: Box::new(clone!([ui], move |idx| {
+                            if let Some(tpl) = PENDULUM_TEMPLATES.get(idx) {
+                                ui.pendulum_editor.set_text(tpl.source);
+                                ui.pendulum_editor.set_diagnostics(Vec::new());
+                                ui.pendulum_status.set(PendulumAsmStatus::Idle);
+                            }
+                        })),
+                        on_assemble,
+                        on_step_cycles,
+                        on_reset_program,
+                    })
+                }),
+            ))
     } else {
         View::new()
             .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
@@ -3210,24 +3678,21 @@ fn build_drawer_analysis_body(
                 if pts.is_empty() {
                     return;
                 }
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Adiabatic Sweep CSV")
-                    .set_file_name("steric_adiabatic_sweep.csv")
-                    .add_filter("CSV Table", &["csv"])
-                    .save_file()
-                {
-                    let csv = adiabatic_sweep_to_csv(&pts);
-                    match fs::write(&path, csv) {
-                        Ok(()) => {
-                            let name = path
-                                .file_name()
-                                .and_then(|f| f.to_str())
-                                .unwrap_or("sweep.csv");
-                            ui.toasts.success(format!("Exported {name}"));
-                        }
-                        Err(err) => {
-                            ui.toasts.error(format!("CSV export failed: {err}"));
-                        }
+                let csv = adiabatic_sweep_to_csv(&pts);
+                match platform_io::save_text_file(
+                    "Export Adiabatic Sweep CSV",
+                    "steric_adiabatic_sweep.csv",
+                    "CSV Table",
+                    "csv",
+                    "text/csv",
+                    &csv,
+                ) {
+                    Ok(Some(name)) => {
+                        ui.toasts.success(format!("Exported {name}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui.toasts.error(format!("CSV export failed: {err}"));
                     }
                 }
             })),
@@ -3250,24 +3715,21 @@ fn build_drawer_analysis_body(
                 if pts.is_empty() {
                     return;
                 }
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Export Thermal Stability CSV")
-                    .set_file_name("steric_thermal_sweep.csv")
-                    .add_filter("CSV Table", &["csv"])
-                    .save_file()
-                {
-                    let csv = thermal_sweep_to_csv(&pts);
-                    match fs::write(&path, csv) {
-                        Ok(()) => {
-                            let name = path
-                                .file_name()
-                                .and_then(|f| f.to_str())
-                                .unwrap_or("thermal.csv");
-                            ui.toasts.success(format!("Exported {name}"));
-                        }
-                        Err(err) => {
-                            ui.toasts.error(format!("CSV export failed: {err}"));
-                        }
+                let csv = thermal_sweep_to_csv(&pts);
+                match platform_io::save_text_file(
+                    "Export Thermal Stability CSV",
+                    "steric_thermal_sweep.csv",
+                    "CSV Table",
+                    "csv",
+                    "text/csv",
+                    &csv,
+                ) {
+                    Ok(Some(name)) => {
+                        ui.toasts.success(format!("Exported {name}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui.toasts.error(format!("CSV export failed: {err}"));
                     }
                 }
             })),
@@ -3277,11 +3739,12 @@ fn build_drawer_analysis_body(
 
 fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let hint = format!(
-        "Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · {}: Play/Pause · {}: Step · {}: Reset View · {}: Verilog · {}: Drawer",
+        "Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · {}: Play/Pause · {}: Step · {}: Reset View · {}: Verilog · {}: Pendulum ASM · {}: Drawer",
         Shortcut::key_only(Key::Space).display(),
         Shortcut::key_only(Key::S).display(),
         Shortcut::key_only(Key::R).display(),
         Shortcut::key_only(Key::V).display(),
+        Shortcut::key_only(Key::P).display(),
         Shortcut::key_only(Key::D).display(),
     );
 
@@ -3421,7 +3884,7 @@ fn metric_row_with_detail(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use lumina::ViewTree;
@@ -3431,7 +3894,7 @@ mod tests {
         let state = Rc::new(RefCell::new(
             WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
         ));
-        let ui = WorkbenchUi::new(0);
+        let ui = WorkbenchUi::new(0, Some(0));
         ui.dark_mode.set(dark);
         if let Some(tab) = drawer_tab {
             ui.drawer_tab.set(tab);
@@ -3482,6 +3945,7 @@ mod tests {
         assert_workbench_layout(960.0, 600.0, false, None);
         assert_workbench_layout(960.0, 600.0, true, Some(0));
         assert_workbench_layout(960.0, 600.0, false, Some(3));
+        assert_workbench_layout(960.0, 600.0, true, Some(5));
     }
 
     #[test]
@@ -3491,6 +3955,7 @@ mod tests {
         assert_workbench_layout(1360.0, 840.0, true, Some(0));
         assert_workbench_layout(1360.0, 840.0, true, Some(3));
         assert_workbench_layout(1360.0, 840.0, true, Some(4));
+        assert_workbench_layout(1360.0, 840.0, false, Some(5));
     }
 
     #[test]
@@ -3505,7 +3970,7 @@ mod tests {
                 st.reload_circuit(true, false);
                 st.world.step_n(20);
             }
-            let ui = WorkbenchUi::new(0);
+            let ui = WorkbenchUi::new(0, Some(5));
             ui.dark_mode.set(dark);
             ui.cutaway_open.set(true);
             ui.tier_cutaway.set(2); // Mirror Tier (F^-1)
@@ -3530,6 +3995,73 @@ mod tests {
                 "reversible CPU + Flywheel Scope layout failed at {w}x{h} (dark={dark}): {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn pendulum_asm_workbench_assembles_steps_forward_and_reverses_to_exact_reset() {
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+        // Load Conditional Branch (BNEZ / COMEFROM) template into editor and assemble.
+        ui.pendulum_editor.set_text(PENDULUM_TEMPLATES[2].source);
+        assert!(assemble_and_load_pendulum(&state, &ui));
+
+        let initial = state
+            .borrow()
+            .pendulum
+            .as_ref()
+            .map(|s| s.initial_state)
+            .expect("session missing");
+
+        // Step 6 cycles forward in Forward (+1).
+        ui.rev_dir_sig.set(0);
+        step_pendulum_cycles(&state, &ui, 6);
+        let after_fwd = state
+            .borrow()
+            .pendulum
+            .as_ref()
+            .map(|s| (s.state, s.net_steps))
+            .expect("session missing");
+        assert_eq!(after_fwd.1, 6);
+        assert_ne!(after_fwd.0.regs, initial.regs);
+
+        // Flip to Reverse (-1) and un-execute 6 cycles back to exact reset!
+        ui.rev_dir_sig.set(1);
+        step_pendulum_cycles(&state, &ui, 6);
+        let st_ref = state.borrow();
+        let sess = st_ref.pendulum.as_ref().expect("session missing");
+        assert_eq!(sess.state.regs, initial.regs);
+        assert_eq!(sess.state.pc, initial.pc);
+        assert_eq!(sess.state.br, initial.br);
+        assert!(sess.is_exact_reset_verified());
+    }
+
+    #[test]
+    fn cpu_ray_pick_hits_centered_rod_for_wasm_picking_parity() {
+        let spec = WorkbenchCircuit::NorGate.build_spec(MaterialPreset::DiamondNm);
+        let world = SimWorld::new(spec.clone(), 1).expect("world build failed");
+        let cam = camera::OrbitCamera::frame_circuit(&spec);
+        let (bmin, bmax) = camera::circuit_bounds(&spec);
+        let settings = ViewSettings::default();
+        // Scan a small grid across the framed center — must hit at least one rod cleanly.
+        let mut hit = None;
+        'outer: for gy in 3..=7 {
+            for gx in 3..=7 {
+                let u = (gx as f32) / 10.0;
+                let v = (gy as f32) / 10.0;
+                if let Some(rod_id) =
+                    renderer::ray_pick_circuit(&world, None, &cam, 1.33, bmin, bmax, settings, u, v)
+                {
+                    hit = Some(rod_id);
+                    break 'outer;
+                }
+            }
+        }
+        assert!(
+            hit.is_some(),
+            "CPU ray picker missed all rods in framed NOR gate"
+        );
     }
 
     #[test]

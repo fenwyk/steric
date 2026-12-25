@@ -158,13 +158,17 @@ pub struct StericRenderer {
     color_view: Arc<wgpu::TextureView>,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    #[cfg(not(target_arch = "wasm32"))]
     pick_tex: wgpu::Texture,
+    #[cfg(not(target_arch = "wasm32"))]
     pick_view: wgpu::TextureView,
+    #[cfg(not(target_arch = "wasm32"))]
     pick_readback: wgpu::Buffer,
 
     cad_pipeline: wgpu::RenderPipeline,
     guide_pipeline: wgpu::RenderPipeline,
     contact_pipeline: wgpu::RenderPipeline,
+    #[cfg(not(target_arch = "wasm32"))]
     pick_pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     bind_group: wgpu::BindGroup,
@@ -212,8 +216,10 @@ impl StericRenderer {
 
         let (color_tex, color_view) = alloc_color_target(&device, width, height, color_format);
         let (depth_tex, depth_view) = alloc_depth_target(&device, width, height);
+        #[cfg(not(target_arch = "wasm32"))]
         let (pick_tex, pick_view) = alloc_pick_target(&device, width, height);
 
+        #[cfg(not(target_arch = "wasm32"))]
         let pick_readback = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_pick_readback"),
             size: 256,
@@ -405,6 +411,7 @@ impl StericRenderer {
             cache: None,
         });
 
+        #[cfg(not(target_arch = "wasm32"))]
         let pick_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("steric_pick_pipeline"),
             layout: Some(&pipeline_layout),
@@ -488,12 +495,16 @@ impl StericRenderer {
             color_view,
             _depth_tex: depth_tex,
             depth_view,
+            #[cfg(not(target_arch = "wasm32"))]
             pick_tex,
+            #[cfg(not(target_arch = "wasm32"))]
             pick_view,
+            #[cfg(not(target_arch = "wasm32"))]
             pick_readback,
             cad_pipeline,
             guide_pipeline,
             contact_pipeline,
+            #[cfg(not(target_arch = "wasm32"))]
             pick_pipeline,
             bind_group_layout,
             bind_group,
@@ -537,13 +548,17 @@ impl StericRenderer {
         }
         let (ct, cv) = alloc_color_target(&self.device, w, h, self.color_format);
         let (dt, dv) = alloc_depth_target(&self.device, w, h);
+        #[cfg(not(target_arch = "wasm32"))]
         let (pt, pv) = alloc_pick_target(&self.device, w, h);
         self._color_tex = ct;
         self.color_view = Arc::clone(&cv);
         self._depth_tex = dt;
         self.depth_view = dv;
-        self.pick_tex = pt;
-        self.pick_view = pv;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pick_tex = pt;
+            self.pick_view = pv;
+        }
         self.width = w;
         self.height = h;
         cv
@@ -845,28 +860,12 @@ impl StericRenderer {
 
         // Compute world clip bounds from normalized [0, 1] slice sliders (tight Z bounds when
         // isolating 2-Tier 3D Mirror decks, generous padding when showing the full stack).
-        let pad = Vec3::splat(1.5);
-        let lo = self.bounds_min - pad;
-        let hi = self.bounds_max + pad;
-        let z_min_f = settings.slice_z_min.clamp(0.0, 0.92);
-        let z_max_f = settings.slice_z.clamp((z_min_f + 0.06).min(1.0), 1.0);
-        let (clip_z_lo, clip_z_hi) = if z_min_f <= 0.001 && z_max_f >= 0.999 {
-            (lo.z, hi.z)
-        } else {
-            let z0 = self.bounds_min.z - 0.15;
-            let z1 = self.bounds_max.z + 0.15;
-            (z0 + (z1 - z0) * z_min_f, z0 + (z1 - z0) * z_max_f)
-        };
-        let clip_max = Vec3::new(
-            lo.x + (hi.x - lo.x) * settings.slice_x.clamp(0.05, 1.0),
-            lo.y + (hi.y - lo.y) * settings.slice_y.clamp(0.05, 1.0),
-            clip_z_hi,
-        );
+        let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
 
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            clip_min: [lo.x, lo.y, clip_z_lo, 0.0],
+            clip_min: [clip_min.x, clip_min.y, clip_min.z, 0.0],
             clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
             params: [
                 (settings.color_mode as u32) as f32,
@@ -973,7 +972,11 @@ impl StericRenderer {
         encoder.finish()
     }
 
-    /// Runs an on-demand `R32Uint` GPU ID-picking pass at normalized viewport coordinates `uv in [0, 1]^2`.
+    /// Picks the rod at normalized viewport coordinates `uv in [0, 1]^2`.
+    ///
+    /// Uses an on-demand `R32Uint` GPU ID-picking pass on native targets and exact analytical
+    /// CPU ray-OBB intersection on `wasm32` (zero synchronous WebGPU map stalls).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn pick_rod_at_uv(
         &mut self,
@@ -1083,6 +1086,240 @@ impl StericRenderer {
             }
         }
     }
+
+    /// Analytical ray-OBB rod picking at normalized viewport coordinates `uv in [0, 1]^2` for
+    /// `wasm32` WebGPU where synchronous GPU buffer mapping is unsupported on the UI thread.
+    #[cfg(target_arch = "wasm32")]
+    #[must_use]
+    pub fn pick_rod_at_uv(
+        &mut self,
+        world: &SimWorld,
+        scrub_frame: Option<&TraceFrame>,
+        settings: ViewSettings,
+        u: f32,
+        v: f32,
+    ) -> Option<usize> {
+        let aspect = (self.width as f32) / (self.height.max(1) as f32);
+        ray_pick_circuit(
+            world,
+            scrub_frame,
+            &self.camera,
+            aspect,
+            self.bounds_min,
+            self.bounds_max,
+            settings,
+            u,
+            v,
+        )
+    }
+}
+
+/// Computes world-space clip bounds matching [`StericRenderer::upload_dynamic_state`].
+fn compute_clip_bounds(bounds_min: Vec3, bounds_max: Vec3, settings: ViewSettings) -> (Vec3, Vec3) {
+    let pad = Vec3::splat(1.5);
+    let lo = bounds_min - pad;
+    let hi = bounds_max + pad;
+    let z_min_f = settings.slice_z_min.clamp(0.0, 0.92);
+    let z_max_f = settings.slice_z.clamp((z_min_f + 0.06).min(1.0), 1.0);
+    let (clip_z_lo, clip_z_hi) = if z_min_f <= 0.001 && z_max_f >= 0.999 {
+        (lo.z, hi.z)
+    } else {
+        let z0 = bounds_min.z - 0.15;
+        let z1 = bounds_max.z + 0.15;
+        (z0 + (z1 - z0) * z_min_f, z0 + (z1 - z0) * z_max_f)
+    };
+    let clip_min = Vec3::new(lo.x, lo.y, clip_z_lo);
+    let clip_max = Vec3::new(
+        lo.x + (hi.x - lo.x) * settings.slice_x.clamp(0.05, 1.0),
+        lo.y + (hi.y - lo.y) * settings.slice_y.clamp(0.05, 1.0),
+        clip_z_hi,
+    );
+    (clip_min, clip_max)
+}
+
+/// Pure-CPU analytical ray-OBB rod picking matching `shaders.wgsl` kinematics and cutaway slices.
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn ray_pick_circuit(
+    world: &SimWorld,
+    scrub_frame: Option<&TraceFrame>,
+    camera: &OrbitCamera,
+    aspect: f32,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+    settings: ViewSettings,
+    u: f32,
+    v: f32,
+) -> Option<usize> {
+    let inv_vp = camera.view_proj(aspect).inverse();
+    let ndc_x = u.clamp(0.0, 1.0) * 2.0 - 1.0;
+    let ndc_y = 1.0 - v.clamp(0.0, 1.0) * 2.0;
+
+    let near_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+    let far_h = inv_vp * glam::Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+    if near_h.w.abs() < 1.0e-7 || far_h.w.abs() < 1.0e-7 {
+        return None;
+    }
+    let ray_origin = near_h.truncate() / near_h.w;
+    let ray_end = far_h.truncate() / far_h.w;
+    let ray_dir = (ray_end - ray_origin).normalize_or_zero();
+    if ray_dir.length_squared() < 1.0e-8 {
+        return None;
+    }
+
+    let (clip_min, clip_max) = compute_clip_bounds(bounds_min, bounds_max, settings);
+    let spec = world.spec();
+
+    let mut best_t = f32::INFINITY;
+    let mut best_rod: Option<usize> = None;
+
+    let mut test_box =
+        |rod_idx: usize, base_center: Vec3, size: Vec3, motion: &MotionKind, axis: Axis, q: f32| {
+            let half = 0.5 * size;
+            let (local_o, local_d) = match *motion {
+                MotionKind::Linear(_) => {
+                    let disp = Vec3::from_array(axis.unit_vec()) * q;
+                    (ray_origin - (base_center + disp), ray_dir)
+                }
+                MotionKind::ParallelCrank {
+                    crank_radius,
+                    angle_start_rad,
+                    angle_sweep_rad,
+                    ..
+                } => {
+                    let theta0 = angle_start_rad;
+                    let theta1 = angle_start_rad + q * angle_sweep_rad;
+                    let dx = crank_radius * (theta1.cos() - theta0.cos());
+                    let dy = crank_radius * (theta1.sin() - theta0.sin());
+                    (ray_origin - (base_center + Vec3::new(dx, dy, 0.0)), ray_dir)
+                }
+                MotionKind::Rotary {
+                    pivot,
+                    angle_start_rad,
+                    angle_sweep_rad,
+                    ..
+                } => {
+                    let theta = angle_start_rad + q * angle_sweep_rad;
+                    let (s, c) = (-theta).sin_cos();
+                    let pv = Vec3::from_array(pivot);
+                    let ro = ray_origin - pv;
+                    let ro_rot = Vec3::new(c * ro.x - s * ro.y, s * ro.x + c * ro.y, ro.z);
+                    let rd_rot = Vec3::new(
+                        c * ray_dir.x - s * ray_dir.y,
+                        s * ray_dir.x + c * ray_dir.y,
+                        ray_dir.z,
+                    );
+                    (ro_rot + pv - base_center, rd_rot)
+                }
+            };
+
+            if let Some(t) = ray_aabb_hit(local_o, local_d, half)
+                && t < best_t
+            {
+                let hit_w = ray_origin + ray_dir * t;
+                if hit_w.x >= clip_min.x
+                    && hit_w.y >= clip_min.y
+                    && hit_w.z >= clip_min.z
+                    && hit_w.x <= clip_max.x
+                    && hit_w.y <= clip_max.y
+                    && hit_w.z <= clip_max.z
+                {
+                    best_t = t;
+                    best_rod = Some(rod_idx);
+                }
+            }
+        };
+
+    for (rod_idx, rod) in spec.rods.iter().enumerate() {
+        let q = if let Some(tf) = scrub_frame {
+            tf.rod_q.get(rod_idx).copied().unwrap_or(0.0)
+        } else {
+            world.rod_snapshot(rod_idx).map_or(0.0, |s| s.q as f32)
+        };
+        let (center, size) = match rod.axis {
+            Axis::X => (
+                Vec3::new(
+                    rod.origin[0] + 0.5 * rod.length,
+                    rod.origin[1],
+                    rod.origin[2],
+                ),
+                Vec3::new(rod.length, rod.cross_section[0], rod.cross_section[1]),
+            ),
+            Axis::Y => (
+                Vec3::new(
+                    rod.origin[0],
+                    rod.origin[1] + 0.5 * rod.length,
+                    rod.origin[2],
+                ),
+                Vec3::new(rod.cross_section[0], rod.length, rod.cross_section[1]),
+            ),
+            Axis::Z => (
+                Vec3::new(
+                    rod.origin[0],
+                    rod.origin[1],
+                    rod.origin[2] + 0.5 * rod.length,
+                ),
+                Vec3::new(rod.cross_section[0], rod.cross_section[1], rod.length),
+            ),
+        };
+        test_box(rod_idx, center, size, &rod.motion, rod.axis, q);
+    }
+
+    for knob in &spec.knobs {
+        let Some(rod) = spec.rods.get(knob.rod) else {
+            continue;
+        };
+        let q = if let Some(tf) = scrub_frame {
+            tf.rod_q.get(knob.rod).copied().unwrap_or(0.0)
+        } else {
+            world.rod_snapshot(knob.rod).map_or(0.0, |s| s.q as f32)
+        };
+        let center = Vec3::new(
+            rod.origin[0] + knob.local_offset[0],
+            rod.origin[1] + knob.local_offset[1],
+            rod.origin[2] + knob.local_offset[2],
+        );
+        test_box(
+            knob.rod,
+            center,
+            Vec3::from_array(knob.size),
+            &rod.motion,
+            rod.axis,
+            q,
+        );
+    }
+
+    best_rod
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn ray_aabb_hit(origin: Vec3, dir: Vec3, half: Vec3) -> Option<f32> {
+    let mut t_min = 0.0_f32;
+    let mut t_max = f32::INFINITY;
+    for axis in 0..3 {
+        let o = origin[axis];
+        let d = dir[axis];
+        let h = half[axis];
+        if d.abs() < 1.0e-7 {
+            if o < -h || o > h {
+                return None;
+            }
+        } else {
+            let inv = 1.0 / d;
+            let mut t0 = (-h - o) * inv;
+            let mut t1 = (h - o) * inv;
+            if t0 > t1 {
+                std::mem::swap(&mut t0, &mut t1);
+            }
+            t_min = t_min.max(t0);
+            t_max = t_max.min(t1);
+            if t_max < t_min {
+                return None;
+            }
+        }
+    }
+    if t_min >= 0.0 { Some(t_min) } else { None }
 }
 
 fn alloc_color_target(
@@ -1134,6 +1371,7 @@ fn alloc_depth_target(
     (tex, view)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn alloc_pick_target(
     device: &wgpu::Device,
     width: u32,

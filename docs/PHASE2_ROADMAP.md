@@ -1,6 +1,6 @@
 # `steric` — Phase 2 Roadmap (Next Frontiers)
 
-> **Status:** Proposed Roadmap (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
+> **Status:** In Progress — **P1 Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
 > **Baseline:** `steric` currently ships a verified reduced-unit BAOAB + Coulomb physics engine (`steric-sim`), Yosys/Verilog + Bennett/Bijective `RevNetlist` 2-Tier 3D Mirror EDA (`steric-eda`), `PDK-0` linear & `PDK-1` Merkle rotary fabrics (`rev_alu4`, `rev_risc4` Pendulum bijective CPU), coupled $Q = 10^6$ resonant flywheel energy recycling (`> 98%`), CSR/Rayon 10,240-rod scaling, and a 60 fps `lumina-ui` + `wgpu 31` desktop workbench (`steric-app`).
 
 ---
@@ -16,7 +16,7 @@ P1 (Browser WebGPU WASM Demo + Interactive Pendulum Assembly Editor)
 
 ---
 
-## P1 — Browser WebGPU Demo (`wasm32`) & Interactive Pendulum Assembly Runner *(Recommended First)*
+## P1 — Browser WebGPU Demo (`wasm32`) & Interactive Pendulum Assembly Runner *(Done)*
 
 **Problem solved:** Completes the zero-install browser consumer tier specified in [M1_SPEC.md](M1_SPEC.md) and turns `rev_risc4` from a fixed Fibonacci demonstration into a live programmable reversible computer.
 

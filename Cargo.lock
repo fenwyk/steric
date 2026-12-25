@@ -3913,11 +3913,15 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "glam",
+ "js-sys",
  "lumina-engine",
  "lumina-ui",
  "rfd",
  "steric-eda",
  "steric-sim",
+ "wasm-bindgen",
+ "web-sys",
+ "web-time",
  "wgpu",
 ]
 
