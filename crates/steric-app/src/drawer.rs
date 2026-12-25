@@ -1,77 +1,84 @@
-//! Collapsible bottom drawer: Timeline Scrubber, Adiabatic `E_diss(f_clk)` Sweep, and Thermal BER.
+//! Collapsible bottom analysis drawer for `steric-app`.
+//!
+//! Hosts three studio-grade diagnostic views:
+//! 1. **Timeline Scrubber**: historical rod stroke waveform, steric contact markers, frame stepping,
+//!    and a direct pointer exit back to live simulation.
+//! 2. **Adiabatic Sweep**: dissipation `Q_diss(f)` scaling across clock periods with Landauer
+//!    (`kT ln 2`) reference and CSV export.
+//! 3. **Thermal Stability**: stochastic Langevin thermal jitter and bit-error rate (BER) sweep
+//!    across temperatures with CSV export.
 
-use lumina::{
-    AlignItems, Color, CursorStyle, JustifyContent, Overflow, Radius, Signal, Space, View,
-};
-use lumina_ui::layout::{hstack, label, spacer, vstack};
-use lumina_ui::theme::ThemeContext;
+use lumina::{AlignItems, Color, JustifyContent, Overflow, Radius, Role, Signal, Space, View};
+use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
+use lumina_ui::overlay::Tooltip;
+use lumina_ui::theme::{ThemeContext, accessible_ink, tinted_surface};
 use lumina_ui::widgets::{
-    ButtonVariant, ControlSize, button, segmented_control, slider, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, icon_button, interactive_surface,
+    segmented_control, slider, with_control_size,
 };
-use steric_sim::{
-    AdiabaticPoint, MaterialPreset, ThermalPoint, format_energy_si, format_force_si, format_freq_si,
-};
+use steric_sim::{AdiabaticPoint, MaterialPreset, ThermalPoint, format_energy_si, format_freq_si};
 
-/// Single bar on the timeline waveform + contact ribbon.
+use crate::icons;
+
+/// Single downsampled column in the timeline waveform ribbon.
 #[derive(Debug, Clone, Copy)]
 pub struct RibbonSample {
-    /// Original index inside `world.trace()`.
+    /// Original index inside the simulation trace ring buffer.
     pub trace_idx: usize,
-    /// Selected rod displacement `q in [0, 1.1]`.
+    /// Selected rod displacement `q` in stroke units.
     pub q: f32,
-    /// True if any steric contact was active on this frame.
+    /// Whether any steric contact was active in this trace frame.
     pub has_contact: bool,
-    /// True if this bar corresponds to the currently active/scrubbed playhead frame.
+    /// Whether this column corresponds to the active playhead frame.
     pub is_playhead: bool,
 }
 
-/// Read-only snapshot passed into [`build_drawer`] each UI rebuild.
+/// Snapshot of state required to render the collapsible bottom drawer.
 #[derive(Debug, Clone)]
 pub struct DrawerData {
     /// Total frames currently stored in the trace ring buffer.
     pub trace_len: usize,
-    /// `Some(idx)` when scrubbed to historical frame `idx`; `None` when live.
+    /// Currently inspected frame index (`None` = following live tail).
     pub scrub_index: Option<usize>,
-    /// Active frame phase angle in degrees `[0, 360)`.
+    /// Active clock phase in degrees (`[0, 360)`).
     pub active_phase_deg: f64,
-    /// Active frame time formatted in SI (`ps` or `ms`).
+    /// Formatted physical time string (`ps` or `ms`).
     pub active_time_str: String,
-    /// Active frame contact count.
+    /// Number of active steric contacts at the inspected frame.
     pub active_contacts: usize,
-    /// Name of the currently selected rod shown in the timeline ribbon.
+    /// Name of the currently selected rod (shown above the waveform ribbon).
     pub selected_rod_name: String,
-    /// Active material preset.
+    /// Active material preset for physical-unit formatting.
     pub material: MaterialPreset,
-    /// Subsampled ribbon bars spanning the trace ring buffer.
+    /// Downsampled timeline ribbon columns (`<= 72` bars).
     pub ribbon: Vec<RibbonSample>,
-    /// Cached results from the last adiabatic sweep run.
+    /// Cached results from the last adiabatic sweep.
     pub adiabatic_points: Vec<AdiabaticPoint>,
-    /// Cached results from the last thermal BER sweep run.
+    /// Cached results from the last thermal stability sweep.
     pub thermal_points: Vec<ThermalPoint>,
 }
 
-/// Interactive callbacks wired from `main.rs` into the bottom drawer.
+/// Action callbacks wired from the workbench into the drawer UI.
 pub struct DrawerActions {
-    /// Step scrub cursor by signed frame delta (e.g. `-1` or `+1`).
+    /// Step scrub frame by signed delta (`-5`, `-1`, `+1`, `+5`).
     pub on_step_frame: Box<dyn Fn(isize)>,
-    /// Jump scrub cursor to an exact trace frame index.
+    /// Jump directly to a specific trace frame index.
     pub on_jump_frame: Box<dyn Fn(usize)>,
-    /// Exit scrub mode and resume live playback.
+    /// Exit scrub mode and resume live simulation.
     pub on_return_live: Box<dyn Fn()>,
-    /// Execute adiabatic dissipation sweep on the active circuit.
+    /// Execute a multi-period adiabatic sweep for the active circuit.
     pub on_run_adiabatic: Box<dyn Fn()>,
-    /// Export cached adiabatic sweep to CSV.
+    /// Export the cached adiabatic sweep points to a user-chosen CSV path.
     pub on_export_adiabatic: Box<dyn Fn()>,
-    /// Execute thermal jitter / BER sweep on the active circuit.
+    /// Execute a multi-temperature Langevin thermal stability sweep.
     pub on_run_thermal: Box<dyn Fn()>,
-    /// Export cached thermal sweep to CSV.
+    /// Export the cached thermal stability sweep points to a user-chosen CSV path.
     pub on_export_thermal: Box<dyn Fn()>,
-    /// Collapse the bottom drawer.
+    /// Collapse the drawer.
     pub on_close: Box<dyn Fn()>,
 }
 
-/// Builds the bottom timeline / sweep drawer view.
-#[must_use]
+/// Builds the bottom analysis drawer view using Lumina semantic tokens and responsive layout.
 pub fn build_drawer(
     data: DrawerData,
     drawer_tab: &Signal<usize>,
@@ -80,45 +87,32 @@ pub fn build_drawer(
 ) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
-    let active_tab = drawer_tab.get();
+    let tab = drawer_tab.get();
     let is_scrubbing = data.scrub_index.is_some();
 
-    let mode_badge = hstack([label(if is_scrubbing { "SCRUB" } else { "LIVE" })
-        .caption()
-        .monospace()
-        .color(if is_scrubbing {
-            Color::rgb(245, 158, 56)
-        } else {
-            Color::rgb(46, 199, 158)
-        })
-        .build()])
-    .align(AlignItems::Center)
-    .build()
-    .with_style(|s| {
-        s.padding_inline(Space::Sm)
-            .padding_block(Space::Px(2.0))
-            .background(if is_scrubbing {
-                Color::rgb(245, 158, 56).with_alpha(0.18)
-            } else {
-                Color::rgb(46, 199, 158).with_alpha(0.18)
-            })
-            .corner_radius(Radius::Sm)
-    });
+    let mode_badge = if is_scrubbing {
+        badge("SCRUB").variant(BadgeVariant::Warning).build()
+    } else {
+        badge("LIVE").variant(BadgeVariant::Success).build()
+    };
+
+    let close_btn = icon_button(icons::CLOSE, "Hide analysis drawer")
+        .control_size(ControlSize::Small)
+        .tooltip("Hide analysis drawer (D)")
+        .on_click(move || (actions.on_close)())
+        .build();
 
     let header = with_control_size(ControlSize::Small, || {
         hstack([
             segmented_control(
-                &["Timeline Scrubber", "Adiabatic Sweep", "Thermal BER"],
+                &["Timeline Scrubber", "Adiabatic Sweep", "Thermal Stability"],
                 drawer_tab,
             )
             .size(ControlSize::Small)
             .build(),
             mode_badge,
             spacer().into(),
-            button("Hide")
-                .variant(ButtonVariant::Ghost)
-                .build()
-                .on_click(move || (actions.on_close)()),
+            close_btn,
         ])
         .align(AlignItems::Center)
         .gap(Space::Sm)
@@ -126,12 +120,13 @@ pub fn build_drawer(
         .with_style(|s| {
             s.padding_inline(Space::Md)
                 .padding_block(Space::Xs)
+                .background(tc.surface)
                 .border_bottom(1.0, tc.border)
                 .flex_shrink(0.0)
         })
     });
 
-    let body = match active_tab {
+    let body = match tab {
         1 => build_adiabatic_tab(&data, actions.on_run_adiabatic, actions.on_export_adiabatic),
         2 => build_thermal_tab(&data, actions.on_run_thermal, actions.on_export_thermal),
         _ => build_timeline_tab(
@@ -144,9 +139,10 @@ pub fn build_drawer(
     };
 
     vstack([header, body])
+        .gap(Space::None)
         .build()
         .with_style(|s| {
-            s.background(tc.surface)
+            s.background(tc.background)
                 .border_top(1.0, tc.border)
                 .overflow(Overflow::Hidden)
         })
@@ -163,297 +159,298 @@ fn build_timeline_tab(
 ) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
-
-    let cur_idx = data
+    let is_scrubbing = data.scrub_index.is_some();
+    let active_idx = data
         .scrub_index
         .unwrap_or_else(|| data.trace_len.saturating_sub(1));
-    let on_step_rc = std::rc::Rc::new(on_step_frame);
-    let on_jump_rc = std::rc::Rc::new(on_jump_frame);
+    let frame_str = if data.trace_len == 0 {
+        "0 / 0".to_owned()
+    } else {
+        format!("{} / {}", active_idx + 1, data.trace_len)
+    };
+
+    let step_fn = std::rc::Rc::new(on_step_frame);
+    let jump_fn = std::rc::Rc::new(on_jump_frame);
+    let no_frames = data.trace_len <= 1;
+
+    let contact_ink = if data.active_contacts > 0 {
+        accessible_ink(tc.warning, tc.background, 4.5)
+    } else {
+        tc.text_secondary
+    };
 
     let controls = with_control_size(ControlSize::Small, || {
-        let step_back = std::rc::Rc::clone(&on_step_rc);
-        let step_fwd = std::rc::Rc::clone(&on_step_rc);
-        let step_back_5 = std::rc::Rc::clone(&on_step_rc);
-        let step_fwd_5 = std::rc::Rc::clone(&on_step_rc);
-
-        hstack([
-            button("« -5")
-                .variant(ButtonVariant::Secondary)
-                .build()
-                .on_click(move || step_back_5(-5)),
-            button("‹ -1")
-                .variant(ButtonVariant::Secondary)
-                .build()
-                .on_click(move || step_back(-1)),
-            button("+1 ›")
-                .variant(ButtonVariant::Secondary)
-                .build()
-                .on_click(move || step_fwd(1)),
-            button("+5 »")
-                .variant(ButtonVariant::Secondary)
-                .build()
-                .on_click(move || step_fwd_5(5)),
-            button("Live")
-                .variant(if data.scrub_index.is_some() {
-                    ButtonVariant::Primary
-                } else {
-                    ButtonVariant::Ghost
+        let mut row: Vec<View> = vec![
+            icon_button(icons::CHEVRONS_LEFT, "Step back 5 frames")
+                .control_size(ControlSize::Small)
+                .tooltip("Step back 5 recorded frames")
+                .disabled(no_frames)
+                .on_click({
+                    let f = step_fn.clone();
+                    move || f(-5)
                 })
-                .build()
-                .on_click(on_return_live),
-            spacer().into(),
-            label(format!(
-                "Rod {}  ·  Frame {}/{}  ·  {:5.1}°  ·  {}  ·  Contacts {}",
-                data.selected_rod_name,
-                cur_idx + 1,
-                data.trace_len.max(1),
-                data.active_phase_deg,
-                data.active_time_str,
-                data.active_contacts
-            ))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .secondary()
-            .build(),
-        ])
-        .align(AlignItems::Center)
-        .gap(Space::Xs)
-        .build()
-    });
-
-    let scrub_bar = slider(scrub_frac)
-        .key("timeline-scrub-slider")
-        .range(0.0, 1.0)
-        .build();
-
-    // Clickable waveform + contact marker ribbon.
-    let mut ribbon_cols = Vec::with_capacity(data.ribbon.len());
-    for sample in &data.ribbon {
-        let h = (sample.q.clamp(0.0, 1.08) * 38.0).max(3.0);
-        let bar_col = if sample.is_playhead {
-            Color::rgb(250, 232, 115)
-        } else if sample.q > 0.75 {
-            Color::rgb(46, 199, 158)
-        } else if sample.q < 0.25 {
-            Color::rgb(97, 117, 148)
-        } else {
-            Color::rgb(235, 163, 51)
-        };
-        let contact_col = if sample.has_contact {
-            Color::rgb(245, 145, 48)
-        } else {
-            Color::TRANSPARENT
-        };
-        let target_idx = sample.trace_idx;
-        let jump = std::rc::Rc::clone(&on_jump_rc);
-
-        let col_view = vstack([
-            View::new().with_style(|s| {
-                s.width(8.0)
-                    .height(h)
-                    .background(bar_col)
-                    .corner_radius(Radius::Sm)
-            }),
-            View::new().with_style(|s| {
-                s.width(8.0)
-                    .height(4.0)
-                    .background(contact_col)
-                    .corner_radius(Radius::Full)
-            }),
-        ])
-        .align(AlignItems::Center)
-        .justify(JustifyContent::End)
-        .gap(Space::Px(2.0))
-        .build()
-        .with_style(|s| s.height(46.0).flex_grow(1.0).cursor(CursorStyle::Pointer))
-        .on_click(move || jump(target_idx));
-
-        ribbon_cols.push(col_view);
-    }
-
-    let ribbon = hstack(ribbon_cols)
-        .align(AlignItems::End)
-        .gap(Space::Px(2.0))
-        .build()
-        .with_style(|s| {
-            s.height(54.0)
-                .padding(Space::Xs)
-                .background(tc.background)
-                .border(1.0, tc.border)
-                .corner_radius(Radius::Sm)
-        })
-        .fill_width();
-
-    let legend = hstack([
-        label("Click any bar or drag slider to inspect exact historical rod kinematics & steric contacts.")
-            .caption()
-            .secondary()
-            .build(),
-        spacer().into(),
-        label("■ Orange dot = active steric contact")
-            .caption()
-            .color(Color::rgb(245, 158, 56))
-            .build(),
-    ])
-    .align(AlignItems::Center)
-    .build();
-
-    vstack([controls, scrub_bar, ribbon, legend])
-        .gap(Space::Xs)
-        .padding(Space::Md)
-        .build()
-        .with_style(|s| s.flex_grow(1.0))
-        .fill_width()
-}
-
-fn build_adiabatic_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<dyn Fn()>) -> View {
-    let theme = ThemeContext::current_theme();
-    let tc = theme.colors();
-
-    let controls = with_control_size(ControlSize::Small, || {
-        hstack([
-            button("Run Adiabatic Sweep")
-                .variant(ButtonVariant::Primary)
-                .build()
-                .on_click(on_run),
-            button("Export CSV")
-                .variant(ButtonVariant::Secondary)
-                .disabled(data.adiabatic_points.is_empty())
-                .build()
-                .on_click(on_export),
-            spacer().into(),
-            label("Measures Q_diss per cycle across 6 clock periods (green = sub-kT at 300 K)")
-                .caption()
-                .secondary()
                 .build(),
-        ])
-        .align(AlignItems::Center)
-        .gap(Space::Sm)
-        .build()
-    });
-
-    if data.adiabatic_points.is_empty() {
-        return vstack([
-            controls,
-            label("Click \"Run Adiabatic Sweep\" to plot energy dissipation vs. clock frequency for the active circuit.")
-                .caption()
-                .secondary()
+            icon_button(icons::CHEVRON_LEFT, "Step back 1 frame")
+                .control_size(ControlSize::Small)
+                .tooltip("Step back 1 recorded frame")
+                .disabled(no_frames)
+                .on_click({
+                    let f = step_fn.clone();
+                    move || f(-1)
+                })
                 .build(),
-        ])
-        .gap(Space::Sm)
-        .padding(Space::Md)
-        .build()
-        .fill_width();
-    }
+            icon_button(icons::CHEVRON_RIGHT, "Step forward 1 frame")
+                .control_size(ControlSize::Small)
+                .tooltip("Step forward 1 recorded frame")
+                .disabled(no_frames)
+                .on_click({
+                    let f = step_fn.clone();
+                    move || f(1)
+                })
+                .build(),
+            icon_button(icons::CHEVRONS_RIGHT, "Step forward 5 frames")
+                .control_size(ControlSize::Small)
+                .tooltip("Step forward 5 recorded frames")
+                .disabled(no_frames)
+                .on_click({
+                    let f = step_fn.clone();
+                    move || f(5)
+                })
+                .build(),
+        ];
 
-    let max_kt = data
-        .adiabatic_points
-        .iter()
-        .map(|p| p.dissipation_kt_300k.max(1.0e-3))
-        .fold(1.0_f64, f64::max);
-    let max_log = (max_kt.max(1.0)).log10() + 1.5;
-
-    let mut rows = Vec::with_capacity(data.adiabatic_points.len());
-    for p in &data.adiabatic_points {
-        let log_val = ((p.dissipation_kt_300k.max(0.05)).log10() + 1.5).clamp(0.05, max_log);
-        let frac = (log_val / max_log.max(0.5)) as f32;
-        let bar_w = (frac * 340.0).max(6.0);
-        let sub_kt = p.dissipation_kt_300k < 1.0;
-        let bar_col = if sub_kt {
-            Color::rgb(46, 199, 158)
-        } else {
-            Color::rgb(61, 143, 245)
-        };
-        let q_label = match data.material {
-            MaterialPreset::DiamondNm => format!(
-                "{:8.3} kT  ({})",
-                p.dissipation_kt_300k,
-                format_energy_si(p.dissipation_j)
-            ),
-            MaterialPreset::PolymerMm => format_energy_si(p.dissipation_j),
-        };
-
-        rows.push(
-            hstack([
-                label(format!("{:>10}", format_freq_si(p.freq_hz)))
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
+        if is_scrubbing {
+            row.push(
+                Tooltip::new("Exit timeline scrub and resume live simulation (Esc)")
+                    .trigger(
+                        button("Return to Live")
+                            .variant(ButtonVariant::Primary)
+                            .build()
+                            .on_click(on_return_live),
+                    )
                     .build(),
-                View::new()
-                    .with_style(|s| {
-                        s.width(344.0)
-                            .height(10.0)
-                            .background(tc.background)
-                            .border(1.0, tc.border)
-                            .corner_radius(Radius::Full)
-                            .overflow(Overflow::Hidden)
-                    })
-                    .child(View::new().with_style(|s| {
-                        s.width(bar_w)
-                            .height(10.0)
-                            .background(bar_col)
-                            .corner_radius(Radius::Full)
-                    })),
-                label(q_label)
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .color(if sub_kt {
-                        Color::rgb(46, 199, 158)
-                    } else {
-                        tc.text
-                    })
-                    .build(),
-                spacer().into(),
-                label(format!(
-                    "Peak F: {}",
-                    format_force_si(p.peak_steric_force_n)
-                ))
+            );
+        }
+
+        row.push(spacer().into());
+        row.push(
+            label(format!("Rod {}", data.selected_rod_name))
+                .caption()
+                .monospace()
+                .build(),
+        );
+        row.push(
+            label(format!("·  Frame {frame_str}"))
                 .caption()
                 .monospace()
                 .tabular_nums()
                 .secondary()
                 .build(),
+        );
+        row.push(
+            label(format!("·  {:5.1}°", data.active_phase_deg))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .secondary()
+                .build(),
+        );
+        row.push(
+            label(format!("·  {}", data.active_time_str))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .secondary()
+                .build(),
+        );
+        row.push(
+            label(format!("·  Contacts {}", data.active_contacts))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .color(contact_ink)
+                .build(),
+        );
+
+        hstack(row).align(AlignItems::Center).gap(Space::Xs).build()
+    });
+
+    let scrub_slider = slider(scrub_frac)
+        .key("timeline-scrub-slider")
+        .range(0.0, 1.0)
+        .build()
+        .with_style(|s| s.min_height(20.0).flex_shrink(0.0));
+
+    // Accessible clickable waveform ribbon with semantic stroke colors and contact dots.
+    let ribbon_view = if data.ribbon.is_empty() {
+        hstack([label(
+            "Collecting physics trace frames — play or step the simulation to populate.",
+        )
+        .caption()
+        .secondary()
+        .build()])
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .build()
+        .with_style(|s| {
+            s.height(64.0)
+                .background(tc.surface)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+        })
+        .fill_width()
+    } else {
+        let playhead_tint = tinted_surface(tc.primary, tc.surface, 0.20, 0.55);
+        let mut cols = Vec::with_capacity(data.ribbon.len());
+        for sample in &data.ribbon {
+            let h = (sample.q.clamp(0.0, 1.05) * 44.0).max(3.0);
+            let bar_col = if sample.is_playhead {
+                tc.primary
+            } else if sample.q > 0.75 {
+                tc.success
+            } else if sample.q < 0.25 {
+                tc.text_tertiary
+            } else {
+                tc.warning
+            };
+            let dot_col = if sample.has_contact {
+                tc.warning
+            } else {
+                Color::TRANSPARENT
+            };
+            let target_idx = sample.trace_idx;
+            let bar_label = if sample.has_contact {
+                format!(
+                    "Frame {}, stroke {:.2}, active steric contact",
+                    target_idx + 1,
+                    sample.q
+                )
+            } else {
+                format!("Frame {}, stroke {:.2}", target_idx + 1, sample.q)
+            };
+
+            let col_inner = vstack([
+                View::new().with_style(|s| {
+                    s.width(6.0)
+                        .height(h)
+                        .background(bar_col)
+                        .corner_radius(Radius::Sm)
+                }),
+                View::new().with_style(|s| {
+                    s.width(4.0)
+                        .height(4.0)
+                        .background(dot_col)
+                        .corner_radius(Radius::Full)
+                }),
             ])
             .align(AlignItems::Center)
-            .gap(Space::Sm)
-            .build(),
-        );
-    }
-
-    vstack([
-        controls,
-        vstack(rows)
-            .gap(Space::Px(4.0))
+            .justify(JustifyContent::End)
+            .gap(Space::Xs)
             .build()
-            .with_style(|s| s.overflow(Overflow::Scroll).flex_grow(1.0)),
+            .with_style(|s| s.height(54.0));
+
+            let mut surf = interactive_surface(col_inner)
+                .role(Role::Button)
+                .label(bar_label)
+                .selected(sample.is_playhead)
+                .padding(Space::None)
+                .corner_radius(Radius::Sm)
+                .on_click({
+                    let f = jump_fn.clone();
+                    move || f(target_idx)
+                });
+            if sample.is_playhead {
+                surf = surf.background(playhead_tint.background);
+            }
+            cols.push(surf.build().with_style(|s| {
+                s.flex_grow(1.0)
+                    .min_width(6.0)
+                    .align(AlignItems::Center)
+                    .justify(JustifyContent::End)
+            }));
+        }
+
+        hstack(cols)
+            .align(AlignItems::End)
+            .gap(Space::Xs)
+            .build()
+            .with_style(|s| {
+                s.height(66.0)
+                    .padding_inline(Space::Sm)
+                    .padding_block(Space::Xs)
+                    .background(tc.surface)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .overflow(Overflow::Hidden)
+            })
+            .fill_width()
+    };
+
+    let contact_swatch = View::new().with_style(|s| {
+        s.width(6.0)
+            .height(6.0)
+            .background(tc.warning)
+            .corner_radius(Radius::Full)
+            .flex_shrink(0.0)
+    });
+
+    let legend = hstack([
+        label("Click any bar or drag the scrubber to inspect recorded rod kinematics.")
+            .caption()
+            .secondary()
+            .build(),
+        spacer().into(),
+        contact_swatch,
+        label("Active mechanical contact")
+            .caption()
+            .secondary()
+            .build(),
     ])
-    .gap(Space::Sm)
-    .padding(Space::Md)
-    .build()
-    .with_style(|s| s.flex_grow(1.0))
-    .fill_width()
+    .align(AlignItems::Center)
+    .gap(Space::Xs)
+    .build();
+
+    vstack([controls, scrub_slider, ribbon_view, legend])
+        .gap(Space::Xs)
+        .padding(Space::Md)
+        .build()
+        .fill_width()
+        .fill_height()
 }
 
-fn build_thermal_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<dyn Fn()>) -> View {
+fn build_adiabatic_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<dyn Fn()>) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
+    let has_pts = !data.adiabatic_points.is_empty();
+    let success_ink = accessible_ink(tc.success, tc.background, 4.5);
+    let warning_ink = accessible_ink(tc.warning, tc.background, 4.5);
 
-    let controls = with_control_size(ControlSize::Small, || {
+    let top = with_control_size(ControlSize::Small, || {
         hstack([
-            button("Run Thermal Sweep")
-                .variant(ButtonVariant::Primary)
-                .build()
-                .on_click(on_run),
-            button("Export CSV")
-                .variant(ButtonVariant::Secondary)
-                .disabled(data.thermal_points.is_empty())
-                .build()
-                .on_click(on_export),
+            Tooltip::new("Simulate 6 clock speeds to measure viscous dissipation scaling")
+                .trigger(
+                    button("Run Adiabatic Sweep")
+                        .variant(ButtonVariant::Primary)
+                        .build()
+                        .on_click(on_run),
+                )
+                .build(),
+            Tooltip::new(if has_pts {
+                "Save sweep results as a CSV table"
+            } else {
+                "Run an adiabatic sweep first to enable CSV export"
+            })
+            .trigger(
+                button("Export CSV…")
+                    .variant(ButtonVariant::Secondary)
+                    .icon(icons::EXPORT)
+                    .disabled(!has_pts)
+                    .build()
+                    .on_click(on_export),
+            )
+            .build(),
             spacer().into(),
-            label("Compares Langevin thermal trajectories (100 K – 2400 K) against noiseless baseline")
+            label("Viscous dissipation scales as 1/T toward the Landauer floor (0.693 kT)")
                 .caption()
                 .secondary()
                 .build(),
@@ -463,98 +460,323 @@ fn build_thermal_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<dy
         .build()
     });
 
-    if data.thermal_points.is_empty() {
-        return vstack([
-            controls,
-            label("Click \"Run Thermal Sweep\" to measure RMS positional jitter and logic bit-error rate across temperatures.")
-                .caption()
-                .secondary()
-                .build(),
-        ])
-        .gap(Space::Sm)
-        .padding(Space::Md)
+    let content = if data.adiabatic_points.is_empty() {
+        vstack([label(
+            "Run an adiabatic sweep to compare energy dissipated per cycle across 6 clock speeds.",
+        )
+        .caption()
+        .secondary()
+        .build()])
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
         .build()
-        .fill_width();
-    }
-
-    let max_jit = data
-        .thermal_points
-        .iter()
-        .map(|p| p.rms_jitter_stroke)
-        .fold(0.05_f64, f64::max);
-
-    let mut rows = Vec::with_capacity(data.thermal_points.len());
-    for p in &data.thermal_points {
-        let bar_w = ((p.rms_jitter_stroke / max_jit).clamp(0.02, 1.0) as f32) * 280.0;
-        let bar_col = if p.error_rate > 0.0 {
-            Color::rgb(245, 76, 76)
-        } else if p.rms_jitter_stroke > 0.08 {
-            Color::rgb(242, 173, 56)
-        } else {
-            Color::rgb(46, 199, 158)
-        };
-
+        .with_style(|s| {
+            s.flex_grow(1.0)
+                .background(tc.surface)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+        })
+        .fill_width()
+    } else {
+        let max_kt = data
+            .adiabatic_points
+            .iter()
+            .map(|p| p.dissipation_kt_300k)
+            .fold(1.0_f64, f64::max);
+        let mut rows = Vec::with_capacity(data.adiabatic_points.len() + 2);
         rows.push(
             hstack([
-                label(format!("{:>6.0} K", p.temp_k))
+                label("Clock Frequency")
                     .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .build(),
-                View::new()
-                    .with_style(|s| {
-                        s.width(284.0)
-                            .height(10.0)
-                            .background(tc.background)
-                            .border(1.0, tc.border)
-                            .corner_radius(Radius::Full)
-                            .overflow(Overflow::Hidden)
-                    })
-                    .child(View::new().with_style(|s| {
-                        s.width(bar_w)
-                            .height(10.0)
-                            .background(bar_col)
-                            .corner_radius(Radius::Full)
-                    })),
-                label(format!("RMS {:.4} stroke", p.rms_jitter_stroke))
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .build(),
-                label(format!("Peak {:.4}", p.max_jitter_stroke))
-                    .caption()
-                    .monospace()
-                    .tabular_nums()
                     .secondary()
-                    .build(),
-                spacer().into(),
-                label(format!("BER {:5.1}%", p.error_rate * 100.0))
+                    .build()
+                    .with_style(|s| s.min_width(108.0).flex_shrink(0.0)),
+                label("Dissipation (relative)")
                     .caption()
-                    .monospace()
-                    .tabular_nums()
-                    .color(if p.error_rate > 0.0 {
-                        Color::rgb(245, 76, 76)
-                    } else {
-                        Color::rgb(46, 199, 158)
-                    })
-                    .build(),
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0)),
+                label("Energy / Cycle")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.min_width(148.0).flex_shrink(0.0)),
             ])
             .align(AlignItems::Center)
             .gap(Space::Sm)
             .build(),
         );
-    }
+        rows.push(divider().build());
 
-    vstack([
-        controls,
+        for pt in &data.adiabatic_points {
+            let frac = (pt.dissipation_kt_300k / max_kt).clamp(0.02, 1.0) as f32;
+            let bar_col = if pt.dissipation_kt_300k < 1.0 {
+                tc.success
+            } else if pt.dissipation_kt_300k < 50.0 {
+                tc.primary
+            } else {
+                tc.warning
+            };
+            let energy_col = if pt.dissipation_kt_300k < 1.0 {
+                success_ink
+            } else if pt.dissipation_kt_300k >= 50.0 {
+                warning_ink
+            } else {
+                tc.text
+            };
+            let energy_label = match data.material {
+                MaterialPreset::DiamondNm => format!(
+                    "{:.2} kT ({})",
+                    pt.dissipation_kt_300k,
+                    format_energy_si(pt.dissipation_j)
+                ),
+                MaterialPreset::PolymerMm => format_energy_si(pt.dissipation_j),
+            };
+            let track = View::new()
+                .with_style(|s| {
+                    s.flex_grow(1.0)
+                        .min_width(60.0)
+                        .height(10.0)
+                        .background(tc.border.with_alpha(0.45))
+                        .corner_radius(Radius::Full)
+                        .overflow(Overflow::Hidden)
+                })
+                .child(View::new().with_style(|s| {
+                    s.width_percent(frac * 100.0)
+                        .height(10.0)
+                        .background(bar_col)
+                        .corner_radius(Radius::Full)
+                }));
+
+            rows.push(
+                hstack([
+                    label(format_freq_si(pt.freq_hz))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .with_style(|s| s.min_width(108.0).flex_shrink(0.0)),
+                    track,
+                    label(energy_label)
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .color(energy_col)
+                        .build()
+                        .with_style(|s| s.min_width(148.0).flex_shrink(0.0)),
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Sm)
+                .build(),
+            );
+        }
+
         vstack(rows)
-            .gap(Space::Px(4.0))
+            .gap(Space::Xs)
+            .padding(Space::Sm)
             .build()
-            .with_style(|s| s.overflow(Overflow::Scroll).flex_grow(1.0)),
-    ])
-    .gap(Space::Sm)
-    .padding(Space::Md)
-    .build()
-    .with_style(|s| s.flex_grow(1.0))
-    .fill_width()
+            .with_style(|s| {
+                s.flex_grow(1.0)
+                    .background(tc.surface)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .overflow(Overflow::Hidden)
+            })
+            .fill_width()
+    };
+
+    vstack([top, content])
+        .gap(Space::Sm)
+        .padding(Space::Md)
+        .build()
+        .fill_width()
+        .fill_height()
+}
+
+fn build_thermal_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<dyn Fn()>) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+    let has_pts = !data.thermal_points.is_empty();
+    let success_ink = accessible_ink(tc.success, tc.background, 4.5);
+    let error_ink = accessible_ink(tc.error, tc.background, 4.5);
+
+    let top = with_control_size(ControlSize::Small, || {
+        hstack([
+            Tooltip::new("Run stochastic Langevin thermal noise sweep from 100 K to 2400 K")
+                .trigger(
+                    button("Run Thermal Sweep")
+                        .variant(ButtonVariant::Primary)
+                        .build()
+                        .on_click(on_run),
+                )
+                .build(),
+            Tooltip::new(if has_pts {
+                "Save thermal stability results as a CSV table"
+            } else {
+                "Run a thermal sweep first to enable CSV export"
+            })
+            .trigger(
+                button("Export CSV…")
+                    .variant(ButtonVariant::Secondary)
+                    .icon(icons::EXPORT)
+                    .disabled(!has_pts)
+                    .build()
+                    .on_click(on_export),
+            )
+            .build(),
+            spacer().into(),
+            label("Measures RMS rod jitter and bit-error rate (BER) across temperatures")
+                .caption()
+                .secondary()
+                .build(),
+        ])
+        .align(AlignItems::Center)
+        .gap(Space::Sm)
+        .build()
+    });
+
+    let content = if data.thermal_points.is_empty() {
+        vstack([label(
+            "Run a thermal sweep to measure Brownian rod jitter and detent bit-error rate (100–2400 K).",
+        )
+        .caption()
+        .secondary()
+        .build()])
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .build()
+        .with_style(|s| {
+            s.flex_grow(1.0)
+                .background(tc.surface)
+                .border(1.0, tc.border)
+                .corner_radius(Radius::Sm)
+        })
+        .fill_width()
+    } else {
+        let max_rms = data
+            .thermal_points
+            .iter()
+            .map(|p| p.rms_jitter_stroke)
+            .fold(0.05_f64, f64::max);
+        let mut rows = Vec::with_capacity(data.thermal_points.len() + 2);
+        rows.push(
+            hstack([
+                label("Temperature")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.min_width(88.0).flex_shrink(0.0)),
+                label("RMS Thermal Jitter")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.flex_grow(1.0)),
+                label("RMS Stroke")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.min_width(92.0).flex_shrink(0.0)),
+                label("Max Jitter")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.min_width(88.0).flex_shrink(0.0)),
+                label("Bit-Error Rate")
+                    .caption()
+                    .secondary()
+                    .build()
+                    .with_style(|s| s.min_width(96.0).flex_shrink(0.0)),
+            ])
+            .align(AlignItems::Center)
+            .gap(Space::Sm)
+            .build(),
+        );
+        rows.push(divider().build());
+
+        for pt in &data.thermal_points {
+            let frac = (pt.rms_jitter_stroke / max_rms).clamp(0.03, 1.0) as f32;
+            let bar_col = if pt.error_rate > 0.01 {
+                tc.error
+            } else if pt.rms_jitter_stroke > 0.08 {
+                tc.warning
+            } else {
+                tc.success
+            };
+            let ber_col = if pt.error_rate > 0.0 {
+                error_ink
+            } else {
+                success_ink
+            };
+            let track = View::new()
+                .with_style(|s| {
+                    s.flex_grow(1.0)
+                        .min_width(60.0)
+                        .height(10.0)
+                        .background(tc.border.with_alpha(0.45))
+                        .corner_radius(Radius::Full)
+                        .overflow(Overflow::Hidden)
+                })
+                .child(View::new().with_style(|s| {
+                    s.width_percent(frac * 100.0)
+                        .height(10.0)
+                        .background(bar_col)
+                        .corner_radius(Radius::Full)
+                }));
+
+            rows.push(
+                hstack([
+                    label(format!("{:>6.0} K", pt.temp_k))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .with_style(|s| s.min_width(88.0).flex_shrink(0.0)),
+                    track,
+                    label(format!("{:.4}", pt.rms_jitter_stroke))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build()
+                        .with_style(|s| s.min_width(92.0).flex_shrink(0.0)),
+                    label(format!("{:.4}", pt.max_jitter_stroke))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.min_width(88.0).flex_shrink(0.0)),
+                    label(format!("{:.2}%", pt.error_rate * 100.0))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .color(ber_col)
+                        .build()
+                        .with_style(|s| s.min_width(96.0).flex_shrink(0.0)),
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Sm)
+                .build(),
+            );
+        }
+
+        vstack(rows)
+            .gap(Space::Xs)
+            .padding(Space::Sm)
+            .build()
+            .with_style(|s| {
+                s.flex_grow(1.0)
+                    .background(tc.surface)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .overflow(Overflow::Hidden)
+            })
+            .fill_width()
+    };
+
+    vstack([top, content])
+        .gap(Space::Sm)
+        .padding(Space::Md)
+        .build()
+        .fill_width()
+        .fill_height()
 }
