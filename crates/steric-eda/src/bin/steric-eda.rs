@@ -6,8 +6,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, PebbleSchedule, RevSramOptions,
-    SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
+    DrcSeverity, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules, PebbleSchedule,
+    RevSramOptions, SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
     assemble_pendulum, audit_ascii_stl_mesh, bennett_compile_netlist,
     build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist, build_counter_2bit_netlist,
     build_cuccaro_adder_rev, build_fredkin_rev, build_full_adder_netlist,
@@ -15,7 +15,7 @@ use steric_eda::{
     build_rev_alu16_rev, build_rev_risc16_rev, compute_layout_stats, export_printable_assembly_stl,
     export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, lower_rev_netlist,
     parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
-    place_and_route_sequential_with_pdk, run_full_drc, run_reversible_drc,
+    place_and_route_sequential_with_pdk, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
     synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4, synthesize_streaming_rev_risc16,
 };
@@ -76,6 +76,9 @@ fn main() {
                 if let Some(m) = args.get(i) {
                     material = match m.as_str() {
                         "polymer" | "polymer-mm" => MaterialPreset::PolymerMm,
+                        "mems" | "mems-um" | "silicon-mems" | "pdk2" => {
+                            MaterialPreset::SiliconMemsUm
+                        }
                         _ => MaterialPreset::DiamondNm,
                     };
                 }
@@ -83,10 +86,14 @@ fn main() {
             "--pdk" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
-                    pdk = match p.as_str() {
-                        "pdk1" | "p1" | "rotary" => SequentialPdk::Pdk1Rotary,
-                        _ => SequentialPdk::Pdk0Linear,
-                    };
+                    match p.as_str() {
+                        "pdk1" | "p1" | "rotary" => pdk = SequentialPdk::Pdk1Rotary,
+                        "pdk2" | "p2" | "mems" => {
+                            pdk = SequentialPdk::Pdk0Linear;
+                            material = MaterialPreset::SiliconMemsUm;
+                        }
+                        _ => pdk = SequentialPdk::Pdk0Linear,
+                    }
                 }
             }
             "--period" => {
@@ -150,7 +157,7 @@ fn main() {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16]\n\
-                     \x20                 [--top MODULE] [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
+                     \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
@@ -487,6 +494,22 @@ fn main() {
         (spec, drc, seq_summary)
     };
 
+    let drc = if material == MaterialPreset::SiliconMemsUm {
+        let mut combined = drc;
+        let mems_extra = run_pdk2_mems_drc(&spec, Pdk2MemsRules::soi_2um());
+        for issue in mems_extra {
+            if !combined
+                .iter()
+                .any(|existing| existing.rule == issue.rule && existing.message == issue.message)
+            {
+                combined.push(issue);
+            }
+        }
+        combined
+    } else {
+        drc
+    };
+
     let stats = compute_layout_stats(&spec);
 
     let errors = drc
@@ -526,6 +549,16 @@ fn main() {
                 stats.total_mass_kg * 1e21
             );
         }
+        MaterialPreset::SiliconMemsUm => {
+            println!(
+                "Footprint:  {:.1} x {:.1} x {:.1} um ({:.1} um^3) | Mass: {:.2} pg",
+                stats.bbox_stroke[0] as f64 * spec.scale.length_m * 1e6,
+                stats.bbox_stroke[1] as f64 * spec.scale.length_m * 1e6,
+                stats.bbox_stroke[2] as f64 * spec.scale.length_m * 1e6,
+                stats.volume_m3 * 1e18,
+                stats.total_mass_kg * 1e15
+            );
+        }
         MaterialPreset::PolymerMm => {
             println!(
                 "Footprint:  {:.1} x {:.1} x {:.1} mm ({:.2} cm^3) | Mass: {:.2} g",
@@ -561,7 +594,7 @@ fn main() {
     if let Some(path) = out_stl {
         let mm = stl_scale_mm.unwrap_or(match material {
             MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
-            MaterialPreset::DiamondNm => 4.0,
+            MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm => 4.0,
         });
         let stl = export_printable_assembly_stl(
             &spec,
@@ -604,7 +637,7 @@ fn main() {
     if let Some(dir) = out_plates_dir {
         let mm = stl_scale_mm.unwrap_or(match material {
             MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
-            MaterialPreset::DiamondNm => 4.0,
+            MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm => 4.0,
         });
         if let Err(err) = fs::create_dir_all(&dir) {
             eprintln!("Failed to create {}: {err}", dir.display());

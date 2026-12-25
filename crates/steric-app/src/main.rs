@@ -289,12 +289,21 @@ impl WorkbenchCircuit {
                     })
             }
             Self::CuccaroAdder4 => {
-                synthesize_cuccaro_adder_4bit(material, 2400.0, SequentialPdk::Pdk0Linear)
+                let period = 2400.0;
+                synthesize_cuccaro_adder_4bit(material, period, SequentialPdk::Pdk0Linear)
                     .map(|mut l| {
                         l.set_input_in_spec("a0", true);
                         l.set_input_in_spec("a2", true);
                         l.set_input_in_spec("b0", true);
                         l.set_input_in_spec("b1", true);
+                        if material == MaterialPreset::SiliconMemsUm {
+                            let scale = l.spec.scale;
+                            l.spec.clock = l.spec.clock.with_drive_mode(
+                                ClockDriveMode::resonant_flywheel_reduced(
+                                    scale, 1.0e8, 500.0, period, 200.0,
+                                ),
+                            );
+                        }
                         l.spec
                     })
                     .unwrap_or_else(|_| {
@@ -436,6 +445,85 @@ struct WorkbenchState {
     thermal_points: Vec<ThermalPoint>,
 }
 
+fn material_from_scale(scale: steric_sim::UnitScale) -> MaterialPreset {
+    if scale.length_m < 1.0e-7 {
+        MaterialPreset::DiamondNm
+    } else if scale.length_m < 1.0e-4 {
+        MaterialPreset::SiliconMemsUm
+    } else {
+        MaterialPreset::PolymerMm
+    }
+}
+
+const fn material_to_select_index(material: MaterialPreset) -> usize {
+    match material {
+        MaterialPreset::DiamondNm => 0,
+        MaterialPreset::SiliconMemsUm => 1,
+        MaterialPreset::PolymerMm => 2,
+    }
+}
+
+const fn material_from_select_index(idx: usize) -> MaterialPreset {
+    match idx {
+        1 => MaterialPreset::SiliconMemsUm,
+        2 => MaterialPreset::PolymerMm,
+        _ => MaterialPreset::DiamondNm,
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+fn parse_web_tour_key(key: &str) -> Option<(WorkbenchCircuit, MaterialPreset, Option<usize>)> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "pendulum" => Some((
+            WorkbenchCircuit::ReversibleRisc4,
+            MaterialPreset::DiamondNm,
+            Some(5), // Pendulum ASM tab
+        )),
+        "streaming" | "computer" | "sram" => Some((
+            WorkbenchCircuit::StreamingComputerSram,
+            MaterialPreset::DiamondNm,
+            Some(4), // Flywheel Scope tab
+        )),
+        "mems" | "pdk2" => Some((
+            WorkbenchCircuit::CuccaroAdder4,
+            MaterialPreset::SiliconMemsUm,
+            Some(4), // Flywheel Scope tab
+        )),
+        "gpu100k" | "fabric" | "100k" => Some((
+            WorkbenchCircuit::GpuFabric100k,
+            MaterialPreset::DiamondNm,
+            Some(4), // Flywheel Scope tab
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read_web_url_tour() -> Option<(WorkbenchCircuit, MaterialPreset, Option<usize>)> {
+    let search = web_sys::window()?.location().search().ok()?;
+    for pair in search.trim_start_matches('?').split('&') {
+        if let Some(val) = pair.strip_prefix("tour=") {
+            if let Some(parsed) = parse_web_tour_key(val) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(target_arch = "wasm32")]
+fn take_web_pending_tour() -> Option<(WorkbenchCircuit, MaterialPreset, Option<usize>)> {
+    let window = web_sys::window()?;
+    let key_js = wasm_bindgen::JsValue::from_str("__steric_pending_tour");
+    let val = js_sys::Reflect::get(&window, &key_js).ok()?;
+    let key = val.as_string()?;
+    if key.is_empty() {
+        return None;
+    }
+    let _ = js_sys::Reflect::set(&window, &key_js, &wasm_bindgen::JsValue::NULL);
+    parse_web_tour_key(&key)
+}
+
 impl WorkbenchState {
     #[cfg(not(target_arch = "wasm32"))]
     fn new(initial_json: Option<PathBuf>) -> Result<Self, steric_sim::SimError> {
@@ -450,11 +538,7 @@ impl WorkbenchState {
                 .and_then(|raw| CircuitSpec::from_json(&raw).map_err(|e| e.to_string()))
             {
                 Ok(loaded) => {
-                    material = if loaded.scale.length_m < 1.0e-6 {
-                        MaterialPreset::DiamondNm
-                    } else {
-                        MaterialPreset::PolymerMm
-                    };
+                    material = material_from_scale(loaded.scale);
                     let title = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -485,9 +569,12 @@ impl WorkbenchState {
 
     #[cfg(target_arch = "wasm32")]
     fn new_web() -> Result<Self, steric_sim::SimError> {
-        // Showcase the 2-Tier 3D Mirror Pendulum Reversible CPU on initial browser load.
-        let preset = WorkbenchCircuit::ReversibleRisc4;
-        let material = MaterialPreset::DiamondNm;
+        // Showcase the requested ?tour=<key> preset or default to the 2-Tier 3D Mirror Pendulum CPU.
+        let (preset, material, _) = read_web_url_tour().unwrap_or((
+            WorkbenchCircuit::ReversibleRisc4,
+            MaterialPreset::DiamondNm,
+            None,
+        ));
         let spec = preset.build_spec(material);
         Self::from_initial_parts(preset, material, spec, None, None)
     }
@@ -642,11 +729,7 @@ impl WorkbenchState {
 
     fn load_custom_spec(&mut self, spec: CircuitSpec, label: String) {
         self.pendulum = None;
-        self.material = if spec.scale.length_m < 1.0e-6 {
-            MaterialPreset::DiamondNm
-        } else {
-            MaterialPreset::PolymerMm
-        };
+        self.material = material_from_scale(spec.scale);
         self.custom_circuit_label = Some(label);
         self.custom_circuit_spec = Some(spec.clone());
         self.load_spec_into_world(spec, true, false);
@@ -654,11 +737,7 @@ impl WorkbenchState {
 
     fn load_pendulum_session(&mut self, session: PendulumSession, label: String) {
         let spec = session.layout.spec.clone();
-        self.material = if spec.scale.length_m < 1.0e-6 {
-            MaterialPreset::DiamondNm
-        } else {
-            MaterialPreset::PolymerMm
-        };
+        self.material = material_from_scale(spec.scale);
         self.custom_circuit_label = Some(label);
         self.custom_circuit_spec = Some(spec.clone());
         self.load_spec_into_world(spec, true, false);
@@ -1226,7 +1305,7 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
         let s = st.world.spec().clone();
         let mm = match st.material {
             MaterialPreset::PolymerMm => (s.scale.length_m * 1000.0) as f32,
-            MaterialPreset::DiamondNm => 4.0,
+            MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm => 4.0,
         };
         let base = s.name.replace(' ', "_");
         let fname = format!("{base}.stl");
@@ -1346,7 +1425,7 @@ fn main() {
             return;
         }
     };
-    let initial_mat_idx = usize::from(initial.material == MaterialPreset::PolymerMm);
+    let initial_mat_idx = material_to_select_index(initial.material);
     let initial_circuit_idx = if initial.custom_circuit_spec.is_some() {
         None
     } else {
@@ -1447,6 +1526,8 @@ fn main() {
             let st_slot = Rc::clone(&state);
             let id_sig = foreign_id.clone();
             let hud_sig = ui.hud_tick.clone();
+            #[cfg(target_arch = "wasm32")]
+            let ui_setup = ui.clone();
             move |ctx| {
                 let device = ctx.device_arc();
                 let queue = ctx.queue_arc();
@@ -1460,7 +1541,34 @@ fn main() {
                 if let Ok(id) = ctx.register_foreign_texture(view) {
                     id_sig.set(Some(id));
                     let st_render = Rc::clone(&st_slot);
+                    #[cfg(target_arch = "wasm32")]
+                    let ui_tour = ui_setup.clone();
                     ctx.on_pre_render(move |_device, _queue| {
+                        #[cfg(target_arch = "wasm32")]
+                        if let Some((tour_preset, tour_mat, tour_tab)) = take_web_pending_tour() {
+                            let preset_idx = {
+                                let mut st = st_render.borrow_mut();
+                                st.pendulum = None;
+                                st.custom_circuit_label = None;
+                                st.custom_circuit_spec = None;
+                                st.preset = tour_preset;
+                                st.material = tour_mat;
+                                st.playing = true;
+                                st.reload_circuit(true, false);
+                                st.preset_index()
+                            };
+                            ui_tour.playing_sig.set(true);
+                            ui_tour.circuit_select.set(Some(preset_idx));
+                            ui_tour
+                                .material_select
+                                .set(Some(material_to_select_index(tour_mat)));
+                            ui_tour.scrub_frac.set(1.0);
+                            if let Some(tab) = tour_tab {
+                                ui_tour.drawer_tab.set(tab);
+                                ui_tour.drawer_open.set(true);
+                            }
+                            ui_tour.bump_circuit();
+                        }
                         let (cmd, should_sync_hud) = {
                             let mut st = st_render.borrow_mut();
                             let cmd = st.tick_and_render();
@@ -1757,15 +1865,11 @@ fn build_top_toolbar(
         ToolbarItem::Separator,
         ToolbarItem::select(
             "Scale",
-            ["Diamond (nm)", "Polymer (mm)"],
+            ["Diamond (nm)", "Silicon MEMS (µm)", "Polymer (mm)"],
             &ui.material_select,
         )
         .on_change(clone!([state, ui], move |idx| {
-            let target_mat = if idx == 1 {
-                MaterialPreset::PolymerMm
-            } else {
-                MaterialPreset::DiamondNm
-            };
+            let target_mat = material_from_select_index(idx);
             {
                 let mut st = state.borrow_mut();
                 if st.material != target_mat {
@@ -1867,6 +1971,7 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         let st = state.borrow();
         let sub = match st.material {
             MaterialPreset::DiamondNm => "Diamondoid nanoscale · 300 K",
+            MaterialPreset::SiliconMemsUm => "Silicon MEMS (µm) · SOI flexures",
             MaterialPreset::PolymerMm => "3D-printed PLA · macro scale",
         };
         (st.circuit_title(), sub.to_owned())
@@ -3052,10 +3157,11 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                     format!("{diss_kt:.1} kT")
                 }
             }
-            MaterialPreset::PolymerMm => format_energy_si(diss_si),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => format_energy_si(diss_si),
         };
         let temp_str = match st.material {
             MaterialPreset::DiamondNm => format!("{:.0} K", st.world.regime().temperature_k()),
+            MaterialPreset::SiliconMemsUm => "SOI MEMS".to_owned(),
             MaterialPreset::PolymerMm => "PLA macro".to_owned(),
         };
         let contacts = scrub.map_or_else(
@@ -3244,7 +3350,9 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 };
                 (kt_str, Some(format_energy_si(diss_si)))
             }
-            MaterialPreset::PolymerMm => (format_energy_si(diss_si), None),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => {
+                (format_energy_si(diss_si), None)
+            }
         };
         let res_val = energy.first_law_residual();
         let res_str = format!("{res_val:+.2e}");
@@ -3791,6 +3899,7 @@ fn build_drawer_analysis_body(
         );
         let active_time_str = match st.material {
             MaterialPreset::DiamondNm => format!("{:.2} ps", scale.time_to_si(t_now) * 1e12),
+            MaterialPreset::SiliconMemsUm => format!("{:.2} µs", scale.time_to_si(t_now) * 1e6),
             MaterialPreset::PolymerMm => format!("{:.2} ms", scale.time_to_si(t_now) * 1e3),
         };
 
@@ -4115,6 +4224,12 @@ fn format_footprint_parts(spec: &CircuitSpec, material: MaterialPreset) -> (Stri
             stats.bbox_stroke[1] as f64 * scale.length_m * 1e9,
             stats.bbox_stroke[2] as f64 * scale.length_m * 1e9,
         ),
+        MaterialPreset::SiliconMemsUm => format!(
+            "{:.1} × {:.1} × {:.1} µm",
+            stats.bbox_stroke[0] as f64 * scale.length_m * 1e6,
+            stats.bbox_stroke[1] as f64 * scale.length_m * 1e6,
+            stats.bbox_stroke[2] as f64 * scale.length_m * 1e6,
+        ),
         MaterialPreset::PolymerMm => format!(
             "{:.0} × {:.0} × {:.1} mm",
             stats.bbox_stroke[0] as f64 * scale.length_m * 1e3,
@@ -4366,5 +4481,63 @@ mod tests {
         assert_eq!(format_rod_role(RodRole::Logic), "Logic Rod");
         assert_eq!(format_thousands(1604), "1,604");
         assert_eq!(format_thousands(42), "42");
+    }
+
+    #[test]
+    fn p3d_silicon_mems_preset_and_web_tour_mapping_verify_cleanly() {
+        // Verify all 4 Guided Tour stops map to valid presets, materials, and drawer tabs.
+        assert_eq!(
+            parse_web_tour_key("pendulum"),
+            Some((
+                WorkbenchCircuit::ReversibleRisc4,
+                MaterialPreset::DiamondNm,
+                Some(5)
+            ))
+        );
+        assert_eq!(
+            parse_web_tour_key("streaming"),
+            Some((
+                WorkbenchCircuit::StreamingComputerSram,
+                MaterialPreset::DiamondNm,
+                Some(4)
+            ))
+        );
+        assert_eq!(
+            parse_web_tour_key("mems"),
+            Some((
+                WorkbenchCircuit::CuccaroAdder4,
+                MaterialPreset::SiliconMemsUm,
+                Some(4)
+            ))
+        );
+        assert_eq!(
+            parse_web_tour_key("gpu100k"),
+            Some((
+                WorkbenchCircuit::GpuFabric100k,
+                MaterialPreset::DiamondNm,
+                Some(4)
+            ))
+        );
+
+        // Verify Silicon MEMS Cuccaro 4-bit adder builds cleanly with resonant comb drive & um formatting.
+        let spec = WorkbenchCircuit::CuccaroAdder4.build_spec(MaterialPreset::SiliconMemsUm);
+        assert!(
+            spec.guides.is_empty(),
+            "MEMS preset must omit sliding guides"
+        );
+        assert!(matches!(
+            spec.clock.drive_mode,
+            ClockDriveMode::ResonantFlywheel { .. }
+        ));
+        let (dims, _dofs) = format_footprint_parts(&spec, MaterialPreset::SiliconMemsUm);
+        assert!(dims.ends_with("µm"), "expected µm footprint, got {dims}");
+        assert_eq!(
+            material_from_select_index(material_to_select_index(MaterialPreset::SiliconMemsUm)),
+            MaterialPreset::SiliconMemsUm
+        );
+        assert_eq!(
+            material_from_scale(spec.scale),
+            MaterialPreset::SiliconMemsUm
+        );
     }
 }

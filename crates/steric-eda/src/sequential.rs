@@ -655,6 +655,14 @@ pub fn place_and_route_sequential_with_pdk(
             // Single-bond covalent rotary joints eliminate sliding-sleeve friction.
             drag_kgps: 0.30 * scale.damping_kgps(),
         },
+        (_, MaterialPreset::SiliconMemsUm) => Regime::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 0.30 * scale.damping_kgps(),
+            flexure_stiffness_npm: 0.12,
+            flexure_rest_stroke: 0.5,
+            flexure_beam_width_um: 0.25,
+            flexure_beam_length_um: 28.0,
+        },
         (SequentialPdk::Pdk0Linear, MaterialPreset::PolymerMm) => rules.material.regime(),
         (SequentialPdk::Pdk1Rotary, MaterialPreset::PolymerMm) => Regime::Macro {
             static_mu: 0.12,
@@ -667,7 +675,7 @@ pub fn place_and_route_sequential_with_pdk(
     let k0 = scale.stiffness_npm();
     let detent_barrier_j = match rules.material {
         MaterialPreset::DiamondNm => 45.0 * BOLTZMANN_J_PER_K * 300.0,
-        MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
+        MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
     };
 
     // PDK-1 parallel-crank (4-bar) rotary kinematics: exact 1.0-stroke chord with 0.083-stroke camber
@@ -1099,30 +1107,32 @@ pub fn place_and_route_sequential_with_pdk(
             });
         }
 
-        match (pdk, rod.motion) {
-            (SequentialPdk::Pdk1Rotary, MotionKind::ParallelCrank { pivots, .. }) => {
-                // Zero sliding sleeves: emit compact anchor carrier pads beneath each rotary pivot.
-                let pad_z = if is_x { -0.56_f32 } else { layer_z + 0.56_f32 };
-                for pv in pivots {
-                    guides.push(GuideSpec {
-                        center: [pv[0], pv[1], pad_z],
-                        size: [0.64, 0.64, 0.10],
-                    });
+        if rules.material != MaterialPreset::SiliconMemsUm {
+            match (pdk, rod.motion) {
+                (SequentialPdk::Pdk1Rotary, MotionKind::ParallelCrank { pivots, .. }) => {
+                    // Zero sliding sleeves: emit compact anchor carrier pads beneath each rotary pivot.
+                    let pad_z = if is_x { -0.56_f32 } else { layer_z + 0.56_f32 };
+                    for pv in pivots {
+                        guides.push(GuideSpec {
+                            center: [pv[0], pv[1], pad_z],
+                            size: [0.64, 0.64, 0.10],
+                        });
+                    }
                 }
-            }
-            _ => {
-                let guide = if is_x {
-                    GuideSpec {
-                        center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
-                        size: [length + 1.0, 0.56, 0.14],
-                    }
-                } else {
-                    GuideSpec {
-                        center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
-                        size: [0.56, length + 1.0, 0.14],
-                    }
-                };
-                guides.push(guide);
+                _ => {
+                    let guide = if is_x {
+                        GuideSpec {
+                            center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
+                            size: [length + 1.0, 0.56, 0.14],
+                        }
+                    } else {
+                        GuideSpec {
+                            center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
+                            size: [0.56, length + 1.0, 0.14],
+                        }
+                    };
+                    guides.push(guide);
+                }
             }
         }
 

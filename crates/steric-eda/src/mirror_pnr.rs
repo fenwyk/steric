@@ -178,9 +178,9 @@ pub fn place_and_route_mirror(
     let k0 = scale.stiffness_npm();
     let pdk = options.pdk;
 
-    // Pure diamondoid phonon drag (zero elevated catch damping) for true adiabatic sub-kT recovery.
+    // Pure diamondoid phonon drag or SOI MEMS vacuum squeeze-film damping for adiabatic recovery.
     let regime = match (pdk, rules.material) {
-        (_, MaterialPreset::DiamondNm) => rules.material.regime(),
+        (_, MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm) => rules.material.regime(),
         (SequentialPdk::Pdk0Linear, MaterialPreset::PolymerMm) => rules.material.regime(),
         (SequentialPdk::Pdk1Rotary, MaterialPreset::PolymerMm) => Regime::Macro {
             static_mu: 0.12,
@@ -194,7 +194,7 @@ pub fn place_and_route_mirror(
     let detent_j = if options.use_modulated_detents {
         match rules.material {
             MaterialPreset::DiamondNm => 30.0 * BOLTZMANN_J_PER_K * 300.0,
-            MaterialPreset::PolymerMm => 0.10 * scale.energy_j(),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.10 * scale.energy_j(),
         }
     } else {
         0.0
@@ -599,41 +599,43 @@ pub fn place_and_route_mirror(
             });
         }
 
-        match (pdk, rod.motion) {
-            (SequentialPdk::Pdk1Rotary, MotionKind::ParallelCrank { pivots, .. }) => {
-                let pad_z = if is_x {
-                    tier_base_z - 0.54
-                } else {
-                    tier_base_z + layer_z + 0.54
-                };
-                for pv in pivots {
-                    guides.push(GuideSpec {
-                        center: [pv[0], pv[1], pad_z],
-                        size: [0.60, 0.60, 0.10],
-                    });
+        if rules.material != MaterialPreset::SiliconMemsUm {
+            match (pdk, rod.motion) {
+                (SequentialPdk::Pdk1Rotary, MotionKind::ParallelCrank { pivots, .. }) => {
+                    let pad_z = if is_x {
+                        tier_base_z - 0.54
+                    } else {
+                        tier_base_z + layer_z + 0.54
+                    };
+                    for pv in pivots {
+                        guides.push(GuideSpec {
+                            center: [pv[0], pv[1], pad_z],
+                            size: [0.60, 0.60, 0.10],
+                        });
+                    }
                 }
-            }
-            _ => {
-                let guide = if is_x {
-                    GuideSpec {
-                        center: [
-                            0.5 * (body_min + body_max) + 0.5,
-                            x_rod_y[i],
-                            tier_base_z - 0.28,
-                        ],
-                        size: [length + 1.0, 0.52, 0.12],
-                    }
-                } else {
-                    GuideSpec {
-                        center: [
-                            y_rod_x[i],
-                            0.5 * (body_min + body_max) + 0.5,
-                            tier_base_z + layer_z + 0.28,
-                        ],
-                        size: [0.52, length + 1.0, 0.12],
-                    }
-                };
-                guides.push(guide);
+                _ => {
+                    let guide = if is_x {
+                        GuideSpec {
+                            center: [
+                                0.5 * (body_min + body_max) + 0.5,
+                                x_rod_y[i],
+                                tier_base_z - 0.28,
+                            ],
+                            size: [length + 1.0, 0.52, 0.12],
+                        }
+                    } else {
+                        GuideSpec {
+                            center: [
+                                y_rod_x[i],
+                                0.5 * (body_min + body_max) + 0.5,
+                                tier_base_z + layer_z + 0.28,
+                            ],
+                            size: [0.52, length + 1.0, 0.12],
+                        }
+                    };
+                    guides.push(guide);
+                }
             }
         }
 

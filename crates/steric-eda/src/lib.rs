@@ -18,7 +18,7 @@ pub mod verilog;
 
 pub use drc::{
     DrcIssue, DrcSeverity, DualRailBalanceReport, LayoutStats, audit_dual_rail_balance,
-    compute_layout_stats, run_full_drc, run_reversible_drc,
+    compute_layout_stats, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
 };
 pub use export::{
     StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh, export_ascii_stl,
@@ -38,7 +38,7 @@ pub use netlist::{
     NetlistError, StericCellKind, StericNode, build_full_adder_netlist, lower_and_balance,
     parse_yosys_json,
 };
-pub use pdk::Pdk0Rules;
+pub use pdk::{Pdk0Rules, Pdk2MemsRules};
 pub use pendulum_asm::{
     MAX_PENDULUM_PROGRAM_LEN, PENDULUM_TEMPLATES, PendulumAsmError, PendulumCoreControl,
     PendulumProgram, PendulumTemplate, assemble_pendulum, build_pendulum_program_core_rev,
@@ -78,10 +78,13 @@ pub use verilog::{
 
 use steric_sim::{CircuitSpec, MaterialPreset};
 
-/// Convenience entry point keeping M1 callers working while running the full `PDK-0` DRC suite.
+/// Convenience entry point keeping M1 callers working while running the full `PDK-0` / `PDK-2` DRC suite.
 #[must_use]
 pub fn run_basic_drc(spec: &CircuitSpec) -> Vec<DrcIssue> {
-    let preset = if spec.scale.length_m < 1.0e-6 {
+    if spec.scale.length_m >= 1.0e-7 && spec.scale.length_m < 1.0e-4 {
+        return run_pdk2_mems_drc(spec, Pdk2MemsRules::soi_2um());
+    }
+    let preset = if spec.scale.length_m < 1.0e-7 {
         MaterialPreset::DiamondNm
     } else {
         MaterialPreset::PolymerMm
@@ -1282,5 +1285,151 @@ mod tests {
                 .any(|i| i.severity == DrcSeverity::Error && i.rule == "unbalanced-ancilla"),
             "expected static 'unbalanced-ancilla' DRC error on orphaned ancilla"
         );
+    }
+
+    /// Phase 3 P3-D Gate: `PDK-2` monolithic SOI silicon MEMS flexure (`~2 um` stroke, MHz comb-drive
+    /// resonant clock) reversible adder & shift register pass `Pdk2MemsRules` DRC cleanly (`0` errors,
+    /// `0` warnings) and simulate with exact First-Law energy closure (`< 1e-3`), while negative
+    /// tests verify sliding-guide, rotary-pin, and flexure-geometry violations are rejected.
+    #[test]
+    fn p3d_gate_pdk2_silicon_mems_adder_and_shift_register_pass_drc_and_mhz_resonant_first_law() {
+        use steric_sim::pdk0::build_shift_register_4bit;
+        use steric_sim::{Axis, ClockDriveMode, GuideSpec, MotionKind, Regime};
+
+        let mems_rules = Pdk2MemsRules::soi_2um();
+
+        // 1. PDK-2 Silicon MEMS 4-bit shift register: 0 DRC errors/warnings + bit circulation + First-Law.
+        let sr_init = [true, false, true, true];
+        let sr_period = 200.0; // 200 us cycle (5 kHz shift / MHz carrier ticks)
+        let sr_spec =
+            build_shift_register_4bit(MaterialPreset::SiliconMemsUm, sr_init, sr_period, 0.0);
+        let sr_drc = run_pdk2_mems_drc(&sr_spec, mems_rules);
+        assert!(
+            sr_drc.is_empty(),
+            "PDK-2 MEMS shift register failed DRC: {sr_drc:#?}"
+        );
+        let mut sr_world = SimWorld::new(sr_spec, 2026).unwrap();
+        sr_world.set_trace_recording(0, 1);
+        let sr_steps = (sr_period / sr_world.dt_reduced()).round() as u64;
+        let sr_off = (0.37 * sr_period / sr_world.dt_reduced()).round() as u64;
+        sr_world.step_n(sr_off + sr_steps);
+        for cell in 0..4 {
+            let expected = sr_init[(cell + 3) % 4];
+            let snap = sr_world.rod_snapshot(cell * 4).unwrap();
+            assert_eq!(
+                snap.logic_level,
+                Some(expected),
+                "PDK-2 MEMS shift register cell {cell} mismatch: q={:.3}",
+                snap.q
+            );
+        }
+        let sr_e = sr_world.energy();
+        let sr_rel = sr_e.first_law_residual().abs() / sr_e.initial_mechanical.abs().max(1.0);
+        assert!(
+            sr_rel < 1.0e-3,
+            "PDK-2 MEMS shift register First-Law residual {sr_rel:.3e}"
+        );
+
+        // 2. PDK-2 Silicon MEMS 1-bit Cuccaro Reversible Adder under coupled MHz-band resonant comb drive!
+        let cuccaro_rev = build_cuccaro_adder_rev(1);
+        let cuccaro_graph = lower_rev_netlist(&cuccaro_rev).unwrap();
+        let adder_period = 1_200.0;
+        let mut adder = place_and_route_mirror(
+            &cuccaro_graph,
+            mems_rules.base,
+            MirrorPnrOptions::retractile_pdk0(adder_period),
+        );
+        let scale = adder.spec.scale;
+        adder.spec.clock =
+            adder
+                .spec
+                .clock
+                .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                    scale,
+                    1.0e8,
+                    500.0,
+                    adder_period,
+                    200.0,
+                ));
+
+        let adder_mems_drc = run_pdk2_mems_drc(&adder.spec, mems_rules);
+        let adder_rev_drc = run_reversible_drc(&adder.spec, mems_rules.base, &adder.audit);
+        assert!(
+            adder_mems_drc.is_empty(),
+            "PDK-2 MEMS Cuccaro adder failed PDK-2 DRC: {adder_mems_drc:#?}"
+        );
+        assert!(
+            adder_rev_drc.is_empty(),
+            "PDK-2 MEMS Cuccaro adder failed reversible DRC: {adder_rev_drc:#?}"
+        );
+
+        // Drive A=1, B=1 -> Sum=0 (b0), Cout=1 (cout) with clean ancilla uncompute & First-Law closure!
+        assert!(adder.set_input_in_spec("a0", true));
+        assert!(adder.set_input_in_spec("b0", true));
+        let mut adder_world = SimWorld::new(adder.spec.clone(), 42).unwrap();
+        adder_world.set_trace_recording(0, 1);
+        let half_steps = (0.50 * adder_period / adder_world.dt_reduced()).round() as u64;
+        adder_world.step_n(half_steps);
+
+        assert_eq!(adder.read_output(&adder_world, "b0"), Some(false));
+        assert_eq!(adder.read_output(&adder_world, "cout"), Some(true));
+        let mid_anc = adder.max_ancilla_pos_q(&adder_world);
+        assert!(
+            mid_anc < 0.05,
+            "PDK-2 MEMS Cuccaro ancilla did not uncompute (< 0.05): {mid_anc:.4}"
+        );
+
+        // Complete the full resonant cycle and verify First-Law energy closure + flexure potential!
+        adder_world.step_n(half_steps);
+        let end_q = adder.max_non_input_q(&adder_world);
+        assert!(
+            end_q < 0.05,
+            "PDK-2 MEMS Cuccaro rods did not retract (< 0.05): {end_q:.4}"
+        );
+        let ae = adder_world.energy();
+        assert!(
+            ae.u_axial > 0.0,
+            "expected elastic flexure energy in u_axial"
+        );
+        let a_rel = ae.first_law_residual().abs() / ae.initial_mechanical.abs().max(1.0);
+        assert!(
+            a_rel < 1.0e-3,
+            "PDK-2 MEMS Cuccaro First-Law residual {a_rel:.3e}"
+        );
+
+        // 3. Negative PDK-2 DRC checks: sliding guide, rotary pin, and undersized/stubby flexure.
+        let mut bad_spec = adder.spec;
+        bad_spec.guides.push(GuideSpec {
+            center: [0.0, 0.0, -0.3],
+            size: [2.0, 0.5, 0.1],
+        });
+        bad_spec.rods[0].motion = MotionKind::Rotary {
+            pivot: [0.0, 0.0, 0.0],
+            axis: Axis::Z,
+            angle_start_rad: 0.0,
+            angle_sweep_rad: 0.5,
+        };
+        bad_spec.regime = Regime::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 2.0e-9,
+            flexure_stiffness_npm: 0.12,
+            flexure_rest_stroke: 0.5,
+            flexure_beam_width_um: 0.10,
+            flexure_beam_length_um: 1.0,
+        };
+        let bad_drc = run_pdk2_mems_drc(&bad_spec, mems_rules);
+        for expected_rule in [
+            "mems-sliding-guide-forbidden",
+            "mems-rotary-pin-forbidden",
+            "mems-flexure-width",
+            "mems-flexure-aspect-ratio",
+        ] {
+            assert!(
+                bad_drc
+                    .iter()
+                    .any(|i| i.severity == DrcSeverity::Error && i.rule == expected_rule),
+                "expected PDK-2 DRC rule '{expected_rule}' in {bad_drc:#?}"
+            );
+        }
     }
 }

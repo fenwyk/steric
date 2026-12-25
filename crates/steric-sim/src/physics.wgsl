@@ -36,8 +36,8 @@ struct SimParams {
     fw_kp: f32,
     fw_target_omega: f32,
     fw_torque_limit: f32,
-    _pad0: f32,
-    _pad1: f32,
+    flexure_k_red: f32,
+    flexure_rest_q: f32,
 }
 
 // GPU-resident dynamic world, flywheel, and First-Law energy telemetry (104->112 bytes).
@@ -600,8 +600,23 @@ fn step_baoab_part2(
             }
         }
 
+        // 1b. Monolithic silicon MEMS folded-beam compliant flexure suspension spring.
+        if sim_p.flexure_k_red > 0.0 {
+            let n_seg = f32(max(rod_meta[p.rod_idx].seg_count, 1u));
+            let k_flex_seg = sim_p.flexure_k_red / n_seg;
+            let df = qi - sim_p.flexure_rest_q;
+            u_axial += 0.5 * k_flex_seg * df * df;
+            f_total -= k_flex_seg * df;
+        }
+
         // 2. Travel hard stops.
-        if qi < p.travel_min {
+        if sim_p.flexure_k_red > 0.0 {
+        let n_seg = f32(max(rod_meta[p.rod_idx].seg_count, 1u));
+        let k_flex_seg = sim_p.flexure_k_red / n_seg;
+        f_total -= k_flex_seg * (qi - sim_p.flexure_rest_q);
+    }
+
+    if qi < p.travel_min {
             let pen = p.travel_min - qi;
             u_stop += 0.5 * p.stop_k * pen * pen;
             f_total += p.stop_k * pen;
@@ -872,6 +887,12 @@ fn step_baoab_part2_fast(@builtin(global_invocation_id) gid: vec3<u32>) {
         if eff_detent > 0.0 && qi >= -0.15 && qi <= 1.15 {
             f_total += -32.0 * eff_detent * qi * (1.0 - qi) * (1.0 - 2.0 * qi);
         }
+    }
+
+    if sim_p.flexure_k_red > 0.0 {
+        let n_seg = f32(max(rod_meta[p.rod_idx].seg_count, 1u));
+        let k_flex_seg = sim_p.flexure_k_red / n_seg;
+        f_total -= k_flex_seg * (qi - sim_p.flexure_rest_q);
     }
 
     if qi < p.travel_min {

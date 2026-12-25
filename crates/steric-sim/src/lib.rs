@@ -39,7 +39,7 @@ pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
     Regime, RodRole, RodSpec,
 };
-pub use pdk0::{MaterialPreset, PresetCircuit, build_preset_circuit};
+pub use pdk0::{MaterialPreset, PresetCircuit, SILICON_MEMS_PROVENANCE, build_preset_circuit};
 pub use pdk1::build_merkle_rotary_shift_register;
 pub use reversible::{
     LANDAUER_LIMIT_KT, build_bennett_reversible_counter_step, build_reversible_fredkin_gate,

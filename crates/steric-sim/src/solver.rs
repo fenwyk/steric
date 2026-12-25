@@ -638,7 +638,16 @@ impl SimWorld {
         let n = self.seg_mass.len();
         self.seg_ou_c.resize(n, 1.0);
         self.seg_ou_sigma.resize(n, 0.0);
-        if let Regime::Nanoscale { temp_k, drag_kgps } = self.regime {
+        let ou_params = match self.regime {
+            Regime::Nanoscale { temp_k, drag_kgps } => Some((temp_k, drag_kgps)),
+            Regime::MemsFlexure {
+                temp_k,
+                squeeze_drag_kgps,
+                ..
+            } => Some((temp_k, squeeze_drag_kgps)),
+            Regime::Macro { .. } => None,
+        };
+        if let Some((temp_k, drag_kgps)) = ou_params {
             let drag_red = self.scale.damping_to_reduced(drag_kgps).max(0.0);
             let kt_red = if temp_k > 0.0 {
                 self.scale.kt_reduced(temp_k)
@@ -1124,7 +1133,12 @@ impl SimWorld {
         let mut total_dq = 0.0;
 
         match self.regime {
-            Regime::Nanoscale { temp_k, drag_kgps } => {
+            Regime::Nanoscale { temp_k, drag_kgps }
+            | Regime::MemsFlexure {
+                temp_k,
+                squeeze_drag_kgps: drag_kgps,
+                ..
+            } => {
                 if drag_kgps <= 0.0 {
                     if record_telemetry {
                         self.seg_diss_step.fill(0.0);
@@ -1419,10 +1433,29 @@ impl SimWorld {
         let mut u_steric = 0.0;
         let mut tau_load = 0.0;
 
-        // 1. Per-rod axial springs, bistable/modulated detents, and travel stops.
+        let (flexure_k_red, flexure_rest_q) = match self.regime {
+            Regime::MemsFlexure {
+                flexure_stiffness_npm,
+                flexure_rest_stroke,
+                ..
+            } => (
+                self.scale
+                    .stiffness_to_reduced(flexure_stiffness_npm)
+                    .max(0.0),
+                flexure_rest_stroke,
+            ),
+            _ => (0.0, 0.5),
+        };
+
+        // 1. Per-rod axial springs, monolithic MEMS flexure springs, bistable/modulated detents, and travel stops.
         for r in &self.rods {
             let start = r.seg_start;
             let count = r.seg_count;
+            let k_flex_seg = if flexure_k_red > 0.0 {
+                flexure_k_red / (count as f64)
+            } else {
+                0.0
+            };
             let (eff_detent, det_dtheta) = if r.detent_barrier_seg > 0.0 {
                 match r.detent_gate_phase {
                     Some(gate_phase) => {
@@ -1458,6 +1491,13 @@ impl SimWorld {
                         let f_det = -32.0 * eff_detent * qi * one_minus * (1.0 - 2.0 * qi);
                         self.f_cons[idx] += f_det;
                     }
+                }
+
+                // Monolithic silicon MEMS folded-beam compliant flexure suspension spring.
+                if k_flex_seg > 0.0 {
+                    let df = qi - flexure_rest_q;
+                    u_axial += 0.5 * k_flex_seg * df * df;
+                    self.f_cons[idx] -= k_flex_seg * df;
                 }
 
                 // Travel hard stops.

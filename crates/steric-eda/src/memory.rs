@@ -849,7 +849,7 @@ pub fn synthesize_rev_sram(
     let detent_j = if options.use_modulated_detents {
         match options.material {
             MaterialPreset::DiamondNm => 30.0 * BOLTZMANN_J_PER_K * 300.0,
-            MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
         }
     } else {
         0.0
@@ -956,10 +956,12 @@ pub fn synthesize_rev_sram(
                     Axis::Y => [origin[0], origin[1] + 0.5 * rod_len + 0.5, g_z],
                     Axis::Z => [origin[0], origin[1], origin[2] + 0.5 * rod_len],
                 };
-                guides.push(GuideSpec {
-                    center: g_center,
-                    size: g_size,
-                });
+                if options.material != MaterialPreset::SiliconMemsUm {
+                    guides.push(GuideSpec {
+                        center: g_center,
+                        size: g_size,
+                    });
+                }
 
                 drives.push(ClockDriveSpec {
                     rod: id,

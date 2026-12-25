@@ -110,6 +110,9 @@ pub fn run_thermal_sweep(
 ) -> Result<Vec<ThermalPoint>, SimError> {
     let drag_kgps = match base_spec.regime {
         Regime::Nanoscale { drag_kgps, .. } => drag_kgps.max(base_spec.scale.damping_kgps() * 0.01),
+        Regime::MemsFlexure {
+            squeeze_drag_kgps, ..
+        } => squeeze_drag_kgps.max(base_spec.scale.damping_kgps() * 1.0e-4),
         Regime::Macro { .. } => base_spec.scale.damping_kgps() * 0.05,
     };
 

@@ -490,7 +490,7 @@ pub fn build_reversible_pipelined_ring(
     let detent_j = if use_modulated_detents {
         match material {
             MaterialPreset::DiamondNm => 30.0 * BOLTZMANN_J_PER_K * 300.0,
-            MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
         }
     } else {
         0.0

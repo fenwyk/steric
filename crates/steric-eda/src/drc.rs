@@ -10,10 +10,10 @@
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use steric_sim::{Axis, CircuitSpec, ClockTopology, MotionKind, RodRole};
+use steric_sim::{Axis, CircuitSpec, ClockTopology, MotionKind, Regime, RodRole};
 
 use crate::mirror_pnr::RevCircuitAudit;
-use crate::pdk::Pdk0Rules;
+use crate::pdk::{Pdk0Rules, Pdk2MemsRules};
 
 /// Per-phase dual-rail load symmetry audit report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -436,6 +436,116 @@ pub fn run_full_drc(spec: &CircuitSpec, rules: Pdk0Rules) -> Vec<DrcIssue> {
                     ),
                 });
             }
+        }
+    }
+
+    issues
+}
+
+/// Runs the `PDK-2` monolithic SOI silicon MEMS flexure DRC suite:
+/// - All base 3D swept-AABB clearances tightened to the physical DRIE `min_etch_release_clearance_um`
+/// - Enforces [`Regime::MemsFlexure`] (zero sliding Coulomb friction)
+/// - Enforces lithographic flexure beam width and aspect ratio (`L_b / w`) bounds
+/// - Rejects sliding-contact guide sleeves (`forbid_sliding_guides`) and loose rotary pin joints
+///   (`forbid_rotary_pins`)
+/// - Warns when any monolithic shuttle exceeds `max_shuttle_length_um` (release stiction / bow risk)
+#[must_use]
+pub fn run_pdk2_mems_drc(spec: &CircuitSpec, rules: Pdk2MemsRules) -> Vec<DrcIssue> {
+    let mut base_rules = rules.base;
+    let l0_um = (spec.scale.length_m * 1.0e6) as f32;
+    if l0_um > 1.0e-6 {
+        let etch_stroke = rules.min_etch_release_clearance_um / l0_um;
+        base_rules.min_body_clearance = base_rules.min_body_clearance.max(etch_stroke);
+    }
+
+    let mut issues = run_full_drc(spec, base_rules);
+
+    // 1. Require monolithic compliant flexure physics (no sliding Coulomb friction).
+    match spec.regime {
+        Regime::MemsFlexure {
+            flexure_stiffness_npm,
+            flexure_beam_width_um,
+            flexure_beam_length_um,
+            ..
+        } => {
+            if flexure_stiffness_npm <= 0.0 || !flexure_stiffness_npm.is_finite() {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "mems-flexure-stiffness".to_owned(),
+                    message: format!(
+                        "PDK-2 flexure stiffness must be finite and > 0 N/m (got {flexure_stiffness_npm})"
+                    ),
+                });
+            }
+            if (flexure_beam_width_um as f32) < rules.min_flexure_beam_width_um {
+                issues.push(DrcIssue {
+                    severity: DrcSeverity::Error,
+                    rule: "mems-flexure-width".to_owned(),
+                    message: format!(
+                        "flexure beam width {:.3} um is below minimum lithographic feature {:.3} um",
+                        flexure_beam_width_um, rules.min_flexure_beam_width_um
+                    ),
+                });
+            }
+            if flexure_beam_width_um > 0.0 {
+                let ar = (flexure_beam_length_um / flexure_beam_width_um) as f32;
+                if ar < rules.min_flexure_aspect_ratio || ar > rules.max_flexure_aspect_ratio {
+                    issues.push(DrcIssue {
+                        severity: DrcSeverity::Error,
+                        rule: "mems-flexure-aspect-ratio".to_owned(),
+                        message: format!(
+                            "flexure aspect ratio L/w = {ar:.1} outside allowed [{:.1}, {:.1}]",
+                            rules.min_flexure_aspect_ratio, rules.max_flexure_aspect_ratio
+                        ),
+                    });
+                }
+            }
+        }
+        other => {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "mems-regime-required".to_owned(),
+                message: format!(
+                    "PDK-2 silicon MEMS requires Regime::MemsFlexure (zero sliding friction), found {other:?}"
+                ),
+            });
+        }
+    }
+
+    // 2. Enforce zero sliding-contact guide sleeves.
+    if rules.forbid_sliding_guides && !spec.guides.is_empty() {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Error,
+            rule: "mems-sliding-guide-forbidden".to_owned(),
+            message: format!(
+                "PDK-2 monolithic flexures forbid sliding guide channels (found {} guides)",
+                spec.guides.len()
+            ),
+        });
+    }
+
+    // 3. Enforce monolithic planar linear flexures (forbid loose 3D rotary/crank pins) & shuttle span.
+    for (idx, rod) in spec.rods.iter().enumerate() {
+        if rules.forbid_rotary_pins && !matches!(rod.motion, MotionKind::Linear(_)) {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Error,
+                rule: "mems-rotary-pin-forbidden".to_owned(),
+                message: format!(
+                    "rod #{idx} ('{}') uses {:?}; PDK-2 monolithic SOI DRIE requires Linear flexure suspension",
+                    rod.name, rod.motion
+                ),
+            });
+        }
+        let len_um = rod.length * l0_um;
+        if len_um > rules.max_shuttle_length_um {
+            issues.push(DrcIssue {
+                severity: DrcSeverity::Warning,
+                rule: "mems-shuttle-stiction-length".to_owned(),
+                message: format!(
+                    "shuttle '{}' length {:.1} um exceeds {:.1} um release-stiction limit",
+                    rod.name, len_um, rules.max_shuttle_length_um
+                ),
+            });
         }
     }
 

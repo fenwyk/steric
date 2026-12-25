@@ -14,11 +14,16 @@ use crate::model::{
 };
 use crate::units::{BOLTZMANN_J_PER_K, UnitScale};
 
+/// Provenance summary for the `PDK-2` monolithic SOI silicon MEMS flexure regime.
+pub const SILICON_MEMS_PROVENANCE: &str = "SOI <110> silicon DRIE folded-beam flexure (E=169 GPa, 2.0 um stroke, 1 pg shuttle, w=0.25 um, L=28 um, k_flex=0.12 N/m, 10 Pa squeeze-film Q=500, zero sliding friction)";
+
 /// Built-in material / scale presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MaterialPreset {
     /// Nanoscale diamondoid rod logic at 300 K (`L0 = 0.4 nm`, `T0 = 1 ps`).
     DiamondNm,
+    /// Monolithic SOI silicon MEMS flexure logic (`L0 = 2.0 um`, `T0 = 1 us`, MHz comb-drive).
+    SiliconMemsUm,
     /// Macro 3D-printed PLA rod logic (`L0 = 3.0 mm`, `T0 = 1 ms`) with dry Coulomb friction.
     PolymerMm,
 }
@@ -29,6 +34,7 @@ impl MaterialPreset {
     pub const fn label(self) -> &'static str {
         match self {
             Self::DiamondNm => "Diamond (nm, 300 K)",
+            Self::SiliconMemsUm => "Silicon MEMS (µm, SOI)",
             Self::PolymerMm => "Polymer (mm, PLA)",
         }
     }
@@ -38,6 +44,7 @@ impl MaterialPreset {
     pub const fn unit_scale(self) -> UnitScale {
         match self {
             Self::DiamondNm => UnitScale::diamond_nm(),
+            Self::SiliconMemsUm => UnitScale::silicon_mems_um(),
             Self::PolymerMm => UnitScale::polymer_mm(),
         }
     }
@@ -47,6 +54,7 @@ impl MaterialPreset {
     pub const fn regime(self) -> Regime {
         match self {
             Self::DiamondNm => Regime::diamond_300k(),
+            Self::SiliconMemsUm => Regime::silicon_mems(),
             Self::PolymerMm => Regime::polymer_pla(),
         }
     }
@@ -56,6 +64,7 @@ impl MaterialPreset {
     pub const fn steric_stiffness_npm(self) -> f64 {
         match self {
             Self::DiamondNm => crate::calibrate::DIAMOND_100_AIREBO_STIFFNESS_NPM,
+            Self::SiliconMemsUm => 60.0,
             Self::PolymerMm => 3_500.0,
         }
     }
@@ -65,6 +74,7 @@ impl MaterialPreset {
     pub const fn calibration_provenance(self) -> &'static str {
         match self {
             Self::DiamondNm => crate::calibrate::DIAMOND_100_AIREBO_PROVENANCE,
+            Self::SiliconMemsUm => SILICON_MEMS_PROVENANCE,
             Self::PolymerMm => crate::calibrate::POLYMER_PLA_PROVENANCE,
         }
     }
@@ -213,16 +223,20 @@ pub fn build_adiabatic_inverter(
         pressure_angle_rad: 0.0,
     }];
 
-    let guides = vec![
-        GuideSpec {
-            center: [-0.4, 0.0, -0.30],
-            size: [4.2, 0.68, 0.16],
-        },
-        GuideSpec {
-            center: [0.0, 0.0, 0.82],
-            size: [0.68, 4.4, 0.16],
-        },
-    ];
+    let guides = if material == MaterialPreset::SiliconMemsUm {
+        Vec::new()
+    } else {
+        vec![
+            GuideSpec {
+                center: [-0.4, 0.0, -0.30],
+                size: [4.2, 0.68, 0.16],
+            },
+            GuideSpec {
+                center: [0.0, 0.0, 0.82],
+                size: [0.68, 4.4, 0.16],
+            },
+        ]
+    };
 
     CircuitSpec {
         name: "Adiabatic Inverter".to_owned(),
@@ -389,20 +403,24 @@ pub fn build_nor_gate(
         },
     ];
 
-    let guides = vec![
-        GuideSpec {
-            center: [-0.5, -1.2, -0.30],
-            size: [4.4, 0.64, 0.16],
-        },
-        GuideSpec {
-            center: [-0.5, 1.2, -0.30],
-            size: [4.4, 0.64, 0.16],
-        },
-        GuideSpec {
-            center: [0.0, 0.1, 0.82],
-            size: [0.68, 6.2, 0.16],
-        },
-    ];
+    let guides = if material == MaterialPreset::SiliconMemsUm {
+        Vec::new()
+    } else {
+        vec![
+            GuideSpec {
+                center: [-0.5, -1.2, -0.30],
+                size: [4.4, 0.64, 0.16],
+            },
+            GuideSpec {
+                center: [-0.5, 1.2, -0.30],
+                size: [4.4, 0.64, 0.16],
+            },
+            GuideSpec {
+                center: [0.0, 0.1, 0.82],
+                size: [0.68, 6.2, 0.16],
+            },
+        ]
+    };
 
     CircuitSpec {
         name: "2-Input Clocked NOR".to_owned(),
@@ -441,15 +459,23 @@ pub fn build_shift_register_4bit(
             temp_k: 300.0,
             drag_kgps: 0.35 * scale.damping_kgps(),
         },
+        MaterialPreset::SiliconMemsUm => Regime::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 0.30 * scale.damping_kgps(),
+            flexure_stiffness_npm: 0.12,
+            flexure_rest_stroke: 0.5,
+            flexure_beam_width_um: 0.25,
+            flexure_beam_length_um: 28.0,
+        },
         MaterialPreset::PolymerMm => material.regime(),
     };
     let k0 = scale.stiffness_npm();
 
     // Bistable detent barrier: ~45 kT in diamond-nm (exp(-45) thermal stability) and 0.15 E0
-    // in polymer-mm, easily overcome by push/reset combs and cleanly caught by sleeve damping.
+    // in silicon-mems / polymer-mm, easily overcome by push/reset combs and cleanly caught by damping.
     let detent_barrier_j = match material {
         MaterialPreset::DiamondNm => 45.0 * BOLTZMANN_J_PER_K * 300.0,
-        MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
+        MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
     };
 
     // 16 distinct vertices of a 2-fold symmetric rectilinear loop (pitch S = 3.0 stroke units).
@@ -560,10 +586,12 @@ pub fn build_shift_register_4bit(
                 local_offset: [lock_off, 0.0, knob_dz],
                 size: [0.44, 0.44, 0.42],
             });
-            guides.push(GuideSpec {
-                center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
-                size: [length + 1.0, 0.58, 0.14],
-            });
+            if material != MaterialPreset::SiliconMemsUm {
+                guides.push(GuideSpec {
+                    center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
+                    size: [length + 1.0, 0.58, 0.14],
+                });
+            }
         } else {
             knobs.push(KnobSpec {
                 rod: k,
@@ -575,10 +603,12 @@ pub fn build_shift_register_4bit(
                 local_offset: [0.0, lock_off, knob_dz],
                 size: [0.44, 0.44, 0.42],
             });
-            guides.push(GuideSpec {
-                center: [perp, 0.5 * (body_min + body_max) + 0.5, 0.82],
-                size: [0.58, length + 1.0, 0.14],
-            });
+            if material != MaterialPreset::SiliconMemsUm {
+                guides.push(GuideSpec {
+                    center: [perp, 0.5 * (body_min + body_max) + 0.5, 0.82],
+                    size: [0.58, length + 1.0, 0.14],
+                });
+            }
         }
 
         // Push comb and reset comb on segment 0 (or middle segment if multi-segment).
@@ -802,7 +832,11 @@ mod tests {
     fn shift_register_circulates_four_bits_in_both_regimes() {
         let init = [true, false, true, true];
 
-        for preset in [MaterialPreset::DiamondNm, MaterialPreset::PolymerMm] {
+        for preset in [
+            MaterialPreset::DiamondNm,
+            MaterialPreset::SiliconMemsUm,
+            MaterialPreset::PolymerMm,
+        ] {
             let period = 200.0;
             let spec = build_shift_register_4bit(preset, init, period, 0.0);
             let mut world = SimWorld::new(spec, 2026).unwrap();
@@ -864,6 +898,47 @@ mod tests {
             out.q < 0.30,
             "expected high static friction to jam/stall out_y, but it reached q={:.3}",
             out.q
+        );
+    }
+
+    /// Verifies `MaterialPreset::SiliconMemsUm` conservative folded-beam flexure energy closure
+    /// and MHz-band resonant comb-drive flywheel operation (`L0 = 2.0 um`, `M0 = 1 pg`, `T0 = 1 us`).
+    #[test]
+    fn mems_flexure_regime_preserves_first_law_under_mhz_resonant_drive() {
+        use crate::clock::ClockDriveMode;
+
+        let scale = MaterialPreset::SiliconMemsUm.unit_scale();
+        assert!((scale.length_m - 2.0e-6).abs() < 1.0e-15);
+        assert!((scale.stiffness_npm() - 1.0).abs() < 1.0e-12);
+        assert!((scale.energy_j() - 4.0e-12).abs() < 1.0e-24);
+
+        let period = 10.0; // 10 us = 100 kHz resonant comb-drive clock (sub-MHz/MHz MEMS band)
+        let mut spec = build_adiabatic_inverter(MaterialPreset::SiliconMemsUm, false, period);
+        assert!(
+            spec.guides.is_empty(),
+            "MEMS flexure circuits must emit zero sliding-contact guides"
+        );
+        spec.clock = spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                scale, 1.0e6, 500.0, period, 100.0,
+            ));
+
+        let mut world = SimWorld::new(spec, 42).unwrap();
+        world.set_trace_recording(0, 1);
+        let steps_per_cycle = (period / world.dt_reduced()).round() as u64;
+        world.step_n(steps_per_cycle * 2);
+
+        let e = world.energy();
+        assert!(
+            e.u_axial > 0.0,
+            "expected nonzero elastic flexure potential in u_axial, got {}",
+            e.u_axial
+        );
+        let rel_res = e.first_law_residual().abs() / e.initial_mechanical.abs().max(1.0);
+        assert!(
+            rel_res < 1.0e-3,
+            "SiliconMemsUm resonant First-Law residual too large: {rel_res:.3e}"
         );
     }
 }

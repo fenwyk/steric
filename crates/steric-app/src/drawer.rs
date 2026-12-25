@@ -732,7 +732,9 @@ fn build_adiabatic_tab(data: &DrawerData, on_run: Box<dyn Fn()>, on_export: Box<
                     pt.dissipation_kt_300k,
                     format_energy_si(pt.dissipation_j)
                 ),
-                MaterialPreset::PolymerMm => format_energy_si(pt.dissipation_j),
+                MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => {
+                    format_energy_si(pt.dissipation_j)
+                }
             };
             let track = View::new()
                 .with_style(|s| {

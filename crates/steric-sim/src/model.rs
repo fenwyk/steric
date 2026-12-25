@@ -139,6 +139,23 @@ pub enum Regime {
         /// Characteristic velocity scale for smooth tanh friction regularization (`m/s`).
         v_reg_mps: f64,
     },
+    /// Monolithic SOI silicon MEMS flexure regime (`~1-2 um` stroke, MHz comb-drive resonant clocks):
+    /// compliant folded-beam elastic flexure suspension + hermetic vacuum/air squeeze-film damping
+    /// + Langevin thermal bath, with strictly zero sliding-contact Coulomb friction.
+    MemsFlexure {
+        /// Package temperature in kelvin (e.g. `300.0`). Set to `0.0` for noiseless deterministic runs.
+        temp_k: f64,
+        /// Viscous squeeze-film damping per shuttle in SI `kg/s` (e.g. `2.0e-9 kg/s` at ~10 Pa, `Q ~ 500`).
+        squeeze_drag_kgps: f64,
+        /// Conservative folded-beam silicon flexure spring stiffness per shuttle in SI `N/m`.
+        flexure_stiffness_npm: f64,
+        /// Neutral undeflected flexure rest position in stroke units (`0.5` = symmetric midpoint).
+        flexure_rest_stroke: f64,
+        /// Nominal lithography flexure beam width in micrometers (`PDK-2` DRC reference).
+        flexure_beam_width_um: f64,
+        /// Nominal flexure beam segment length in micrometers (`PDK-2` DRC reference).
+        flexure_beam_length_um: f64,
+    },
 }
 
 impl Regime {
@@ -173,11 +190,26 @@ impl Regime {
         }
     }
 
-    /// Reference temperature in kelvin (`300.0` for macro display if needed, exact for nanoscale).
+    /// Default `PDK-2` monolithic `<110>` SOI silicon MEMS flexure regime (`300 K`, ~10 Pa vacuum
+    /// squeeze-film `Q ~ 500`, `1.0 um` thick folded-beam flexure `w = 0.25 um`, `L_b = 28.0 um`,
+    /// `k_flex = 0.12 N/m`, zero sliding-contact friction).
+    #[must_use]
+    pub const fn silicon_mems() -> Self {
+        Self::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 2.0e-9,
+            flexure_stiffness_npm: 0.12,
+            flexure_rest_stroke: 0.5,
+            flexure_beam_width_um: 0.25,
+            flexure_beam_length_um: 28.0,
+        }
+    }
+
+    /// Reference temperature in kelvin (`300.0` for macro display if needed, exact for nanoscale/MEMS).
     #[must_use]
     pub const fn temperature_k(self) -> f64 {
         match self {
-            Self::Nanoscale { temp_k, .. } => temp_k,
+            Self::Nanoscale { temp_k, .. } | Self::MemsFlexure { temp_k, .. } => temp_k,
             Self::Macro { .. } => 300.0,
         }
     }

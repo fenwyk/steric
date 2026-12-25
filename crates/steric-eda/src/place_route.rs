@@ -226,19 +226,21 @@ pub fn place_and_route(
             });
         }
 
-        // Static cutaway guide rail under X-rods or above Y-rods.
-        let guide = if is_x {
-            GuideSpec {
-                center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
-                size: [length + 1.0, 0.56, 0.14],
-            }
-        } else {
-            GuideSpec {
-                center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
-                size: [0.56, length + 1.0, 0.14],
-            }
-        };
-        guides.push(guide);
+        // Static cutaway guide rail under X-rods or above Y-rods (omitted for PDK-2 MEMS flexures).
+        if rules.material != steric_sim::MaterialPreset::SiliconMemsUm {
+            let guide = if is_x {
+                GuideSpec {
+                    center: [0.5 * (body_min + body_max) + 0.5, perp, -0.30],
+                    size: [length + 1.0, 0.56, 0.14],
+                }
+            } else {
+                GuideSpec {
+                    center: [perp, 0.5 * (body_min + body_max) + 0.5, layer_z + 0.30],
+                    size: [0.56, length + 1.0, 0.14],
+                }
+            };
+            guides.push(guide);
+        }
 
         // Clock or constant-input drive on center segment.
         let drive_seg = segs / 2;

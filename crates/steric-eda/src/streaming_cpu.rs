@@ -349,7 +349,7 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
     let detent_j = if options.use_modulated_detents {
         match options.material {
             MaterialPreset::DiamondNm => 30.0 * BOLTZMANN_J_PER_K * 300.0,
-            MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
+            MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.12 * scale.energy_j(),
         }
     } else {
         0.0
@@ -807,23 +807,25 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
                 });
             }
 
-            let guide_z = if is_x {
-                rod.origin[2] - 0.28
-            } else {
-                rod.origin[2] + 0.28
-            };
-            let guide = if is_x {
-                GuideSpec {
-                    center: [0.5 * (body_min + body_max) + 0.5, rod.origin[1], guide_z],
-                    size: [length + 1.0, 0.52, 0.14],
-                }
-            } else {
-                GuideSpec {
-                    center: [rod.origin[0], 0.5 * (body_min + body_max) + 0.5, guide_z],
-                    size: [0.52, length + 1.0, 0.14],
-                }
-            };
-            guides.push(guide);
+            if options.material != MaterialPreset::SiliconMemsUm {
+                let guide_z = if is_x {
+                    rod.origin[2] - 0.28
+                } else {
+                    rod.origin[2] + 0.28
+                };
+                let guide = if is_x {
+                    GuideSpec {
+                        center: [0.5 * (body_min + body_max) + 0.5, rod.origin[1], guide_z],
+                        size: [length + 1.0, 0.52, 0.14],
+                    }
+                } else {
+                    GuideSpec {
+                        center: [rod.origin[0], 0.5 * (body_min + body_max) + 0.5, guide_z],
+                        size: [0.52, length + 1.0, 0.14],
+                    }
+                };
+                guides.push(guide);
+            }
 
             let seg_k = (0.35 * k0) / (segs as f64);
             for seg in 0..segs {

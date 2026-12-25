@@ -204,8 +204,8 @@ struct SimParams {
     fw_kp: f32,
     fw_target_omega: f32,
     fw_torque_limit: f32,
-    _pad0: f32,
-    _pad1: f32,
+    flexure_k_red: f32,
+    flexure_rest_q: f32,
 }
 
 #[repr(C)]
@@ -386,7 +386,7 @@ impl GpuSimWorld {
         let mut seg_params_vec: Vec<GpuSegParams> = Vec::new();
         let mut seg_start_per_rod: Vec<usize> = Vec::with_capacity(rod_count);
 
-        let (temp_enabled, drag_red, kt_red) = match spec.regime {
+        let (temp_enabled, drag_red, kt_red, flexure_k_red, flexure_rest_q) = match spec.regime {
             Regime::Nanoscale { temp_k, drag_kgps } => (
                 temp_k > 0.0,
                 scale.damping_to_reduced(drag_kgps).max(0.0),
@@ -395,6 +395,25 @@ impl GpuSimWorld {
                 } else {
                     0.0
                 },
+                0.0,
+                0.5,
+            ),
+            Regime::MemsFlexure {
+                temp_k,
+                squeeze_drag_kgps,
+                flexure_stiffness_npm,
+                flexure_rest_stroke,
+                ..
+            } => (
+                temp_k > 0.0,
+                scale.damping_to_reduced(squeeze_drag_kgps).max(0.0),
+                if temp_k > 0.0 {
+                    scale.kt_reduced(temp_k)
+                } else {
+                    0.0
+                },
+                scale.stiffness_to_reduced(flexure_stiffness_npm).max(0.0),
+                flexure_rest_stroke,
             ),
             Regime::Macro {
                 viscous_drag_kgps, ..
@@ -402,6 +421,8 @@ impl GpuSimWorld {
                 false,
                 scale.damping_to_reduced(viscous_drag_kgps).max(0.0),
                 0.0,
+                0.0,
+                0.5,
             ),
         };
 
@@ -683,8 +704,8 @@ impl GpuSimWorld {
             fw_kp: fw_kp as f32,
             fw_target_omega: fw_target_omega as f32,
             fw_torque_limit: fw_torque_limit as f32,
-            _pad0: 0.0,
-            _pad1: 0.0,
+            flexure_k_red: flexure_k_red as f32,
+            flexure_rest_q: flexure_rest_q as f32,
         };
 
         let init_e = cpu_init.energy();

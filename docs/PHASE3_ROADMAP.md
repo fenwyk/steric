@@ -1,6 +1,6 @@
 # `steric` — Phase 3 Roadmap (Programmable Mechanical Silicon)
 
-> **Status:** Active — **P3-A, P3-B & P3-C Complete**, ready for **P3-D** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
+> **Status:** ✅ **Phase 3 Complete (P3-A, P3-B, P3-C & P3-D Shipped)** (Follow-on to M1–M11, Reversible Milestones R1–R5, and Phase 2 P1–P4)  
 > **Baseline:** `steric` ships a LAMMPS AIREBO–calibrated reduced-order BAOAB + Coulomb engine (`steric-sim`) with coupled $Q = 10^6$ resonant flywheels, entropy-scrub checkpoints, and a `198.7 M rod-steps/s` WGSL zero-scatter CSR GPU compute backend (`100k+` rods); a full reversible mechanical EDA pipeline (`steric-eda`) spanning Verilog RTL, Yosys, RevLib `.real`, Pendulum ASM, autonomous 8-phase streaming `rev_risc4` (single & TMR), parameterized 2-Tier 3D Mirror mechanical SRAM (`rev_sram(words, bits)` up to 1 Kbit), and `rev_risc16_soc`; and a native + `wasm32` WebGPU 3D CAD workbench (`steric-app`) with animated 3D flywheels/camshafts and zero-copy GPU compute rendering.
 
 ---
@@ -83,7 +83,16 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 
 ---
 
-## P3-D — `PDK-2` Silicon MEMS Flexure Regime (`~1 μm`) & Polished Browser WebGPU Showcase
+## P3-D — `PDK-2` Silicon MEMS Flexure Regime (`~1 μm`) & Polished Browser WebGPU Showcase ✅ Complete
+
+**Shipped Results:**
+- **`PDK-2` Monolithic SOI Silicon MEMS Flexure Regime (`steric-sim`, `steric-eda`):**
+  - Added `UnitScale::silicon_mems_um()` (`L0 = 2.0 μm`, `M0 = 1.0 pg`, `T0 = 1.0 μs` → `F0 = 2.0 μN`, `E0 = 4.0 pJ`, `K0 = 1.0 N/m`), `Regime::MemsFlexure` / `Regime::silicon_mems()` (`<110>` SOI DRIE folded-beam flexure `w = 0.25 μm`, `L_b = 28 μm`, `k_flex = 0.12 N/m`, ~10 Pa vacuum squeeze-film `Q = 500`, zero sliding-contact friction), and `MaterialPreset::SiliconMemsUm` with full CPU BAOAB + WGSL GPU compute shader (`physics.wgsl`) parity.
+  - Added `Pdk2MemsRules::soi_2um()` and `run_pdk2_mems_drc` enforcing flexure beam width (`>= 0.25 μm`), aspect ratio (`15 <= L/w <= 120`), HF-vapor etch-release clearance (`>= 0.35 μm`), zero sliding-contact guides, zero loose rotary pin joints, and anti-stiction shuttle length caps (`<= 240 μm`), plus `--pdk pdk2` / `--material mems` CLI support (`127.4 × 46.7 × 4.9 μm`, `0` DRC errors, `0` warnings on `cuccaro1`).
+  - Verified `p3d_gate_pdk2_silicon_mems_adder_and_shift_register_pass_drc_and_mhz_resonant_first_law`: both the `PDK-2` Silicon MEMS 4-bit shift register and 1-bit Cuccaro reversible adder pass `Pdk2MemsRules` DRC (`0` errors, `0` warnings) and execute cleanly in the MHz-band resonant comb-drive regime with exact First-Law energy closure (`< 1e-3`).
+- **Polished Production WebGPU Showcase (`web/`, `steric-app`, `Cargo.toml`):**
+  - Added `[profile.wasm-release]` (`opt-level = "z"`, LTO, `wasm-opt -Oz`) compiling cleanly with zero warnings via `trunk build --release` to **`6.52 MB` (`2.86 MiB` gzipped)**.
+  - Added **Silicon MEMS (µm)** to `steric-app` (Scale selector, `µm`/`µs`/`SOI MEMS` telemetry, resonant comb-drive `CuccaroAdder4`), and upgraded `web/index.html` with a collapsible floating **Guided Tour** pill switcher (`Pendulum CPU` · `Streaming + SRAM` · `Silicon MEMS (µm)` · `100k GPU Fabric`) supporting live zero-reload tour switching + shareable `?tour=<key>` deep links.
 
 **Problem solved:** Bridges the six-order-of-magnitude gap between `0.4 nm` diamondoid and `3 mm` 3D-printed PLA with a lithographically manufacturable silicon MEMS flexure technology, and turns the `web/` WebGPU target into a polished public showcase.
 

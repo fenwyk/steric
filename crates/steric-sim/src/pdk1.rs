@@ -34,6 +34,14 @@ pub fn build_merkle_rotary_shift_register(
             temp_k: 300.0,
             drag_kgps: 0.30 * scale.damping_kgps(),
         },
+        MaterialPreset::SiliconMemsUm => Regime::MemsFlexure {
+            temp_k: 300.0,
+            squeeze_drag_kgps: 0.25 * scale.damping_kgps(),
+            flexure_stiffness_npm: 0.12,
+            flexure_rest_stroke: 0.5,
+            flexure_beam_width_um: 0.25,
+            flexure_beam_length_um: 28.0,
+        },
         MaterialPreset::PolymerMm => Regime::Macro {
             static_mu: 0.12,
             kinetic_mu: 0.08,
@@ -46,7 +54,7 @@ pub fn build_merkle_rotary_shift_register(
 
     let detent_barrier_j = match material {
         MaterialPreset::DiamondNm => 45.0 * BOLTZMANN_J_PER_K * 300.0,
-        MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
+        MaterialPreset::SiliconMemsUm | MaterialPreset::PolymerMm => 0.15 * scale.energy_j(),
     };
 
     const N: usize = 8;

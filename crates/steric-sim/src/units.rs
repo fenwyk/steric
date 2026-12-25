@@ -42,6 +42,19 @@ impl UnitScale {
         }
     }
 
+    /// Monolithic SOI silicon MEMS flexure preset (`L0 = 2.0 um`, `M0 = 1.0e-12 kg`, `T0 = 1.0 us`).
+    ///
+    /// Derived SI scales: `V0 = 2.0 m/s`, `F0 = 2.0 uN`, `E0 = 4.0 pJ`, `K0 = 1.0 N/m`,
+    /// `G0 = 1.0e-6 kg/s` (MHz electrostatic comb-drive resonant regime).
+    #[must_use]
+    pub const fn silicon_mems_um() -> Self {
+        Self {
+            length_m: 2.0e-6,
+            mass_kg: 1.0e-12,
+            time_s: 1.0e-6,
+        }
+    }
+
     /// Derived velocity unit `V0 = L0 / T0` in `m/s`.
     #[must_use]
     pub fn velocity_mps(self) -> f64 {
