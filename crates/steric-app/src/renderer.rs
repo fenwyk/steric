@@ -50,7 +50,9 @@ pub struct ViewSettings {
     pub selected_rod: Option<usize>,
     /// Guide rail opacity (`0.0` = hidden, `0.24` = subtle X-ray, `0.65` = solid-ish).
     pub guide_alpha: f32,
-    /// Normalized Z-slice upper bound `[0.0, 1.0]` across circuit Z extent.
+    /// Normalized Z-slice lower bound `[0.0, 0.95]` (enables Forward vs. Mirror tier isolation).
+    pub slice_z_min: f32,
+    /// Normalized Z-slice upper bound `[0.05, 1.0]` across circuit Z extent.
     pub slice_z: f32,
     /// Normalized X-slice upper bound `[0.0, 1.0]` across circuit X extent.
     pub slice_x: f32,
@@ -66,6 +68,7 @@ impl Default for ViewSettings {
             color_mode: ColorMode::Logic,
             selected_rod: Some(0),
             guide_alpha: 0.22,
+            slice_z_min: 0.0,
             slice_z: 1.0,
             slice_x: 1.0,
             slice_y: 1.0,
@@ -840,20 +843,30 @@ impl StericRenderer {
         let vp = self.camera.view_proj(aspect);
         let eye = self.camera.eye();
 
-        // Compute world clip bounds from normalized [0, 1] slice sliders (with padding so 1.0 never clips).
+        // Compute world clip bounds from normalized [0, 1] slice sliders (tight Z bounds when
+        // isolating 2-Tier 3D Mirror decks, generous padding when showing the full stack).
         let pad = Vec3::splat(1.5);
         let lo = self.bounds_min - pad;
         let hi = self.bounds_max + pad;
+        let z_min_f = settings.slice_z_min.clamp(0.0, 0.92);
+        let z_max_f = settings.slice_z.clamp((z_min_f + 0.06).min(1.0), 1.0);
+        let (clip_z_lo, clip_z_hi) = if z_min_f <= 0.001 && z_max_f >= 0.999 {
+            (lo.z, hi.z)
+        } else {
+            let z0 = self.bounds_min.z - 0.15;
+            let z1 = self.bounds_max.z + 0.15;
+            (z0 + (z1 - z0) * z_min_f, z0 + (z1 - z0) * z_max_f)
+        };
         let clip_max = Vec3::new(
             lo.x + (hi.x - lo.x) * settings.slice_x.clamp(0.05, 1.0),
             lo.y + (hi.y - lo.y) * settings.slice_y.clamp(0.05, 1.0),
-            lo.z + (hi.z - lo.z) * settings.slice_z.clamp(0.05, 1.0),
+            clip_z_hi,
         );
 
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
-            clip_min: [lo.x, lo.y, lo.z, 0.0],
+            clip_min: [lo.x, lo.y, clip_z_lo, 0.0],
             clip_max: [clip_max.x, clip_max.y, clip_max.z, 0.0],
             params: [
                 (settings.color_mode as u32) as f32,

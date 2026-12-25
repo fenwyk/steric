@@ -35,7 +35,32 @@ pub struct RibbonSample {
     pub is_playhead: bool,
 }
 
-/// Snapshot of state required to render the timeline & sweep tabs.
+/// Coupled resonant flywheel diagnostics shown in the Flywheel Scope drawer tab.
+#[derive(Debug, Clone, Default)]
+pub struct FlywheelData {
+    /// True when the active circuit uses `ClockDriveMode::ResonantFlywheel`.
+    pub active: bool,
+    /// Quality factor $Q$ of the flywheel bearing.
+    pub quality_factor: f64,
+    /// Instantaneous angular velocity $\dot\theta$ in reduced `rad / T0`.
+    pub current_omega: f64,
+    /// Target nominal angular velocity $\omega_{\text{target}}$ in reduced `rad / T0`.
+    pub target_omega: f64,
+    /// Peak-to-peak fractional angular velocity ripple (`0.005` = `0.5%`).
+    pub omega_ripple_frac: f64,
+    /// Fraction of injected elastic spring energy recycled back into the flywheel (`[0, 1]`).
+    pub energy_recycled_frac: f64,
+    /// Formatted flywheel rotational kinetic energy.
+    pub kinetic_str: String,
+    /// Formatted cumulative bearing $Q$-factor heat loss.
+    pub bearing_loss_str: String,
+    /// Formatted cumulative external replenishment work.
+    pub drive_work_str: String,
+    /// Downsampled $\dot\theta(t)$ trace samples (`<= 64` bars).
+    pub omega_trace: Vec<f32>,
+}
+
+/// Snapshot of state required to render the timeline, sweep, and flywheel tabs.
 #[derive(Debug, Clone)]
 pub struct DrawerData {
     /// Total frames currently stored in the trace ring buffer.
@@ -58,6 +83,8 @@ pub struct DrawerData {
     pub adiabatic_points: Vec<AdiabaticPoint>,
     /// Cached results from the last thermal stability sweep.
     pub thermal_points: Vec<ThermalPoint>,
+    /// Live resonant flywheel telemetry for the Flywheel Scope tab.
+    pub flywheel: FlywheelData,
 }
 
 /// Action callbacks wired from the workbench into the timeline & sweep tabs.
@@ -105,6 +132,7 @@ pub fn build_drawer_shell(
                     "Adiabatic Sweep",
                     "Thermal Stability",
                     "Verilog RTL",
+                    "Flywheel Scope",
                 ],
                 drawer_tab,
             )
@@ -147,7 +175,7 @@ pub fn build_drawer_mode_badge(is_scrubbing: bool) -> View {
     }
 }
 
-/// Builds the Timeline Scrubber, Adiabatic Sweep, or Thermal Stability tab body.
+/// Builds the Timeline Scrubber, Adiabatic Sweep, Thermal Stability, or Flywheel Scope tab body.
 pub fn build_analysis_tab(
     tab: usize,
     data: &DrawerData,
@@ -157,6 +185,7 @@ pub fn build_analysis_tab(
     match tab {
         1 => build_adiabatic_tab(data, actions.on_run_adiabatic, actions.on_export_adiabatic),
         2 => build_thermal_tab(data, actions.on_run_thermal, actions.on_export_thermal),
+        4 => build_flywheel_tab(&data.flywheel),
         _ => build_timeline_tab(
             data,
             scrub_frac,
@@ -165,6 +194,162 @@ pub fn build_analysis_tab(
             actions.on_return_live,
         ),
     }
+}
+
+fn build_flywheel_tab(fw: &FlywheelData) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    if !fw.active {
+        return vstack([
+            label("Resonant Flywheel Power-Clock Inactive")
+                .subheading()
+                .build(),
+            label(
+                "This circuit uses a kinematic clock schedule. Select Pendulum Reversible CPU or Reversible 4-Bit ALU from the toolbar to inspect live high-Q flywheel energy recycling and angular-velocity stability.",
+            )
+            .caption()
+            .secondary()
+            .build(),
+        ])
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .gap(Space::Sm)
+        .padding(Space::Lg)
+        .build()
+        .fill_width()
+        .fill_height();
+    }
+
+    let recycle_pct = fw.energy_recycled_frac * 100.0;
+    let ripple_pct = fw.omega_ripple_frac * 100.0;
+    let recycle_badge = if recycle_pct >= 98.0 {
+        badge(format!("{recycle_pct:.2}% Recycled"))
+            .variant(BadgeVariant::Success)
+            .build()
+    } else {
+        badge(format!("{recycle_pct:.1}% Recycled"))
+            .variant(BadgeVariant::Warning)
+            .build()
+    };
+    let ripple_badge = if ripple_pct < 0.5 {
+        badge(format!("±{ripple_pct:.3}% Ripple"))
+            .variant(BadgeVariant::Success)
+            .build()
+    } else {
+        badge(format!("±{ripple_pct:.2}% Ripple"))
+            .variant(BadgeVariant::Warning)
+            .build()
+    };
+
+    let stats_row = hstack([
+        recycle_badge,
+        ripple_badge,
+        badge(format!("Q = {:.0e}", fw.quality_factor))
+            .variant(BadgeVariant::Default)
+            .build(),
+        spacer().into(),
+        label(format!("Kinetic {}", fw.kinetic_str))
+            .caption()
+            .monospace()
+            .secondary()
+            .build(),
+        label(format!("Bearing loss {}", fw.bearing_loss_str))
+            .caption()
+            .monospace()
+            .secondary()
+            .build(),
+        label(format!("Drive work {}", fw.drive_work_str))
+            .caption()
+            .monospace()
+            .secondary()
+            .build(),
+    ])
+    .align(AlignItems::Center)
+    .gap(Space::Sm)
+    .build()
+    .fill_width();
+
+    let scope_plot = if fw.omega_trace.is_empty() {
+        hstack([label("Collecting flywheel angular-velocity trace…")
+            .caption()
+            .secondary()
+            .build()])
+        .align(AlignItems::Center)
+        .justify(JustifyContent::Center)
+        .build()
+    } else {
+        let target = fw.target_omega.max(1e-9) as f32;
+        let max_dev = fw
+            .omega_trace
+            .iter()
+            .map(|&w| (w - target).abs())
+            .fold(target * 0.002, f32::max);
+        let mut bars = Vec::with_capacity(fw.omega_trace.len());
+        for &w in &fw.omega_trace {
+            let norm = (0.5 + 0.42 * ((w - target) / max_dev)).clamp(0.08, 0.96);
+            let h = norm * 96.0;
+            let bar_col = if (w - target).abs() / target < 0.005 {
+                tc.primary
+            } else {
+                tc.warning
+            };
+            bars.push(View::new().with_style(|s| {
+                s.flex_grow(1.0)
+                    .min_width(3.0)
+                    .height(h)
+                    .background(bar_col)
+                    .corner_radius(Radius::Sm)
+            }));
+        }
+        hstack(bars)
+            .align(AlignItems::End)
+            .gap(Space::Xs)
+            .build()
+            .fill_width()
+    };
+
+    let scope_card = vstack([
+        hstack([
+            label("Flywheel Angular Velocity ω(t)")
+                .caption()
+                .secondary()
+                .build(),
+            spacer().into(),
+            label(format!(
+                "ω = {:.5} / target {:.5} rad/T₀",
+                fw.current_omega, fw.target_omega
+            ))
+            .caption()
+            .monospace()
+            .tabular_nums()
+            .secondary()
+            .build(),
+        ])
+        .align(AlignItems::Center)
+        .build()
+        .fill_width(),
+        scope_plot
+            .with_style(|s| {
+                s.height(104.0)
+                    .padding(Space::Xs)
+                    .background(tc.surface)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+                    .overflow(Overflow::Hidden)
+            })
+            .fill_width(),
+    ])
+    .gap(Space::Xs)
+    .build()
+    .fill_width();
+
+    vstack([stats_row, scope_card])
+        .gap(Space::Sm)
+        .padding(Space::Md)
+        .build()
+        .fill_width()
+        .fill_height()
 }
 
 fn build_timeline_tab(

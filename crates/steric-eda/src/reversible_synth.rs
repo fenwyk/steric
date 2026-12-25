@@ -1266,7 +1266,7 @@ pub fn lower_rev_netlist(rev: &RevNetlist) -> Result<RevStericGraph, RevSynthErr
         let p_id = add_node(
             &mut nodes,
             &mut fanout_count,
-            format!("{}_in_p", w.name),
+            format!("{}_p", w.name),
             Some(w_idx),
             true,
             MirrorTier::ForwardTier0,
@@ -1279,7 +1279,7 @@ pub fn lower_rev_netlist(rev: &RevNetlist) -> Result<RevStericGraph, RevSynthErr
         let n_id = add_node(
             &mut nodes,
             &mut fanout_count,
-            format!("{}_in_n", w.name),
+            format!("{}_n", w.name),
             Some(w_idx),
             false,
             MirrorTier::ForwardTier0,

@@ -38,16 +38,25 @@ Every synthesized layout is checked across full `[0, 1]` travel for:
 - `PDK-1` crank-arm vs. crank-arm and crank-arm vs. bar collisions across all `37.6°` sweeps
 - Fan-out force budget (`<= 6`), Euler slenderness, and pipelined reset-safety polarity rules
 
-## 5. Printable STL Export & Verilog Workflow
+## 5. Reversible Synthesis, 2-Tier 3D Mirror P&R & Bijective CPUs
+
+`steric-eda` includes two full reversible compilation frontends (`reversible_synth.rs`) feeding a shared 2-Tier 3D Mirror fabric (`mirror_pnr.rs`):
+
+- **Frontend A — Automated Bennett Compute–Copy–Uncompute (`bennett_compile_netlist`):** Compiles any combinational Yosys JSON or `Netlist` into a zero-garbage bijective `RevNetlist` under either `PebbleSchedule::Linear` or hierarchical `PebbleSchedule::LogSpace { checkpoints }`.
+- **Frontend B — Native Bijective Gate IR (`RevNetlist` + `.real` RevLib):** Explicit `RevGate { Cnot, Toffoli, Fredkin, Peres, PeresInv, Swap, Not }` IR lowering directly into uniform 2-phase dual-rail `BlockOnOne` macros (e.g., 1-ancilla Cuccaro ripple-carry adder, `rev_alu4`, and the 488-rod `PDK-1` Pendulum bijective `rev_risc4` RISC CPU supporting physical forward `DIR = +1` and reverse `DIR = -1` Fibonacci execution).
+- **2-Tier 3D Mirror Stack:** Tier 0 Forward Compute `F` sits on `z = 0.0 / 0.52` (`PDK-1` cranks at `-0.38 / +0.90`), vertical Z-coupler pins engage at `z = 1.06`, and Tier 1 Mirror Uncompute `F⁻¹` folds directly above on `z = 1.60 / 2.12` (`PDK-1` cranks at `+1.22 / +2.50`), verified by `run_reversible_drc` (4-layer swept-AABB + Z-coupler clearance + static uncompute balance check + dual-rail phase load symmetry audit) with **0 errors and 0 warnings**.
+
+## 6. Printable STL Export & Verilog Workflow
 
 ```bash
-# Built-in designs: full-adder | counter2 | acc4 | alu4 | risc4
+# Built-in designs: full-adder | counter2 | acc4 | alu4 | risc4 | cuccaro1 | cuccaro4 | rev_fredkin | rev_alu4 | rev_risc4
 cargo run --release -p steric-eda --bin steric-eda -- \
-  --builtin counter2 --pdk pdk1 --material polymer \
-  --circuit counter2.json --split-plates ./plates_counter2
+  --builtin rev_risc4 --pdk pdk1 --circuit rev_risc4_pdk1.json
+cargo run --release -p steric-eda --bin steric-eda -- \
+  --builtin cuccaro1 --material polymer --split-plates ./plates_cuccaro1
 
 # Open any synthesized circuit JSON directly in the 3D workbench:
-cargo run --release -p steric-app -- --load counter2.json
+cargo run --release -p steric-app -- --load rev_risc4_pdk1.json
 ```
 
 `--split-plates DIR` outputs separate support-free build plates laid flat on `z = 0.0 mm` (`plate_frame.stl`, `plate_rods.stl` with knobs oriented strictly `+Z`, `plate_cranks_pins.stl`, and `plate_camshaft.stl`). See `examples/verilog/synth.sh` for the Yosys Verilog RTL workflow.

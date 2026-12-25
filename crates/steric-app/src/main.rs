@@ -36,19 +36,20 @@ use steric_eda::{
     DrcSeverity, SequentialPdk, StlExportOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
     compile_verilog_to_circuit, compute_layout_stats, export_printable_assembly_stl,
     export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit,
-    synthesize_counter_2bit_pdk1, synthesize_full_adder,
+    synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit, synthesize_full_adder,
+    synthesize_rev_alu4, synthesize_rev_risc4,
 };
 use steric_sim::{
-    AdiabaticPoint, Axis, CircuitSpec, ClockChannel, MaterialPreset, PresetCircuit, RodRole,
-    RodSnapshot, SimWorld, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
-    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
-    format_energy_si, format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep,
-    run_thermal_sweep, thermal_sweep_to_csv,
+    AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, LANDAUER_LIMIT_KT,
+    MaterialPreset, PresetCircuit, RodRole, RodSnapshot, SimWorld, ThermalPoint, TraceFrame,
+    adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
+    build_reversible_fredkin_gate, format_energy_si, format_force_si, format_freq_si,
+    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
 };
 
 use crate::drawer::{
-    DrawerActions, DrawerData, RibbonSample, build_analysis_tab, build_drawer_mode_badge,
-    build_drawer_shell,
+    DrawerActions, DrawerData, FlywheelData, RibbonSample, build_analysis_tab,
+    build_drawer_mode_badge, build_drawer_shell,
 };
 use crate::pins::CircuitPinMap;
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
@@ -68,6 +69,9 @@ enum WorkbenchCircuit {
     RotaryCounter2Bit,
     Counter2Bit,
     AluCpu4Bit,
+    ReversibleRisc4,
+    ReversibleAlu4,
+    CuccaroAdder4,
     ReversibleFredkin,
     SynthesizedFullAdder,
     NorGate,
@@ -75,12 +79,15 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::AluCpu4Bit,
+        Self::ReversibleRisc4,
+        Self::ReversibleAlu4,
+        Self::CuccaroAdder4,
         Self::ReversibleFredkin,
         Self::SynthesizedFullAdder,
         Self::NorGate,
@@ -95,6 +102,9 @@ impl WorkbenchCircuit {
             Self::RotaryCounter2Bit => "Merkle 2-Bit Counter",
             Self::Counter2Bit => "EDA 2-Bit Counter",
             Self::AluCpu4Bit => "4-Bit ALU CPU",
+            Self::ReversibleRisc4 => "Pendulum Reversible CPU",
+            Self::ReversibleAlu4 => "Reversible 4-Bit ALU",
+            Self::CuccaroAdder4 => "4-Bit Cuccaro Adder",
             Self::ReversibleFredkin => "Reversible Fredkin Gate",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder",
             Self::NorGate => "2-Input NOR Gate",
@@ -110,6 +120,9 @@ impl WorkbenchCircuit {
             Self::RotaryCounter2Bit => "Merkle Rotary 2-Bit Counter (PDK-1)",
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
+            Self::ReversibleRisc4 => "Pendulum Bijective RISC CPU (2-Tier PDK-1)",
+            Self::ReversibleAlu4 => "Reversible 4-Bit Cuccaro ALU (2-Tier 3D)",
+            Self::CuccaroAdder4 => "4-Bit Cuccaro Reversible Adder (2-Tier 3D)",
             Self::ReversibleFredkin => "Reversible Fredkin Gate (Sub-kT)",
             Self::SynthesizedFullAdder => "EDA 1-Bit Full Adder (Synthesized)",
             Self::NorGate => "2-Input NOR Gate",
@@ -140,6 +153,55 @@ impl WorkbenchCircuit {
                 .unwrap_or_else(|_| {
                     build_merkle_rotary_shift_register(material, [true, false], 200.0)
                 }),
+            Self::ReversibleRisc4 => {
+                let period = 2800.0;
+                synthesize_rev_risc4(material, period, SequentialPdk::Pdk1Rotary)
+                    .map(|mut l| {
+                        let scale = l.spec.scale;
+                        l.spec.clock = l.spec.clock.with_drive_mode(
+                            ClockDriveMode::resonant_flywheel_reduced(
+                                scale, 6.0e10, 1.0e6, period, 100.0,
+                            ),
+                        );
+                        l.spec
+                    })
+                    .unwrap_or_else(|_| {
+                        build_reversible_fredkin_gate(material, [true, true, false], 300.0)
+                    })
+            }
+            Self::ReversibleAlu4 => {
+                let period = 2800.0;
+                synthesize_rev_alu4(material, period, SequentialPdk::Pdk0Linear)
+                    .map(|mut l| {
+                        let scale = l.spec.scale;
+                        l.set_input_in_spec("a0", true);
+                        l.set_input_in_spec("a2", true);
+                        l.set_input_in_spec("b1", true);
+                        l.set_input_in_spec("b2", true);
+                        l.spec.clock = l.spec.clock.with_drive_mode(
+                            ClockDriveMode::resonant_flywheel_reduced(
+                                scale, 8.0e10, 1.0e6, period, 100.0,
+                            ),
+                        );
+                        l.spec
+                    })
+                    .unwrap_or_else(|_| {
+                        build_reversible_fredkin_gate(material, [true, true, false], 300.0)
+                    })
+            }
+            Self::CuccaroAdder4 => {
+                synthesize_cuccaro_adder_4bit(material, 2400.0, SequentialPdk::Pdk0Linear)
+                    .map(|mut l| {
+                        l.set_input_in_spec("a0", true);
+                        l.set_input_in_spec("a2", true);
+                        l.set_input_in_spec("b0", true);
+                        l.set_input_in_spec("b1", true);
+                        l.spec
+                    })
+                    .unwrap_or_else(|_| {
+                        build_reversible_fredkin_gate(material, [true, true, false], 300.0)
+                    })
+            }
             Self::ReversibleFredkin => {
                 build_reversible_fredkin_gate(material, [true, true, false], 300.0)
             }
@@ -483,6 +545,8 @@ struct WorkbenchUi {
     speed_select: Signal<Option<usize>>,
     color_select: Signal<Option<usize>>,
     alu_op_sig: Signal<usize>,
+    rev_dir_sig: Signal<usize>,
+    tier_cutaway: Signal<usize>,
     slice_z: Signal<f32>,
     guide_alpha: Signal<f32>,
     phases_open: Signal<bool>,
@@ -525,6 +589,8 @@ impl WorkbenchUi {
             speed_select: Signal::new(Some(1)),
             color_select: Signal::new(Some(0)),
             alu_op_sig: Signal::new(0),
+            rev_dir_sig: Signal::new(0),
+            tier_cutaway: Signal::new(0),
             slice_z: Signal::new(1.0_f32),
             guide_alpha: Signal::new(0.22_f32),
             phases_open: Signal::new(true),
@@ -1170,6 +1236,9 @@ fn build_top_toolbar(
                     st.reload_circuit(reset_cam, false);
                 }
                 ui.alu_op_sig.set(0);
+                ui.rev_dir_sig.set(0);
+                ui.tier_cutaway.set(0);
+                ui.slice_z.set(1.0);
                 ui.scrub_frac.set(1.0);
                 ui.rod_filter.set("");
                 ui.bump_circuit();
@@ -1348,14 +1417,30 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             component(
                 "left-cutaway-sliders",
                 clone!([state, ui], move || {
+                    let cur_tier = ui.tier_cutaway.get();
                     let cur_z = ui.slice_z.get();
                     let cur_g = ui.guide_alpha.get();
+                    let (eff_z_min, eff_z_max) = match cur_tier {
+                        1 => (0.0_f32, 0.48_f32),
+                        2 => (0.48_f32, 1.0_f32),
+                        _ => (0.0_f32, cur_z),
+                    };
                     {
                         let mut st = state.borrow_mut();
-                        st.settings.slice_z = cur_z;
+                        st.settings.slice_z_min = eff_z_min;
+                        st.settings.slice_z = eff_z_max;
                         st.settings.guide_alpha = cur_g;
                     }
                     vstack([
+                        label("3D Tier Cutaway").caption().secondary().build(),
+                        with_control_size(ControlSize::Small, || {
+                            segmented_control(
+                                &["Both", "Forward (F)", "Mirror (F⁻¹)"],
+                                &ui.tier_cutaway,
+                            )
+                            .size(ControlSize::Small)
+                            .build()
+                        }),
                         hstack([
                             Tooltip::new(
                                 "Clip upper Z layers of the 3D assembly to inspect interior rods",
@@ -1363,7 +1448,7 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                             .trigger(label("Z Slice").caption().build())
                             .build(),
                             spacer().into(),
-                            label(format!("{:.0}%", cur_z * 100.0))
+                            label(format!("{:.0}%", eff_z_max * 100.0))
                                 .caption()
                                 .monospace()
                                 .tabular_nums()
@@ -1452,11 +1537,17 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
 fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let _tick = ui.hud_tick.get();
     let cur_alu_op = ui.alu_op_sig.get();
+    let cur_rev_dir = ui.rev_dir_sig.get();
 
-    // Sync ALU opcode segmented control onto the discovered `op[1:0]` bus when on the ALU preset.
+    // Sync ALU opcode and Pendulum reverse direction controls onto discovered pins live.
     {
         let mut st = state.borrow_mut();
-        if st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit {
+        let is_alu = st.custom_circuit_spec.is_none()
+            && matches!(
+                st.preset,
+                WorkbenchCircuit::AluCpu4Bit | WorkbenchCircuit::ReversibleAlu4
+            );
+        if is_alu {
             let cur_b0 = st.pins.input_value("op0");
             let cur_b1 = st.pins.input_value("op1");
             let cur_code = usize::from(cur_b0) | (usize::from(cur_b1) << 1);
@@ -1470,10 +1561,28 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     .set_input_live(&mut st_ref.world, "op1", (cur_alu_op & 2) != 0);
             }
         }
+        let has_dir_pin = st.pins.inputs.iter().any(|b| b.name == "dir");
+        if has_dir_pin {
+            let want_rev = cur_rev_dir == 1;
+            if st.pins.input_value("dir") != want_rev {
+                let st_ref = &mut *st;
+                st_ref
+                    .pins
+                    .set_input_live(&mut st_ref.world, "dir", want_rev);
+            }
+        }
     }
 
     // Snapshot discovered output readouts and input buses without holding borrow while building views.
-    let (is_builtin_alu, is_builtin_fredkin, output_buses, scalar_outputs, input_buses, input_vals) = {
+    let (
+        is_builtin_alu,
+        is_rev_alu,
+        is_builtin_fredkin,
+        output_buses,
+        scalar_outputs,
+        input_buses,
+        input_vals,
+    ) = {
         let st = state.borrow();
         let snap_fn = |idx: usize| st.snap_for_rod(idx);
         let mut multi_out: Vec<(String, bool)> = Vec::new();
@@ -1496,6 +1605,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         (
             st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit,
+            st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::ReversibleAlu4,
             st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::ReversibleFredkin,
             multi_out,
             single_out,
@@ -1545,10 +1655,35 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     let mut scalar_input_chips: Vec<View> = Vec::new();
 
     for bus in &input_buses {
-        // Built-in 4-bit ALU keeps the readable ADD/SUB/NOR/XOR segmented control for `op[1:0]`.
+        // Bijective Pendulum CPU execution direction control (`Forward (+1) | Reverse (-1)`).
+        if bus.name == "dir" && bus.width() == 1 {
+            sections.push(
+                vstack([
+                    label("Execution Direction").caption().secondary().build(),
+                    with_control_size(ControlSize::Small, || {
+                        segmented_control(&["Forward (+1)", "Reverse (-1)"], &ui.rev_dir_sig)
+                            .size(ControlSize::Small)
+                            .build()
+                    }),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .fill_width(),
+            );
+            continue;
+        }
+        // Built-in 4-bit ALUs keep readable opcode segmented controls for `op[1:0]`.
         if is_builtin_alu && bus.name == "op" && bus.width() == 2 {
             sections.push(with_control_size(ControlSize::Small, || {
                 segmented_control(&["ADD", "SUB", "NOR", "XOR"], &ui.alu_op_sig)
+                    .size(ControlSize::Small)
+                    .build()
+            }));
+            continue;
+        }
+        if is_rev_alu && bus.name == "op" && bus.width() == 2 {
+            sections.push(with_control_size(ControlSize::Small, || {
+                segmented_control(&["ADD", "SUB", "XOR", "ROTL"], &ui.alu_op_sig)
                     .size(ControlSize::Small)
                     .build()
             }));
@@ -1686,23 +1821,42 @@ fn build_phase_meters(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (phase_deg, bars) = {
+    let (phase_deg, total_phases, bars) = {
         let st = state.borrow();
         let clk = st.world.clock();
         let t_now = st
             .current_scrub_frame()
             .map_or_else(|| st.world.time_reduced(), |tf| tf.time_reduced);
-        let mut out = Vec::with_capacity(clk.num_phases());
-        for p in 0..clk.num_phases() {
-            out.push((p, clk.value(p, ClockChannel::Main, t_now) as f32));
+        let np = clk.num_phases();
+        let mut out = Vec::with_capacity(np.min(8));
+        if np <= 8 {
+            for p in 0..np {
+                out.push((p, clk.value(p, ClockChannel::Main, t_now) as f32));
+            }
+        } else {
+            // Sample 8 evenly spaced representative phases across deep retractile stacks.
+            for slot in 0..8usize {
+                let p = (slot * (np - 1)) / 7;
+                out.push((p, clk.value(p, ClockChannel::Main, t_now) as f32));
+            }
         }
-        (clk.phase_degrees(t_now), out)
+        let deg = st
+            .current_scrub_frame()
+            .map_or_else(|| st.world.current_phase_degrees(), |tf| tf.phase_deg);
+        (deg, np, out)
     };
 
-    let mut rows = Vec::with_capacity(bars.len() + 1);
+    let mut rows = Vec::with_capacity(bars.len() + 2);
     rows.push(
         hstack([
-            label("Cycle Angle").caption().secondary().build(),
+            label(if total_phases > 8 {
+                format!("Cycle Angle ({total_phases}φ)")
+            } else {
+                "Cycle Angle".to_owned()
+            })
+            .caption()
+            .secondary()
+            .build(),
             spacer().into(),
             label(format!("{phase_deg:5.1}°"))
                 .caption()
@@ -2369,6 +2523,8 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         sparkline_samples,
         diss_primary,
         diss_secondary,
+        landauer_ratio,
+        flywheel_summary,
         residual_val,
         residual_str,
         footprint_dims,
@@ -2382,6 +2538,24 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         let energy = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
         let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
         let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
+        let cycles_elapsed = (st.world.time_reduced() / st.world.clock().period_reduced).max(0.25);
+        let est_gate_ops = ((st.world.spec().rods.len() / 8).max(1) as f64) * cycles_elapsed;
+        let landauer_ratio = if st.material == MaterialPreset::DiamondNm {
+            Some((diss_kt / est_gate_ops) / LANDAUER_LIMIT_KT)
+        } else {
+            None
+        };
+        let flywheel_summary = if matches!(
+            st.world.clock().drive_mode,
+            ClockDriveMode::ResonantFlywheel { .. }
+        ) {
+            Some((
+                energy.net_energy_recycled_fraction() * 100.0,
+                st.world.flywheel_omega_ripple().unwrap_or(0.0) * 100.0,
+            ))
+        } else {
+            None
+        };
         let (diss_primary, diss_secondary) = match st.material {
             MaterialPreset::DiamondNm => {
                 let kt_str = if diss_kt.abs() >= 10_000.0 {
@@ -2405,7 +2579,9 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             let u_steric_si = format_energy_si(scale.energy_to_si(energy.u_steric));
             let u_clk_si = format_energy_si(scale.energy_to_si(energy.u_clock));
             let u_det_si = format_energy_si(scale.energy_to_si(energy.u_detent));
-            let w_clk_si = format_energy_si(scale.energy_to_si(energy.cumulative_clock_work));
+            let w_clk_si = format_energy_si(
+                scale.energy_to_si(energy.cumulative_clock_work + energy.external_drive_work),
+            );
             Some((
                 idx,
                 r.name.clone(),
@@ -2442,6 +2618,8 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             spark,
             diss_primary,
             diss_secondary,
+            landauer_ratio,
+            flywheel_summary,
             res_val,
             res_str,
             st.cached_footprint_dims.clone(),
@@ -2599,6 +2777,61 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             diss_secondary.as_deref(),
             tc.text,
         ));
+        if let Some(ratio) = landauer_ratio {
+            let is_equilibrating = ratio < 0.0;
+            let is_sub = !is_equilibrating && ratio < 1.0;
+            let gauge_ink = if is_equilibrating {
+                tc.text_secondary
+            } else if is_sub {
+                accessible_ink(tc.success, tc.surface, 4.5)
+            } else {
+                tc.text
+            };
+            items.push(
+                hstack([
+                    Tooltip::new(
+                        "Dissipation per gate operation relative to Landauer's limit (kT ln 2 ≈ 0.693 kT)",
+                    )
+                    .trigger(label("Landauer gauge").caption().secondary().build())
+                    .build(),
+                    spacer().into(),
+                    if is_equilibrating {
+                        label("Equilibrating…")
+                            .caption()
+                            .secondary()
+                            .build()
+                    } else if is_sub {
+                        badge(format!("{ratio:.2}× Landauer"))
+                            .variant(BadgeVariant::Success)
+                            .build()
+                    } else {
+                        label(format!("{ratio:.2}× Landauer"))
+                            .caption()
+                            .monospace()
+                            .tabular_nums()
+                            .color(gauge_ink)
+                            .build()
+                    },
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Xs)
+                .build()
+                .fill_width(),
+            );
+        }
+        if let Some((recycled_pct, ripple_pct)) = flywheel_summary {
+            let fw_ink = if recycled_pct >= 98.0 {
+                accessible_ink(tc.success, tc.surface, 4.5)
+            } else {
+                tc.text
+            };
+            items.push(metric_row_with_detail(
+                "Flywheel recycled",
+                &format!("{recycled_pct:.1}%"),
+                Some(&format!("±{ripple_pct:.3}% ω ripple")),
+                fw_ink,
+            ));
+        }
         items.push(
             Tooltip::new(
                 "Relative first-law energy balance residual (closer to 0 is tighter conservation)",
@@ -2798,10 +3031,58 @@ fn build_drawer_analysis_body(
             MaterialPreset::PolymerMm => format!("{:.2} ms", scale.time_to_si(t_now) * 1e3),
         };
 
+        let energy_now = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
+        let flywheel = match clk.drive_mode {
+            ClockDriveMode::Kinematic => FlywheelData::default(),
+            ClockDriveMode::ResonantFlywheel {
+                quality_factor,
+                target_omega,
+                ..
+            } => {
+                let mut omega_trace = Vec::new();
+                if trace_len > 0 {
+                    let bar_count = trace_len.min(64);
+                    for b in 0..bar_count {
+                        let idx = if bar_count <= 1 {
+                            0
+                        } else {
+                            (b * (trace_len - 1)) / (bar_count - 1)
+                        };
+                        if let Some(f) = trace.get(idx)
+                            && let Some(w) = f.flywheel_omega
+                        {
+                            omega_trace.push(w);
+                        }
+                    }
+                }
+                let current_omega = scrub
+                    .and_then(|tf| tf.flywheel_omega.map(f64::from))
+                    .or_else(|| st.world.flywheel_state().map(|(_, w)| w))
+                    .unwrap_or(target_omega);
+                FlywheelData {
+                    active: true,
+                    quality_factor,
+                    current_omega,
+                    target_omega,
+                    omega_ripple_frac: st.world.flywheel_omega_ripple().unwrap_or(0.0),
+                    energy_recycled_frac: energy_now.net_energy_recycled_fraction(),
+                    kinetic_str: format_energy_si(scale.energy_to_si(energy_now.flywheel_kinetic)),
+                    bearing_loss_str: format_energy_si(
+                        scale.energy_to_si(energy_now.flywheel_bearing_loss),
+                    ),
+                    drive_work_str: format_energy_si(
+                        scale.energy_to_si(energy_now.external_drive_work),
+                    ),
+                    omega_trace,
+                }
+            }
+        };
+
         DrawerData {
             trace_len,
             scrub_index: st.scrub_index,
-            active_phase_deg: clk.phase_degrees(t_now),
+            active_phase_deg: scrub
+                .map_or_else(|| st.world.current_phase_degrees(), |tf| tf.phase_deg),
             active_time_str,
             active_contacts,
             selected_rod_name: sel_rod_name,
@@ -2809,6 +3090,7 @@ fn build_drawer_analysis_body(
             ribbon,
             adiabatic_points: st.adiabatic_points.clone(),
             thermal_points: st.thermal_points.clone(),
+            flywheel,
         }
     };
 
@@ -3188,6 +3470,46 @@ mod tests {
         assert_workbench_layout(1360.0, 840.0, false, None);
         assert_workbench_layout(1360.0, 840.0, true, Some(0));
         assert_workbench_layout(1360.0, 840.0, true, Some(3));
+        assert_workbench_layout(1360.0, 840.0, true, Some(4));
+    }
+
+    #[test]
+    fn workbench_layout_reversible_cpu_flywheel_scope_and_tier_cutaway() {
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            let state = Rc::new(RefCell::new(
+                WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+            ));
+            {
+                let mut st = state.borrow_mut();
+                st.preset = WorkbenchCircuit::ReversibleRisc4;
+                st.reload_circuit(true, false);
+                st.world.step_n(20);
+            }
+            let ui = WorkbenchUi::new(0);
+            ui.dark_mode.set(dark);
+            ui.cutaway_open.set(true);
+            ui.tier_cutaway.set(2); // Mirror Tier (F^-1)
+            ui.rev_dir_sig.set(1); // Reverse (-1)
+            ui.drawer_tab.set(4); // Flywheel Scope
+            ui.drawer_open.set(true);
+
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+            let res = tree.compute_layout(w, h);
+            assert!(
+                res.is_ok(),
+                "reversible CPU + Flywheel Scope layout failed at {w}x{h} (dark={dark}): {res:?}"
+            );
+        }
     }
 
     #[test]

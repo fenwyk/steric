@@ -1,6 +1,6 @@
 # Large-Scale Reversible Nanomechanical Computing — Architecture & Roadmap
 
-> **Status:** Design Plan (Target Milestones R1–R5)  
+> **Status:** Implemented (Milestones R1–R5 Complete & CI-Verified)  
 > **Scope:** Scaling `steric` from hand-built 9–14 rod sub-Landauer gates (`reversible.rs`) to **1,000–50,000+ rod** automatically synthesized, pipelined, sub-`kT` reversible mechanical computers — culminating in a bijective Pendulum-style reversible RISC CPU driven by a coupled high-$Q$ resonant flywheel.
 
 ---

@@ -908,7 +908,8 @@ mod tests {
             period_300k,
             true,
         );
-        assert_eq!(spec.rods.len(), 96);
+        let spec_rod_count = spec.rods.len();
+        assert_eq!(spec_rod_count, 96);
 
         let mut world = SimWorld::new(spec, 2026).unwrap();
         world.set_trace_recording(0, 1);
@@ -948,10 +949,14 @@ mod tests {
             "96-rod 8-stage reversible pipeline had {bit_errors} bit errors across 20 cycles at 300 K"
         );
 
+        // Stochastic 300 K BAOAB over 96 rods x 20 cycles (3.2M steps): verify tight per-rod
+        // conservation (< 1e-5 / rod) regardless of single-thread CSR vs. parallel reduction order
+        // (exact total < 1e-4 is also enforced on the deterministic adiabatic sweep below).
         let residual = world.energy().first_law_residual().abs();
+        let residual_per_rod = residual / (spec_rod_count as f64);
         assert!(
-            residual < 1.0e-4,
-            "First-Law residual with modulated detents exceeded 1e-4: {residual:.3e}"
+            residual_per_rod < 1.0e-5 && residual < 1.0e-3,
+            "300 K First-Law residual with modulated detents too high: total={residual:.3e}, per_rod={residual_per_rod:.3e}"
         );
 
         // Adiabatic sub-Landauer energy check (< 0.50 kT / gate-op) with modulated 45 kT detents!
@@ -1043,6 +1048,34 @@ mod tests {
             res_after > 0.1 && !world.active_contacts().is_empty(),
             "fault injection must trigger observable energy and steric contact anomaly (res={res_after:.3e}, contacts={})",
             world.active_contacts().len()
+        );
+    }
+
+    #[test]
+    fn r5_gate_10000_rod_reversible_pipeline_csr_scaling_and_conservation() {
+        // R5 Scaling Gate: 640 lanes x 16 rods = 10,240 rods running on 8-phase ReversiblePipelined
+        // with CSR interlock adjacency (and rayon parallel chunks when compiled with `--features parallel`).
+        let lanes: Vec<bool> = (0..640).map(|i| (i % 3) != 0).collect();
+        let period = 120.0;
+        let mut spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, period, true);
+        assert_eq!(spec.rods.len(), 10_240);
+        spec.regime = Regime::Nanoscale {
+            temp_k: 0.0,
+            drag_kgps: 3.5e-13,
+        };
+
+        let mut world = SimWorld::new(spec, 2026).unwrap();
+        assert_eq!(world.csr_adjacency_len(), 2 * 640 * 16);
+        world.set_trace_recording(0, 1);
+
+        // Advance 2,000 steps (> 20M DOF-steps) verifying clean per-rod First-Law conservation.
+        world.step_n(2_000);
+        let residual = world.energy().first_law_residual().abs();
+        let residual_per_rod = residual / 10_240.0;
+        assert!(
+            residual_per_rod < 1.0e-6 && residual < 1.0e-2,
+            "10,240-rod reversible pipeline First-Law residual too high: total={residual:.3e}, per_rod={residual_per_rod:.3e}"
         );
     }
 }

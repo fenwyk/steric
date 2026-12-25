@@ -317,6 +317,20 @@ struct CompiledInterlock {
     world_anchor: [f32; 3],
 }
 
+/// Static CSR (Compressed Sparse Row) interlock adjacency entry per segment.
+///
+/// Allows contiguous, zero-scatter-contention steric force gathering for both single-threaded
+/// L1-friendly loops and multi-core `rayon` parallel integration on 10,000+ rod circuits.
+#[derive(Debug, Clone, Copy)]
+struct CsrInterlockEntry {
+    other_seg: usize,
+    is_rod_a: bool,
+    a_range: [f64; 2],
+    b_range: [f64; 2],
+    bevel_radius: f64,
+    stiffness: f64,
+}
+
 /// Live reduced-order physical simulation world.
 #[derive(Debug, Clone)]
 pub struct SimWorld {
@@ -332,6 +346,10 @@ pub struct SimWorld {
     rods: Vec<CompiledRod>,
     drives: Vec<CompiledDrive>,
     interlocks: Vec<CompiledInterlock>,
+    /// Static CSR row offsets (`len == total_segs + 1`) indexing into `csr_interlocks`.
+    csr_offsets: Vec<usize>,
+    /// Contiguous CSR adjacency entries per segment (`len == 2 * interlocks.len()`).
+    csr_interlocks: Vec<CsrInterlockEntry>,
 
     // Flat SoA segment arrays (reduced units).
     q: Vec<f64>,
@@ -497,6 +515,53 @@ impl SimWorld {
         }
 
         let total_segs = q.len();
+
+        // Build static CSR interlock adjacency list per segment (contiguous, zero scatter contention).
+        let mut csr_counts = vec![0usize; total_segs];
+        for il in &interlocks {
+            csr_counts[il.seg_a] += 1;
+            csr_counts[il.seg_b] += 1;
+        }
+        let mut csr_offsets = vec![0usize; total_segs + 1];
+        for i in 0..total_segs {
+            csr_offsets[i + 1] = csr_offsets[i] + csr_counts[i];
+        }
+        let mut csr_interlocks = vec![
+            CsrInterlockEntry {
+                other_seg: 0,
+                is_rod_a: true,
+                a_range: [0.0; 2],
+                b_range: [0.0; 2],
+                bevel_radius: 0.0,
+                stiffness: 0.0,
+            };
+            csr_offsets[total_segs]
+        ];
+        let mut csr_cursor = csr_offsets[..total_segs].to_vec();
+        for il in &interlocks {
+            let pos_a = csr_cursor[il.seg_a];
+            csr_interlocks[pos_a] = CsrInterlockEntry {
+                other_seg: il.seg_b,
+                is_rod_a: true,
+                a_range: il.a_range,
+                b_range: il.b_range,
+                bevel_radius: il.bevel_radius,
+                stiffness: il.stiffness,
+            };
+            csr_cursor[il.seg_a] += 1;
+
+            let pos_b = csr_cursor[il.seg_b];
+            csr_interlocks[pos_b] = CsrInterlockEntry {
+                other_seg: il.seg_a,
+                is_rod_a: false,
+                a_range: il.a_range,
+                b_range: il.b_range,
+                bevel_radius: il.bevel_radius,
+                stiffness: il.stiffness,
+            };
+            csr_cursor[il.seg_b] += 1;
+        }
+
         let regime = spec.regime;
         let clock = spec.clock;
         let dt = spec.dt_reduced;
@@ -527,6 +592,8 @@ impl SimWorld {
             rods,
             drives,
             interlocks,
+            csr_offsets,
+            csr_interlocks,
             q,
             v,
             f_cons: vec![0.0; total_segs],
@@ -774,6 +841,12 @@ impl SimWorld {
     #[must_use]
     pub fn trace(&self) -> &VecDeque<TraceFrame> {
         &self.trace
+    }
+
+    /// Returns the number of static CSR interlock adjacency entries (`2 * interlocks.len()`).
+    #[must_use]
+    pub fn csr_adjacency_len(&self) -> usize {
+        self.csr_interlocks.len()
     }
 
     /// Raw segment displacements in stroke units (for GPU upload).
@@ -1374,30 +1447,147 @@ impl SimWorld {
             }
         }
 
-        // 3. 2-body steric interlocks (inline AABB fast-reject skips ~85% of non-contacting pairs).
-        for il in &self.interlocks {
-            let qa = self.q[il.seg_a];
-            if qa <= il.a_range[0] || qa >= il.a_range[1] {
-                continue;
-            }
-            let qb = self.q[il.seg_b];
-            if qb <= il.b_range[0] || qb >= il.b_range[1] {
-                continue;
-            }
-            let contact: StericContact = eval_steric_box(
-                qa,
-                qb,
-                il.a_range,
-                il.b_range,
-                il.bevel_radius,
-                il.stiffness,
-            );
-            if contact.penetration > 0.0 {
-                u_steric += contact.energy;
-                self.f_cons[il.seg_a] += contact.force_a;
-                self.f_cons[il.seg_b] += contact.force_b;
+        // 3. 2-body steric interlocks:
+        //    - Fast path (`!record_telemetry && !track_side_load`): contiguous zero-scatter CSR
+        //      per-segment gather (parallelized via `rayon` on >2,000-DOF circuits when `parallel`
+        //      feature is enabled).
+        //    - Telemetry/macro path: pair loop populating `active_contacts` and side-load buffers.
+        if !record_telemetry && !track_side_load {
+            let q = &self.q;
+            let offsets = &self.csr_offsets;
+            let entries = &self.csr_interlocks;
 
-                if record_telemetry || track_side_load {
+            #[cfg(feature = "parallel")]
+            if q.len() >= 2048 {
+                use rayon::prelude::*;
+                let u_half: f64 = self
+                    .f_cons
+                    .par_iter_mut()
+                    .enumerate()
+                    .map(|(seg_i, f_out)| {
+                        let qi = q[seg_i];
+                        let mut f_acc = 0.0;
+                        let mut u_acc = 0.0;
+                        for entry in &entries[offsets[seg_i]..offsets[seg_i + 1]] {
+                            let (qa, qb) = if entry.is_rod_a {
+                                (qi, q[entry.other_seg])
+                            } else {
+                                (q[entry.other_seg], qi)
+                            };
+                            if qa <= entry.a_range[0]
+                                || qa >= entry.a_range[1]
+                                || qb <= entry.b_range[0]
+                                || qb >= entry.b_range[1]
+                            {
+                                continue;
+                            }
+                            let c = eval_steric_box(
+                                qa,
+                                qb,
+                                entry.a_range,
+                                entry.b_range,
+                                entry.bevel_radius,
+                                entry.stiffness,
+                            );
+                            if c.penetration > 0.0 {
+                                u_acc += 0.5 * c.energy;
+                                f_acc += if entry.is_rod_a { c.force_a } else { c.force_b };
+                            }
+                        }
+                        *f_out += f_acc;
+                        u_acc
+                    })
+                    .sum();
+                u_steric += u_half;
+            } else {
+                for (seg_i, f_out) in self.f_cons.iter_mut().enumerate() {
+                    let qi = q[seg_i];
+                    let mut f_acc = 0.0;
+                    for entry in &entries[offsets[seg_i]..offsets[seg_i + 1]] {
+                        let (qa, qb) = if entry.is_rod_a {
+                            (qi, q[entry.other_seg])
+                        } else {
+                            (q[entry.other_seg], qi)
+                        };
+                        if qa <= entry.a_range[0]
+                            || qa >= entry.a_range[1]
+                            || qb <= entry.b_range[0]
+                            || qb >= entry.b_range[1]
+                        {
+                            continue;
+                        }
+                        let c = eval_steric_box(
+                            qa,
+                            qb,
+                            entry.a_range,
+                            entry.b_range,
+                            entry.bevel_radius,
+                            entry.stiffness,
+                        );
+                        if c.penetration > 0.0 {
+                            u_steric += 0.5 * c.energy;
+                            f_acc += if entry.is_rod_a { c.force_a } else { c.force_b };
+                        }
+                    }
+                    *f_out += f_acc;
+                }
+            }
+
+            #[cfg(not(feature = "parallel"))]
+            for (seg_i, f_out) in self.f_cons.iter_mut().enumerate() {
+                let qi = q[seg_i];
+                let mut f_acc = 0.0;
+                for entry in &entries[offsets[seg_i]..offsets[seg_i + 1]] {
+                    let (qa, qb) = if entry.is_rod_a {
+                        (qi, q[entry.other_seg])
+                    } else {
+                        (q[entry.other_seg], qi)
+                    };
+                    if qa <= entry.a_range[0]
+                        || qa >= entry.a_range[1]
+                        || qb <= entry.b_range[0]
+                        || qb >= entry.b_range[1]
+                    {
+                        continue;
+                    }
+                    let c = eval_steric_box(
+                        qa,
+                        qb,
+                        entry.a_range,
+                        entry.b_range,
+                        entry.bevel_radius,
+                        entry.stiffness,
+                    );
+                    if c.penetration > 0.0 {
+                        u_steric += 0.5 * c.energy;
+                        f_acc += if entry.is_rod_a { c.force_a } else { c.force_b };
+                    }
+                }
+                *f_out += f_acc;
+            }
+        } else {
+            for il in &self.interlocks {
+                let qa = self.q[il.seg_a];
+                if qa <= il.a_range[0] || qa >= il.a_range[1] {
+                    continue;
+                }
+                let qb = self.q[il.seg_b];
+                if qb <= il.b_range[0] || qb >= il.b_range[1] {
+                    continue;
+                }
+                let contact: StericContact = eval_steric_box(
+                    qa,
+                    qb,
+                    il.a_range,
+                    il.b_range,
+                    il.bevel_radius,
+                    il.stiffness,
+                );
+                if contact.penetration > 0.0 {
+                    u_steric += contact.energy;
+                    self.f_cons[il.seg_a] += contact.force_a;
+                    self.f_cons[il.seg_b] += contact.force_b;
+
                     let fa_abs = contact.force_a.abs();
                     let fb_abs = contact.force_b.abs();
                     if track_side_load {

@@ -4,15 +4,16 @@ A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline,
 
 ## Crates
 
-- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin (128-level Ziggurat Gaussian thermal bath + inline steric fast-reject) & Velocity-Verlet solver, smooth $C^1$ 2D steric interlock SDF potentials, compliant multi-phase power-clocks (`Retractile` & `FourPhasePipelined`), exact First-Law energy accounting, `diamond-nm` and `polymer-mm` regimes, `PDK-0` sliding-rod, `PDK-1` Merkle rotary, and sub-`kT` reversible Fredkin/Bennett circuits, adiabatic/thermal sweeps, and LAMMPS AIREBO / macro-friction calibration (`steric-calibrate`).
-- **`steric-eda`** — Built-in zero-dependency Verilog RTL subset compiler (`compile_verilog_to_circuit`, with automatic `yosys` fallback), Yosys `write_json` ingestion (combinational + sequential `$_DFF_P_`), dual-rail pure-inverting steric lowering, zero-latency fan-out legalization, barycenter track ordering, 2D folded racetrack & 4-row `S`-serpentine zero-overpass 3D Place & Route targeting `PDK-0` and `PDK-1`, swept-AABB 3D mechanical DRC (linear, rotary & crank-arm clearance), layout footprint/mass stats, and printable watertight ASCII STL export + `--split-plates` bed packer (`steric-eda`).
-- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`), with an overflow-aware Studio toolbar, live **Verilog RTL** syntax-highlighted editor & one-click synthesis (`File › New / Compile Verilog…` / `V`), auto-generated interactive Input toggles & live Output bus readouts for any loaded `CircuitSpec`, live rod search/filtering, GPU ID picking, collapsible 3D slice cutaways, spring-animated bottom drawer (timeline scrubber, adiabatic & thermal stability sweeps with CSV export, Verilog RTL), native JSON circuit loader (`--load FILE.json` / `File › Open Circuit JSON…`), and printable single-file or flat-bed split-plate STL export.
+- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin (128-level Ziggurat Gaussian thermal bath + static CSR interlock adjacency + optional `parallel` Rayon multi-threading for 10,000+ rod circuits) & Velocity-Verlet solver, smooth $C^1$ 2D steric interlock SDF potentials, compliant multi-phase power-clocks (`Retractile`, `FourPhasePipelined`, and constant 8-phase `ReversiblePipelined` with adiabatically modulated holding detents), optional coupled high-$Q$ `ClockDriveMode::ResonantFlywheel` rotational DOF with elastic energy recycling telemetry, exact First-Law energy accounting, fault-injection harness (`inject_thermal_bit_flip`), `diamond-nm` and `polymer-mm` regimes, `PDK-0` sliding-rod, `PDK-1` Merkle rotary, and sub-`kT` reversible Fredkin/Bennett/pipelined circuits, adiabatic/thermal sweeps, and LAMMPS AIREBO / macro-friction calibration (`steric-calibrate`).
+- **`steric-eda`** — Built-in zero-dependency Verilog RTL subset compiler (`compile_verilog_to_circuit`, with automatic `yosys` fallback), Yosys `write_json` ingestion (combinational + sequential `$_DFF_P_`), Automated Bennett Compute–Copy–Uncompute synthesis (`PebbleSchedule::Linear` and `LogSpace`), native bijective gate IR (`RevNetlist` with `Cnot`, `Toffoli`, `Fredkin`, `Peres`, `Swap`, `.real` RevLib parser/exporter, 1-ancilla Cuccaro adder, `rev_alu4`, and Pendulum bijective `rev_risc4` CPU), 2-Tier 3D Mirror Place & Route (`z = 0.0 / 0.52` Forward `F`, vertical Z-coupler pins at `z = 1.06`, `z = 1.60 / 2.12` Mirror `F⁻¹`), dual-rail 4-phase sequential synthesis, 4-row `S`-serpentine floorplanning targeting `PDK-0` and `PDK-1`, swept-AABB 4-layer 3D mechanical & static uncompute-balance DRC, layout footprint/mass stats, and printable watertight ASCII STL export + `--split-plates` bed packer (`steric-eda`).
+- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`), with an overflow-aware Studio toolbar, built-in **Pendulum Reversible CPU**, **Reversible 4-Bit ALU**, and **4-Bit Cuccaro Adder** presets, live **Verilog RTL** syntax-highlighted editor & one-click synthesis (`File › New / Compile Verilog…` / `V`), auto-generated interactive Input toggles, live Output bus readouts, and `Forward (+1) | Reverse (-1)` direction control for bijective processors, live rod search/filtering, GPU ID picking, 3D Tier Cutaway presets (`Both`, `Forward (F)`, `Mirror (F⁻¹)`), live **Landauer Gauge** (`Q_diss / (kT ln 2)`), spring-animated bottom drawer (timeline scrubber, adiabatic & thermal stability sweeps with CSV export, Verilog RTL, and **Flywheel Scope**), native JSON circuit loader (`--load FILE.json`), and printable single-file or flat-bed split-plate STL export.
 
 ## Quick Start
 
 ```bash
-# Run all physics, calibration, reversible sub-kT, and EDA verification tests
+# Run all physics, calibration, reversible sub-kT (R1-R5), and EDA verification tests
 cargo test --release --workspace
+cargo test --release -p steric-sim --features parallel
 
 # Run headless adiabatic sub-kT (Fredkin & Bennett) & shift-register benchmarks
 cargo run --release -p steric-sim --bin steric-bench
@@ -20,16 +21,18 @@ cargo run --release -p steric-sim --bin steric-bench
 # Export a runnable LAMMPS AIREBO diamond(100) calibration deck & fit compact parameters
 cargo run --release -p steric-sim --bin steric-calibrate -- --export-lammps ./md_deck --out calibrated.json
 
-# Synthesize built-in designs (full-adder, counter2, acc4, alu4, risc4) onto PDK-0 or PDK-1
-cargo run --release -p steric-eda --bin steric-eda -- --builtin counter2 --pdk pdk1 --material polymer --split-plates ./plates_counter2
-cargo run --release -p steric-eda --bin steric-eda -- --builtin risc4 --pdk pdk1 --circuit risc4_pdk1.json
+# Synthesize built-in designs (full-adder, counter2, acc4, alu4, risc4, cuccaro1, cuccaro4, rev_fredkin, rev_alu4, rev_risc4)
+cargo run --release -p steric-eda --bin steric-eda -- --builtin rev_risc4 --pdk pdk1 --circuit rev_risc4_pdk1.json
+cargo run --release -p steric-eda --bin steric-eda -- --builtin rev_alu4 --pdk pdk1
+cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material polymer --split-plates ./plates_cuccaro1
 
-# Or synthesize Verilog RTL via Yosys (examples/verilog/{full_adder,counter_2bit,alu_cpu_4bit}.v)
-./examples/verilog/synth.sh counter_2bit pdk1 polymer
+# Or compile any Yosys JSON combinational block via Automated Bennett Reversible synthesis, or ingest RevLib .real files
+cargo run --release -p steric-eda --bin steric-eda -- --yosys design.json --bennett --circuit design_rev.json
+cargo run --release -p steric-eda --bin steric-eda -- --real circuit.real --circuit circuit_rev.json
 
 # Launch the interactive 3D CAD workbench (or open any synthesized circuit JSON directly)
 cargo run --release -p steric-app
-cargo run --release -p steric-app -- --load risc4_pdk1.json
+cargo run --release -p steric-app -- --load rev_risc4_pdk1.json
 ```
 
 ## Documentation

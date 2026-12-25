@@ -39,7 +39,7 @@ pub fn audit_dual_rail_balance(
     let num_phases = spec.clock.num_phases().max(1);
     let mut rods_per_phase = vec![0usize; num_phases];
     for r in &spec.rods {
-        if r.role == RodRole::Input {
+        if matches!(r.role, RodRole::Input | RodRole::ClockBar) {
             continue;
         }
         let p = r.phase % num_phases;

@@ -13,7 +13,7 @@ use steric_sim::{
 };
 
 use crate::pdk::Pdk0Rules;
-use crate::reversible_synth::{MirrorTier, RevNodeKind, RevStericGraph};
+use crate::reversible_synth::{MirrorTier, RevNodeKind, RevStericGraph, WireRole};
 use crate::sequential::SequentialPdk;
 
 /// Z-offset separating Tier 1 (`F^-1`) directly above Tier 0 (`F`) in stroke units.
@@ -160,7 +160,7 @@ impl MirrorLayout {
             .rods
             .iter()
             .enumerate()
-            .filter(|(_, r)| r.role != RodRole::Input)
+            .filter(|(_, r)| !matches!(r.role, RodRole::Input | RodRole::ClockBar))
             .filter_map(|(i, _)| world.rod_snapshot(i).map(|s| s.q.abs()))
             .fold(0.0_f64, f64::max)
     }
@@ -423,11 +423,12 @@ pub fn place_and_route_mirror(
     }
 
     // 4. Emit RodSpec, KnobSpec, GuideSpec, and ClockDriveSpec across both 3D tiers.
-    let output_rod_set: std::collections::HashSet<usize> = graph
-        .output_rails
-        .iter()
-        .flat_map(|&(_, p, n_id)| [p, n_id])
-        .collect();
+    let mut output_rod_names: std::collections::HashMap<usize, String> =
+        std::collections::HashMap::new();
+    for (wname, p_id, n_id) in &graph.output_rails {
+        output_rod_names.insert(*p_id, format!("{wname}_p"));
+        output_rod_names.insert(*n_id, format!("{wname}_n"));
+    }
 
     let mut rods: Vec<RodSpec> = Vec::with_capacity(n);
     let mut body_mins = vec![0.0_f32; n];
@@ -500,13 +501,26 @@ pub fn place_and_route_mirror(
             ([y_rod_x[i], body_min, z], y_rod_x[i])
         };
         let axis = if is_x { Axis::X } else { Axis::Y };
+        let is_ancilla_bias = nd.kind == RevNodeKind::InputRail
+            && nd
+                .wire_idx
+                .and_then(|w| graph.wires.get(w))
+                .is_some_and(|w| matches!(w.role, WireRole::Ancilla | WireRole::Output));
         let role = if nd.kind == RevNodeKind::InputRail {
-            RodRole::Input
-        } else if output_rod_set.contains(&i) {
+            if is_ancilla_bias {
+                RodRole::ClockBar
+            } else {
+                RodRole::Input
+            }
+        } else if output_rod_names.contains_key(&i) {
             RodRole::Output
         } else {
             RodRole::Logic
         };
+        let rod_name = output_rod_names
+            .get(&i)
+            .cloned()
+            .unwrap_or_else(|| nd.name.clone());
 
         // Retractile active phases start at 0 for `nd.phase == 1`, so `clk_phase = phase - 1`.
         let clk_phase = match options.clock_mode {
@@ -514,15 +528,8 @@ pub fn place_and_route_mirror(
             MirrorClockMode::ReversiblePipelined => nd.phase.saturating_sub(1) % 8,
         };
 
-        let mut rod = RodSpec::default_for_scale(
-            nd.name.clone(),
-            role,
-            axis,
-            clk_phase,
-            origin,
-            length,
-            scale,
-        );
+        let mut rod =
+            RodSpec::default_for_scale(rod_name, role, axis, clk_phase, origin, length, scale);
         rod.cross_section = rules.rod_cross_section;
         rod.initial_q = nd.initial_q;
 
