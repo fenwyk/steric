@@ -101,8 +101,8 @@ struct SegState {
     steric_force: f32,
     diss_step: f32,
     rng_state: u32,
-    _pad0: u32,
-    _pad1: u32,
+    batch_diss: f32,
+    batch_clk_work: f32,
 }
 
 // 32 bytes per CSR interlock entry (zero-scatter per-segment adjacency).
@@ -461,7 +461,11 @@ fn step_baoab_part1(
             }
         }
 
-        // 4. Second half drift A2.
+        // 4. Second half drift A2 + fold any deferred batch dissipation/clock work into reduction.
+        dq_step += st.batch_diss;
+        dw_clk += st.batch_clk_work;
+        st.batch_diss = 0.0;
+        st.batch_clk_work = 0.0;
         st.q = q_mid + sim_p.half_dt * v;
         st.v = v;
         seg_states[idx] = st;
@@ -753,6 +757,177 @@ fn finalize_part2(@builtin(local_invocation_id) lid: vec3<u32>) {
             world_state.fw_kinetic = 0.5 * sim_p.fw_inertia_red * w_final * w_final;
         }
     }
+}
+
+// Fast kinematic-only intermediate Pass 1: B1 + A1 + O + midpoint work + A2, accumulating
+// `(dq, dw_clk)` per-segment in `batch_diss`/`batch_clk_work` with zero workgroup barriers.
+@compute @workgroup_size(256, 1, 1)
+fn step_baoab_part1_fast(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * (MAX_WG_X * WG_SIZE);
+    if idx >= sim_p.seg_count {
+        return;
+    }
+    let p = seg_params[idx];
+    var st = seg_states[idx];
+
+    var v = st.v + sim_p.half_dt * st.f_cons * p.inv_mass;
+    let q_mid = st.q + sim_p.half_dt * v;
+
+    let v_old = v;
+    if p.ou_c < 0.9999999 {
+        if sim_p.temp_enabled != 0u && p.ou_sigma > 0.0 {
+            let step_mix = world_state.step_count * 22695477u + sim_p.base_seed * 1664525u;
+            let next_seed = pcg_next(st.rng_state ^ step_mix ^ (idx * 1664525u + 1013904223u));
+            v = p.ou_c * v_old + p.ou_sigma * sample_normal(next_seed);
+            st.rng_state = next_seed;
+        } else {
+            v = p.ou_c * v_old;
+        }
+    }
+    let dq_step = 0.5 * p.mass * (v_old * v_old - v * v);
+    st.diss_step = dq_step;
+    st.batch_diss += dq_step;
+
+    var dw_clk = 0.0;
+    let u_prev = world_state.cycle_u;
+    let u_next = wrap_unit(u_prev + sim_p.dt * sim_p.inv_period);
+    let d_end = p.drive_offset + p.drive_count;
+    for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
+        let drv = seg_drives[d_i];
+        let kind = (drv.flags >> 20u) & 15u;
+        if kind == 3u {
+            continue;
+        }
+        let phase = drv.flags & 0xffffu;
+        let channel = (drv.flags >> 16u) & 15u;
+        let c0 = eval_clock_val_dtheta(phase, channel, u_prev).x;
+        let c1 = eval_clock_val_dtheta(phase, channel, u_next).x;
+        if c0 == c1 {
+            continue;
+        }
+        if kind == 0u {
+            let d0 = q_mid - c0;
+            let d1 = q_mid - c1;
+            dw_clk += 0.5 * drv.stiffness * (d1 * d1 - d0 * d0);
+        } else if kind == 1u {
+            let s0 = max(c0 - q_mid, 0.0);
+            let s1 = max(c1 - q_mid, 0.0);
+            dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+        } else if kind == 2u {
+            let s0 = max(q_mid - (1.0 - c0), 0.0);
+            let s1 = max(q_mid - (1.0 - c1), 0.0);
+            dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+        }
+    }
+    if p.detent_barrier > 0.0 && p.detent_gate_phase != 0xffffffffu {
+        let g0 = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_prev).x;
+        let g1 = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_next).x;
+        let dg = g1 - g0;
+        if dg != 0.0 {
+            let qc = clamp(q_mid, -0.15, 1.15);
+            let om = 1.0 - qc;
+            dw_clk += dg * 16.0 * p.detent_barrier * qc * qc * om * om;
+        }
+    }
+    st.batch_clk_work += dw_clk;
+    st.q = q_mid + sim_p.half_dt * v;
+    st.v = v;
+    seg_states[idx] = st;
+}
+
+// Fast 1-thread kinematic clock advance between `step_baoab_part1_fast` and `step_baoab_part2_fast`.
+@compute @workgroup_size(1, 1, 1)
+fn advance_kinematic_clock_fast() {
+    world_state.time_red += sim_p.dt;
+    let total_ticks = sim_p.du_ticks + world_state.sub_tick_err;
+    let i_ticks = i32(round(total_ticks));
+    world_state.sub_tick_err = total_ticks - f32(i_ticks);
+    world_state.phase_u32 = world_state.phase_u32 + bitcast<u32>(i_ticks);
+    world_state.cycle_u = f32(world_state.phase_u32) * INV_TWO_POW_32;
+    world_state.fw_theta = world_state.cycle_u * TAU;
+    world_state.step_count += 1u;
+}
+
+// Fast kinematic-only intermediate Pass 2: conservative forces + B2 with zero reduction overhead.
+@compute @workgroup_size(256, 1, 1)
+fn step_baoab_part2_fast(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x + gid.y * (MAX_WG_X * WG_SIZE);
+    if idx >= sim_p.seg_count {
+        return;
+    }
+    let p = seg_params[idx];
+    var st = seg_states[idx];
+    let qi = st.q;
+    let u_now = world_state.cycle_u;
+
+    var f_total = 0.0;
+    var max_steric = 0.0;
+
+    if p.detent_barrier > 0.0 {
+        var g_scale = 1.0;
+        if p.detent_gate_phase != 0xffffffffu {
+            g_scale = eval_clock_val_dtheta(p.detent_gate_phase, 3u, u_now).x;
+        }
+        let eff_detent = p.detent_barrier * g_scale;
+        if eff_detent > 0.0 && qi >= -0.15 && qi <= 1.15 {
+            f_total += -32.0 * eff_detent * qi * (1.0 - qi) * (1.0 - 2.0 * qi);
+        }
+    }
+
+    if qi < p.travel_min {
+        f_total += p.stop_k * (p.travel_min - qi);
+    } else if qi > p.travel_max {
+        f_total -= p.stop_k * (qi - p.travel_max);
+    }
+
+    if p.axial_k_prev > 0.0 && idx > 0u {
+        f_total -= p.axial_k_prev * (qi - seg_states[idx - 1u].q);
+    }
+    if p.axial_k_next > 0.0 && (idx + 1u) < sim_p.seg_count {
+        f_total += p.axial_k_next * (seg_states[idx + 1u].q - qi);
+    }
+
+    let d_end = p.drive_offset + p.drive_count;
+    for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
+        let drv = seg_drives[d_i];
+        let phase = drv.flags & 0xffffu;
+        let channel = (drv.flags >> 16u) & 15u;
+        let kind = (drv.flags >> 20u) & 15u;
+        if kind == 0u {
+            let c_val = eval_clock_val_dtheta(phase, channel, u_now).x;
+            f_total -= drv.stiffness * (qi - c_val);
+        } else if kind == 1u {
+            let c_val = eval_clock_val_dtheta(phase, channel, u_now).x;
+            let s = max(c_val - qi, 0.0);
+            if s > 0.0 {
+                f_total += drv.stiffness * s;
+            }
+        } else if kind == 2u {
+            let c_val = eval_clock_val_dtheta(phase, channel, u_now).x;
+            let s = max(qi - (1.0 - c_val), 0.0);
+            if s > 0.0 {
+                f_total -= drv.stiffness * s;
+            }
+        } else {
+            f_total -= drv.stiffness * (qi - drv.const_goal);
+        }
+    }
+
+    let c_end = p.csr_offset + p.csr_count;
+    for (var c_i = p.csr_offset; c_i < c_end; c_i = c_i + 1u) {
+        let il = csr_interlocks[c_i];
+        let q_other = seg_states[il.other_seg].q;
+        let q_a = select(q_other, qi, il.is_rod_a != 0u);
+        let q_b = select(qi, q_other, il.is_rod_a != 0u);
+        let res = eval_steric_force(q_a, q_b, il);
+        f_total += res.x;
+        max_steric = max(max_steric, res.y);
+    }
+
+    st.f_cons = f_total;
+    st.steric_force = max_steric;
+    st.v = st.v + sim_p.half_dt * f_total * p.inv_mass;
+    seg_states[idx] = st;
 }
 
 // Pass 3 (once per render frame): reduce segment states into shared `RodRenderState` buffer.

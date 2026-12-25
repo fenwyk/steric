@@ -238,8 +238,8 @@ struct GpuSegState {
     steric_force: f32,
     diss_step: f32,
     rng_state: u32,
-    _pad0: u32,
-    _pad1: u32,
+    batch_diss: f32,
+    batch_clk_work: f32,
 }
 
 #[repr(C)]
@@ -311,8 +311,11 @@ pub struct GpuSimWorld {
     csr_len: usize,
 
     part1_pipeline: wgpu::ComputePipeline,
+    part1_fast_pipeline: wgpu::ComputePipeline,
+    clock_fast_pipeline: wgpu::ComputePipeline,
     finalize1_pipeline: wgpu::ComputePipeline,
     part2_pipeline: wgpu::ComputePipeline,
+    part2_fast_pipeline: wgpu::ComputePipeline,
     finalize2_pipeline: wgpu::ComputePipeline,
     render_pipeline: wgpu::ComputePipeline,
     bind_group: wgpu::BindGroup,
@@ -586,8 +589,8 @@ impl GpuSimWorld {
                 steric_force: 0.0,
                 diss_step: 0.0,
                 rng_state,
-                _pad0: 0,
-                _pad1: 0,
+                batch_diss: 0.0,
+                batch_clk_work: 0.0,
             });
         }
         if seg_states_vec.is_empty() {
@@ -880,8 +883,11 @@ impl GpuSimWorld {
         };
 
         let part1_pipeline = make_cp("steric_gpu_baoab_part1", "step_baoab_part1");
+        let part1_fast_pipeline = make_cp("steric_gpu_baoab_part1_fast", "step_baoab_part1_fast");
+        let clock_fast_pipeline = make_cp("steric_gpu_clock_fast", "advance_kinematic_clock_fast");
         let finalize1_pipeline = make_cp("steric_gpu_finalize_part1", "finalize_part1");
         let part2_pipeline = make_cp("steric_gpu_baoab_part2", "step_baoab_part2");
+        let part2_fast_pipeline = make_cp("steric_gpu_baoab_part2_fast", "step_baoab_part2_fast");
         let finalize2_pipeline = make_cp("steric_gpu_finalize_part2", "finalize_part2");
         let render_pipeline = make_cp("steric_gpu_update_rod_render", "update_rod_render_states");
 
@@ -918,8 +924,11 @@ impl GpuSimWorld {
             rod_count: rod_count as u32,
             csr_len,
             part1_pipeline,
+            part1_fast_pipeline,
+            clock_fast_pipeline,
             finalize1_pipeline,
             part2_pipeline,
+            part2_fast_pipeline,
             finalize2_pipeline,
             render_pipeline,
             bind_group,
@@ -1027,7 +1036,12 @@ impl GpuSimWorld {
     }
 
     /// Encodes `steps` autonomous BAOAB + reduction + flywheel substeps plus a single final
-    /// `update_rod_render_states` pass into `encoder` with zero CPU stalls.
+    /// `update_rod_render_states` dispatch inside ONE `wgpu::ComputePass` with zero CPU stalls.
+    ///
+    /// For kinematic circuits (`!is_flywheel`), intermediate substeps (`0..steps-1`) use the
+    /// barrier-free fast path (`step_baoab_part1_fast` -> `advance_kinematic_clock_fast` ->
+    /// `step_baoab_part2_fast`), folding per-segment dissipation & clock work into a single final
+    /// parallel tree reduction on step `steps - 1`.
     pub fn encode_batch(&mut self, encoder: &mut wgpu::CommandEncoder, steps: u32) {
         if steps == 0 || self.seg_count == 0 {
             return;
@@ -1036,56 +1050,42 @@ impl GpuSimWorld {
         let (seg_gx, seg_gy) = dispatch_2d(self.seg_count);
         let (rod_gx, rod_gy) = dispatch_2d(self.rod_count);
 
-        for _ in 0..steps {
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("steric_gpu_baoab_part1_pass"),
-                    timestamp_writes: None,
-                });
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("steric_gpu_batch_pass"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &self.bind_group, &[]);
+
+        for step_idx in 0..steps {
+            let need_full_reduce = self.is_flywheel || step_idx + 1 == steps;
+            if need_full_reduce {
                 pass.set_pipeline(&self.part1_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("steric_gpu_finalize_part1_pass"),
-                    timestamp_writes: None,
-                });
+
                 pass.set_pipeline(&self.finalize1_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("steric_gpu_baoab_part2_pass"),
-                    timestamp_writes: None,
-                });
+
                 pass.set_pipeline(&self.part2_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
-            }
-            {
-                let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                    label: Some("steric_gpu_finalize_part2_pass"),
-                    timestamp_writes: None,
-                });
+
                 pass.set_pipeline(&self.finalize2_pipeline);
-                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.dispatch_workgroups(1, 1, 1);
+            } else {
+                pass.set_pipeline(&self.part1_fast_pipeline);
+                pass.dispatch_workgroups(seg_gx, seg_gy, 1);
+
+                pass.set_pipeline(&self.clock_fast_pipeline);
+                pass.dispatch_workgroups(1, 1, 1);
+
+                pass.set_pipeline(&self.part2_fast_pipeline);
+                pass.dispatch_workgroups(seg_gx, seg_gy, 1);
             }
             self.time += self.dt;
             self.step_count += 1;
         }
 
-        {
-            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-                label: Some("steric_gpu_rod_render_pass"),
-                timestamp_writes: None,
-            });
-            pass.set_pipeline(&self.render_pipeline);
-            pass.set_bind_group(0, &self.bind_group, &[]);
-            pass.dispatch_workgroups(rod_gx, rod_gy, 1);
-        }
+        pass.set_pipeline(&self.render_pipeline);
+        pass.dispatch_workgroups(rod_gx, rod_gy, 1);
     }
 
     /// Non-blocking poll of any completed async telemetry staging slot (zero GPU stalls).

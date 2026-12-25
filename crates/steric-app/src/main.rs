@@ -748,8 +748,12 @@ impl WorkbenchState {
                 ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2000);
 
             if gpu_mode {
-                // Zero-copy WGSL compute stepping on the shared GPU device (up to 64 substeps/frame).
-                gpu_substeps = (target_steps as u32).clamp(1, 64);
+                // Zero-copy WGSL compute stepping on the shared GPU device, scaled to a ~6 ms
+                // per-frame rod-step budget (~2.4M rod-steps/frame) so both 2k-rod SRAM and
+                // 100k+ rod wafer fabrics sustain a smooth 60 fps viewport.
+                let rod_n = self.world.spec().rods.len().max(1);
+                let max_substeps = (2_400_000 / rod_n).clamp(8, 64) as u32;
+                gpu_substeps = (target_steps as u32).clamp(1, max_substeps);
             } else {
                 // Strict 6 ms wall-clock CPU physics budget keeps multi-hundred-rod CPUs at 60 fps.
                 let sim_start = Instant::now();
@@ -2136,9 +2140,16 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
 
         for bus in &st.pins.outputs {
             if bus.width() > 1 {
-                multi_out.push(bus.format_readout(&snap_fn));
-            } else if let Some(bit) = bus.bits.first() {
+                if multi_out.len() < 8 {
+                    multi_out.push(bus.format_readout(&snap_fn));
+                }
+            } else if single_out.len() < 6
+                && let Some(bit) = bus.bits.first()
+            {
                 single_out.push((bus.name.clone(), bit.decode(&snap_fn)));
+            }
+            if multi_out.len() >= 8 && single_out.len() >= 6 {
+                break;
             }
         }
 
