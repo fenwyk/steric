@@ -40,12 +40,12 @@ use lumina_ui::widgets::{
 };
 use steric_eda::{
     DrcSeverity, MirrorLayout, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram,
-    PendulumState, SequentialPdk, StlExportOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
-    assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
+    PendulumState, SequentialPdk, StlExportOptions, StreamingCpuOptions, VERILOG_TEMPLATES,
+    VerilogCompileOptions, assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
     disassemble_pendulum_instr, export_printable_assembly_stl, export_split_plates_stl,
     run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
     synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
-    synthesize_rev_alu4, synthesize_rev_risc4,
+    synthesize_rev_alu4, synthesize_rev_risc4, synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, LANDAUER_LIMIT_KT,
@@ -84,6 +84,7 @@ enum WorkbenchCircuit {
     Counter2Bit,
     AluCpu4Bit,
     ReversibleRisc4,
+    StreamingReversibleRisc4,
     ReversibleAlu4,
     CuccaroAdder4,
     ReversibleFredkin,
@@ -93,13 +94,14 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::AluCpu4Bit,
         Self::ReversibleRisc4,
+        Self::StreamingReversibleRisc4,
         Self::ReversibleAlu4,
         Self::CuccaroAdder4,
         Self::ReversibleFredkin,
@@ -117,6 +119,7 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Counter",
             Self::AluCpu4Bit => "4-Bit ALU CPU",
             Self::ReversibleRisc4 => "Pendulum Reversible CPU",
+            Self::StreamingReversibleRisc4 => "Streaming 8-Phase CPU",
             Self::ReversibleAlu4 => "Reversible 4-Bit ALU",
             Self::CuccaroAdder4 => "4-Bit Cuccaro Adder",
             Self::ReversibleFredkin => "Reversible Fredkin Gate",
@@ -135,6 +138,9 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
             Self::ReversibleRisc4 => "Pendulum Bijective RISC CPU (2-Tier PDK-1)",
+            Self::StreamingReversibleRisc4 => {
+                "Autonomous 8-Phase Streaming Reversible CPU (2-Tier 3D)"
+            }
             Self::ReversibleAlu4 => "Reversible 4-Bit Cuccaro ALU (2-Tier 3D)",
             Self::CuccaroAdder4 => "4-Bit Cuccaro Reversible Adder (2-Tier 3D)",
             Self::ReversibleFredkin => "Reversible Fredkin Gate (Sub-kT)",
@@ -182,6 +188,12 @@ impl WorkbenchCircuit {
                     .unwrap_or_else(|_| {
                         build_reversible_fredkin_gate(material, [true, true, false], 300.0)
                     })
+            }
+            Self::StreamingReversibleRisc4 => {
+                synthesize_streaming_rev_risc4(StreamingCpuOptions::single_core_flywheel(
+                    material, 240.0,
+                ))
+                .spec
             }
             Self::ReversibleAlu4 => {
                 let period = 2800.0;

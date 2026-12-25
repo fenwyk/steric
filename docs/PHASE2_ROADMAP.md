@@ -1,6 +1,6 @@
 # `steric` — Phase 2 Roadmap (Next Frontiers)
 
-> **Status:** In Progress — **P1 Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
+> **Status:** In Progress — **P1, P2, and P3 Visual Slice Shipped** (Follow-on to M1–M11 and Reversible Milestones R1–R5)  
 > **Baseline:** `steric` currently ships a verified reduced-unit BAOAB + Coulomb physics engine (`steric-sim`), Yosys/Verilog + Bennett/Bijective `RevNetlist` 2-Tier 3D Mirror EDA (`steric-eda`), `PDK-0` linear & `PDK-1` Merkle rotary fabrics (`rev_alu4`, `rev_risc4` Pendulum bijective CPU), coupled $Q = 10^6$ resonant flywheel energy recycling (`> 98%`), CSR/Rayon 10,240-rod scaling, and a 60 fps `lumina-ui` + `wgpu 31` desktop workbench (`steric-app`).
 
 ---
@@ -33,7 +33,7 @@ P1 (Browser WebGPU WASM Demo + Interactive Pendulum Assembly Editor)
 
 ---
 
-## P2 — Autonomous 8-Phase Streaming Reversible CPU & Entropy-Scrub Checkpoints
+## P2 — Autonomous 8-Phase Streaming Reversible CPU & Entropy-Scrub Checkpoints *(Done)*
 
 **Problem solved:** Bridges the gap between single-step retractile `rev_risc4` (`48` phases/instruction) and a continuously ticking `1 op/cycle` autonomous sub-`kT` processor capable of surviving rare thermal bit flips over billions of cycles.
 
@@ -51,7 +51,7 @@ P1 (Browser WebGPU WASM Demo + Interactive Pendulum Assembly Editor)
 
 **Problem solved:** Connects the reduced-order model directly to real atomistic MD data and physical desktop prototypes while making power-clock mechanics immediately visible in the 3D viewport.
 
-1. **Animated 3D Flywheel & Camshaft in `steric-app` (`renderer.rs`):**
+1. **Animated 3D Flywheel & Camshaft in `steric-app` (`renderer.rs`) *(Done)*:**
    - Render the rotating resonant flywheel rotor (driven live by `SimWorld::flywheel_state()`) and phase-offset eccentric camshaft lobes beside the circuit assembly so users can visually see flywheel rotation, slight load-induced phase dip, and elastic energy return.
 2. **Real Atomistic MD Parameter Fits (`steric-calibrate`):**
    - Execute the exported 320-atom LAMMPS AIREBO H-diamond(100) deck (`steric-calibrate --export-lammps`), archive the resulting PMF and phonon-drag CSV tables under `data/calibration/`, and replace initial nominal `diamond-nm` stiffness/bevel/drag constants with fitted MD parameters and provenance metadata.
