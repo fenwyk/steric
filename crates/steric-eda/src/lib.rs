@@ -21,8 +21,8 @@ pub use pdk::Pdk0Rules;
 pub use place_route::{SynthesizedLayout, place_and_route};
 pub use sequential::{
     SequentialGraph, SequentialLayout, SequentialPdk, build_accumulator_4bit_netlist,
-    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, lower_and_balance_sequential,
-    place_and_route_sequential, place_and_route_sequential_pdk1,
+    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_mini_risc_4bit_netlist,
+    lower_and_balance_sequential, place_and_route_sequential, place_and_route_sequential_pdk1,
     place_and_route_sequential_with_pdk,
 };
 
@@ -91,6 +91,26 @@ pub fn synthesize_2bit_adder(
         &balanced,
         Pdk0Rules::for_material(material),
         period_reduced,
+    ))
+}
+
+/// Synthesizes the 4-Bit 2-Register Mechanical Mini-RISC CPU (`R0`, `R1`, 4-bit CLA adder/subtractor)
+/// targeting either `PDK-0` linear rods or `PDK-1` Merkle rotary 4-bar linkages.
+///
+/// # Errors
+/// Returns [`NetlistError`] if lowering fails.
+pub fn synthesize_mini_risc_4bit(
+    material: MaterialPreset,
+    period_reduced: f64,
+    pdk: SequentialPdk,
+) -> Result<SequentialLayout, NetlistError> {
+    let nl = build_mini_risc_4bit_netlist();
+    let graph = lower_and_balance_sequential(&nl)?;
+    Ok(place_and_route_sequential_with_pdk(
+        &graph,
+        Pdk0Rules::for_material(material),
+        period_reduced,
+        pdk,
     ))
 }
 
@@ -819,5 +839,91 @@ mod tests {
             b_drc.is_empty(),
             "Bennett reversible counter step failed DRC: {b_drc:#?}"
         );
+    }
+
+    #[test]
+    fn mini_risc_4bit_computes_fibonacci_sequence_on_pdk1_at_300k() {
+        let rules = Pdk0Rules::for_material(MaterialPreset::DiamondNm);
+        let period = 200.0;
+        let mut layout =
+            synthesize_mini_risc_4bit(MaterialPreset::DiamondNm, period, SequentialPdk::Pdk1Rotary)
+                .unwrap();
+
+        let drc = run_full_drc(&layout.spec, rules);
+        assert!(
+            drc.is_empty(),
+            "Mini-RISC 4-bit CPU failed mechanical DRC: {drc:#?}"
+        );
+
+        // Program: alternate `dst = 0, 1, 0, 1, 0, 1` with `op0 = 0 (ADD), use_imm = 0`
+        // to compute Fibonacci: (0,1) -> (1,1) -> (1,2) -> (3,2) -> (3,5) -> (8,5) -> (8,13)!
+        let fib_steps: [(bool, u8, u8); 6] = [
+            (false, 1, 1),
+            (true, 1, 2),
+            (false, 3, 2),
+            (true, 3, 5),
+            (false, 8, 5),
+            (true, 8, 13),
+        ];
+
+        layout.set_input_in_spec("dst", fib_steps[0].0);
+        layout.set_input_in_spec("op0", false);
+        layout.set_input_in_spec("use_imm", false);
+
+        let mut world = SimWorld::new(layout.spec.clone(), 2026).unwrap();
+        world.set_trace_recording(0, 1);
+
+        let dt = world.dt_reduced();
+        let k_cycles = layout.cycles_per_state_step as f64;
+        let step_to_cycle = |world: &mut SimWorld, target_cycles: f64| {
+            let target_t = target_cycles * period;
+            let rem = (target_t - world.time_reduced()).max(0.0);
+            let n = (rem / dt).round() as u64;
+            world.step_n(n);
+        };
+
+        let read_regs = |layout: &SequentialLayout, world: &SimWorld| -> (u8, u8) {
+            let mut r0_val = 0u8;
+            let mut r1_val = 0u8;
+            for (name, rod, _) in &layout.state_rods {
+                let snap = world.rod_snapshot(*rod).unwrap();
+                assert!(
+                    snap.logic_level.is_some(),
+                    "Mini-RISC reg '{name}' indeterminate q={:.3}",
+                    snap.q
+                );
+                if snap.logic_level == Some(true) {
+                    if let Some(bit_s) = name.strip_prefix("r0_")
+                        && let Ok(bit) = bit_s.parse::<u8>()
+                    {
+                        r0_val |= 1 << bit;
+                    } else if let Some(bit_s) = name.strip_prefix("r1_")
+                        && let Ok(bit) = bit_s.parse::<u8>()
+                    {
+                        r1_val |= 1 << bit;
+                    }
+                }
+            }
+            (r0_val, r1_val)
+        };
+
+        // Check reset state (R0=0, R1=1).
+        step_to_cycle(&mut world, layout.sample_cycle_fraction);
+        assert_eq!(read_regs(&layout, &world), (0, 1));
+
+        for (idx, &(_, exp_r0, exp_r1)) in fib_steps.iter().enumerate() {
+            let finish_cycle = ((idx + 1) as f64) * k_cycles;
+            if let Some(&(next_dst, _, _)) = fib_steps.get(idx + 1) {
+                step_to_cycle(&mut world, finish_cycle - 0.10);
+                layout.set_input_live(&mut world, "dst", next_dst);
+            }
+            step_to_cycle(&mut world, finish_cycle + layout.sample_cycle_fraction);
+            let got = read_regs(&layout, &world);
+            assert_eq!(
+                got,
+                (exp_r0, exp_r1),
+                "Mini-RISC Fibonacci step #{idx} mismatch: expected ({exp_r0}, {exp_r1}), got {got:?}"
+            );
+        }
     }
 }

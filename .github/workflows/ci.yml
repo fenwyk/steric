@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-and-test:
+    name: Format, Clippy & Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy (strict)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run physics, calibration & EDA tests (release)
+        run: cargo test --release --workspace
+      - name: Run headless benchmarks
+        run: cargo run --release -p steric-sim --bin steric-bench

@@ -8,9 +8,9 @@ use std::path::PathBuf;
 use steric_eda::{
     DrcSeverity, Pdk0Rules, SequentialPdk, StlExportOptions, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_full_adder_netlist,
-    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
-    lower_and_balance, lower_and_balance_sequential, parse_yosys_json, place_and_route,
-    place_and_route_sequential_with_pdk, run_full_drc,
+    build_mini_risc_4bit_netlist, compute_layout_stats, export_printable_assembly_stl,
+    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, parse_yosys_json,
+    place_and_route, place_and_route_sequential_with_pdk, run_full_drc,
 };
 use steric_sim::MaterialPreset;
 
@@ -117,7 +117,7 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4|alu4] [--top MODULE]\n\
+                    "Usage: steric-eda [--yosys FILE | --builtin full-adder|counter2|acc4|alu4|risc4] [--top MODULE]\n\
                      \x20                 [--pdk pdk0|pdk1] [--material diamond|polymer] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--no-frame]\n\
@@ -150,6 +150,7 @@ fn main() {
             "counter2" | "counter-2bit" => build_counter_2bit_netlist(),
             "acc4" | "accumulator4" | "acc-4bit" => build_accumulator_4bit_netlist(),
             "alu4" | "alu-4bit" | "cpu4" => build_alu_cpu_4bit_netlist(),
+            "risc4" | "mini-risc" | "fib4" => build_mini_risc_4bit_netlist(),
             _ => build_full_adder_netlist(),
         }
     };

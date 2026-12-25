@@ -1,0 +1,53 @@
+# Mechanical PDKs & EDA Pipeline (`steric-eda`)
+
+`steric-eda` compiles standard Boolean netlists and **Yosys `write_json`** output (combinational or sequential `$_DFF_P_`) into DRC-clean, physically verified 3D mechanical layouts and 3D-printable STL assemblies.
+
+## 1. Mechanical Process Design Kits
+
+| Feature | `PDK-0` (Drexler Sliding Rods) | `PDK-1` (Merkle Rotary Linkages) |
+| :--- | :--- | :--- |
+| **Motion Primitive** | `MotionKind::Linear(Axis)` | `MotionKind::Rotary` (ring links) & `MotionKind::ParallelCrank` (4-bar coupler bars) |
+| **Bearings / Guides** | Slotted linear guide sleeves | Zero sliding sleeves — covalent rotary joints / pivot pins |
+| **2-Layer Fabric** | Even = X (`z = 0.0`), Odd = Y (`z = 0.52`) | Even = Lock bars (`z = 0.0`, cranks at `z = -0.40`), Odd = Balance bars (`z = 0.52`, cranks at `z = +0.92`) |
+| **Multi-Fanout Stroke** | Uniform `1.0` stroke along rod | Uniform `1.0` stroke chord (`R = 1.55`, `37.6°` sweep, `0.083` camber) via twin 4-bar cranks |
+
+## 2. Dual-Rail 4-Phase Sequential Synthesis
+
+In `ClockTopology::FourPhasePipelined`, forward-order reset forbids non-inverting (`BlockOnZero`) locks because downstream rods would collide on reset. To support arbitrary Boolean logic (including `XOR`, adders, ALUs, and CPUs) with pure `BlockOnOne` (`NOT`/`NOR2`) locks:
+
+1. **Dual-Rail Lowering (`sequential.rs`):** Every net is lowered to a matched-level complementary pair `(pos, neg)`:
+   - `NOT` is a zero-cost rail swap.
+   - `BUF` (+1 phase) is two `NOT` locks `(NOT(neg), NOT(pos))`.
+   - Every 2-input gate (`NOR2`, `OR2`, `AND2`, `NAND2`, `XOR2`, `XNOR2`, `ANDNOT2`) lowers to an exact uniform 2-phase `NOT`/`NOR2` subnetwork.
+2. **Zero-Latency Fan-Out Legalization:** A reverse-level pass clones any node driving more than `max_fanout = 6` downstream steric locks (including paired dual-rail primary inputs) with zero added clock cycles.
+3. **Zero-Overpass Feedback Closure:** Every `$_DFF_P_` register's next-state `D` pair is padded to odd level `4K - 1` (Phase 3, Y-layer `z = 0.52`) and closes straight onto Level 0 `Q` rods (Phase 0, X-layer `z = 0.0`) with zero extra routing layers.
+
+## 3. Barycenter Ordering & Folded 2D Floorplans
+
+`place_and_route_sequential_with_pdk` runs 4 alternating forward/backward **barycenter sweeps** to cluster connected rods, then selects a compact 2D topology:
+
+- **`K = 1` (4 levels, e.g. `counter2`):** Tight `2 × 2` square (`10.2 × 8.5 nm`).
+- **`K = 2..3` (8–12 levels, e.g. `acc4`):** 2-row U-turn racetrack (`37.0 × 36.0 nm`).
+- **`K >= 4` (16+ levels, e.g. `alu4`, `risc4`):** 4-row closed **`S`-serpentine** (`8` Y-bands × `w + 1` columns), placing the Phase-3 feedback spine directly adjacent to Level 0 (`C_0 → C_1`) for a near-square die (`187.0 × 201.8 nm` for the 581-rod 4-bit ALU CPU) with **0 DRC errors and 0 warnings**.
+
+## 4. Swept-AABB 3D Mechanical DRC (`drc.rs`)
+
+Every synthesized layout is checked across full `[0, 1]` travel for:
+- Rod-body vs. rod-body 3D clearance (including `ParallelCrank` circular camber)
+- Unplanned knob-vs-knob interference between non-interlocked rods
+- `PDK-1` crank-arm vs. crank-arm and crank-arm vs. bar collisions across all `37.6°` sweeps
+- Fan-out force budget (`<= 6`), Euler slenderness, and pipelined reset-safety polarity rules
+
+## 5. Printable STL Export & Verilog Workflow
+
+```bash
+# Built-in designs: full-adder | counter2 | acc4 | alu4 | risc4
+cargo run --release -p steric-eda --bin steric-eda -- \
+  --builtin counter2 --pdk pdk1 --material polymer \
+  --circuit counter2.json --split-plates ./plates_counter2
+
+# Open any synthesized circuit JSON directly in the 3D workbench:
+cargo run --release -p steric-app -- --load counter2.json
+```
+
+`--split-plates DIR` outputs separate support-free build plates laid flat on `z = 0.0 mm` (`plate_frame.stl`, `plate_rods.stl` with knobs oriented strictly `+Z`, `plate_cranks_pins.stl`, and `plate_camshaft.stl`). See `examples/verilog/synth.sh` for the Yosys Verilog RTL workflow.

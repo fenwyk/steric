@@ -5,10 +5,14 @@ use std::collections::VecDeque;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Fast, deterministic Xoshiro256++ PRNG (seeded via SplitMix64) for Langevin thermal baths.
+/// Fast, deterministic Xoshiro256++ PRNG (seeded via SplitMix64) paired with an exact
+/// 128-level Marsaglia-Tsang Ziggurat Gaussian sampler (98.9% branch-fast, zero `ln`/`sqrt`).
 #[derive(Debug, Clone)]
 struct FastRng {
     s: [u64; 4],
+    kn: [u64; 128],
+    wn: [f64; 128],
+    fn_: [f64; 128],
 }
 
 impl FastRng {
@@ -20,9 +24,37 @@ impl FastRng {
             z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
             z ^ (z >> 31)
         };
-        Self {
-            s: [next(), next(), next(), next()],
+        let s = [next(), next(), next(), next()];
+
+        // Build exact 128-level Marsaglia-Tsang Ziggurat tables for N(0, 1).
+        const R: f64 = 3.442_619_855_899;
+        const V: f64 = 9.912_563_035_262_17e-3;
+        const M1: f64 = (1_u64 << 53) as f64;
+
+        let mut kn = [0_u64; 128];
+        let mut wn = [0.0_f64; 128];
+        let mut fn_ = [0.0_f64; 128];
+
+        let mut dn = R;
+        let mut tn = R;
+        let q = V / (-0.5 * dn * dn).exp();
+
+        kn[0] = ((dn / q) * M1) as u64;
+        kn[1] = 0;
+        wn[0] = q / M1;
+        wn[127] = dn / M1;
+        fn_[0] = 1.0;
+        fn_[127] = (-0.5 * dn * dn).exp();
+
+        for i in (1..=126).rev() {
+            dn = (-2.0 * (V / dn + (-0.5 * dn * dn).exp()).ln()).sqrt();
+            kn[i + 1] = ((dn / tn) * M1) as u64;
+            tn = dn;
+            fn_[i] = (-0.5 * dn * dn).exp();
+            wn[i] = dn / M1;
         }
+
+        Self { s, kn, wn, fn_ }
     }
 
     #[inline]
@@ -41,13 +73,43 @@ impl FastRng {
         result
     }
 
-    /// Uniform float in `[-1.0, 1.0)`.
+    /// Uniform float in `(0.0, 1.0)`.
     #[inline]
-    fn next_sym_f64(&mut self) -> f64 {
-        // 53-bit precision uniform in [0, 1) mapped to [-1, 1).
+    fn next_unit_f64(&mut self) -> f64 {
         const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
-        let u = ((self.next_u64() >> 11) as f64) * SCALE;
-        2.0 * u - 1.0
+        (((self.next_u64() >> 11) as f64) + 0.5) * SCALE
+    }
+
+    /// Exact Ziggurat standard normal sample `N(0, 1)`.
+    #[inline]
+    fn sample_normal(&mut self) -> f64 {
+        const R: f64 = 3.442_619_855_899;
+        const INV_R: f64 = 1.0 / R;
+        loop {
+            let u = self.next_u64();
+            let i = (u & 127) as usize;
+            let sign = if (u & 128) != 0 { 1.0 } else { -1.0 };
+            let mag = u >> 11; // 53-bit unsigned integer
+            if mag < self.kn[i] {
+                return sign * (mag as f64) * self.wn[i];
+            }
+            if i == 0 {
+                // Exact Marsaglia exponential tail for |x| >= R.
+                loop {
+                    let x = -self.next_unit_f64().ln() * INV_R;
+                    let y = -self.next_unit_f64().ln();
+                    if 2.0 * y >= x * x {
+                        return sign * (R + x);
+                    }
+                }
+            }
+            let x = (mag as f64) * self.wn[i];
+            if self.fn_[i] + self.next_unit_f64() * (self.fn_[i - 1] - self.fn_[i])
+                < (-0.5 * x * x).exp()
+            {
+                return sign * x;
+            }
+        }
     }
 }
 
@@ -234,7 +296,6 @@ pub struct SimWorld {
     time: f64,
     step_count: u64,
     rng: FastRng,
-    normal_spare: Option<f64>,
 
     rods: Vec<CompiledRod>,
     drives: Vec<CompiledDrive>,
@@ -409,7 +470,6 @@ impl SimWorld {
             time: 0.0,
             step_count: 0,
             rng: FastRng::seed_from_u64(seed),
-            normal_spare: None,
             rods,
             drives,
             interlocks,
@@ -649,13 +709,23 @@ impl SimWorld {
 
     /// Advances the simulation by `steps` BAOAB integration steps.
     pub fn step_n(&mut self, steps: u64) {
-        for _ in 0..steps {
-            self.step_one();
+        if steps == 0 {
+            return;
+        }
+        let track_trace = self.trace_capacity > 0;
+        for s in 0..steps {
+            let is_last = s + 1 == steps;
+            let need_trace = track_trace && (self.step_count + 1).is_multiple_of(self.trace_stride);
+            self.step_inner(is_last || need_trace);
         }
     }
 
     /// Advances the simulation by one BAOAB step of length `self.dt`.
     pub fn step_one(&mut self) {
+        self.step_inner(true);
+    }
+
+    fn step_inner(&mut self, record_telemetry: bool) {
         let dt = self.dt;
         let half_dt = 0.5 * dt;
         let n = self.q.len();
@@ -667,7 +737,7 @@ impl SimWorld {
         }
 
         // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
-        let dq_step = self.apply_o_step(dt);
+        let dq_step = self.apply_o_step(dt, record_telemetry);
         self.energy.cumulative_dissipation += dq_step;
 
         // 3. Exact clock advance t -> t + dt at frozen midpoint q_1:
@@ -684,29 +754,32 @@ impl SimWorld {
         }
 
         // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
-        self.evaluate_forces_with_clock(&clk_next);
+        self.evaluate_forces_with_clock(&clk_next, record_telemetry);
         for i in 0..n {
             self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
         }
 
-        self.energy.kinetic = self.compute_kinetic();
         self.step_count += 1;
-
-        if self.trace_capacity > 0 && self.step_count.is_multiple_of(self.trace_stride) {
-            self.record_trace_frame();
+        if record_telemetry {
+            self.energy.kinetic = self.compute_kinetic();
+            if self.trace_capacity > 0 && self.step_count.is_multiple_of(self.trace_stride) {
+                self.record_trace_frame();
+            }
         }
     }
 
     /// Applies the midpoint O-step (nanoscale Langevin OU or macro Coulomb+viscous friction)
     /// and returns total heat dissipated to the environment during this step.
-    fn apply_o_step(&mut self, dt: f64) -> f64 {
+    fn apply_o_step(&mut self, dt: f64, record_telemetry: bool) -> f64 {
         let n = self.v.len();
         let mut total_dq = 0.0;
 
         match self.regime {
             Regime::Nanoscale { temp_k, drag_kgps } => {
                 if drag_kgps <= 0.0 {
-                    self.seg_diss_step.fill(0.0);
+                    if record_telemetry {
+                        self.seg_diss_step.fill(0.0);
+                    }
                     return 0.0;
                 }
                 if temp_k > 0.0 {
@@ -715,11 +788,13 @@ impl SimWorld {
                         let c = self.seg_ou_c[i];
                         let sigma = self.seg_ou_sigma[i];
                         let v_old = self.v[i];
-                        let xi = self.sample_standard_normal();
+                        let xi = self.rng.sample_normal();
                         let v_new = c * v_old + sigma * xi;
                         let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
                         self.v[i] = v_new;
-                        self.seg_diss_step[i] = dq;
+                        if record_telemetry {
+                            self.seg_diss_step[i] = dq;
+                        }
                         total_dq += dq;
                     }
                 } else {
@@ -730,7 +805,9 @@ impl SimWorld {
                         let v_new = c * v_old;
                         let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
                         self.v[i] = v_new;
-                        self.seg_diss_step[i] = dq;
+                        if record_telemetry {
+                            self.seg_diss_step[i] = dq;
+                        }
                         total_dq += dq;
                     }
                 }
@@ -846,28 +923,30 @@ impl SimWorld {
     fn clock_work_delta(&self, prev: &[[f64; 3]; 16], next: &[[f64; 3]; 16]) -> f64 {
         let mut dw = 0.0;
         for d in &self.drives {
+            if matches!(d.kind, DriveKind::ConstantTarget) {
+                continue;
+            }
+            let c0 = self.clock_from_table(prev, d.phase, d.channel);
+            let c1 = self.clock_from_table(next, d.phase, d.channel);
+            if c0 == c1 {
+                continue;
+            }
+            let qi = self.q[d.seg_idx];
             match d.kind {
                 DriveKind::ConstantTarget => {}
                 DriveKind::Bidirectional => {
-                    let qi = self.q[d.seg_idx];
-                    let c0 = self.clock_from_table(prev, d.phase, d.channel);
-                    let c1 = self.clock_from_table(next, d.phase, d.channel);
                     let d0 = qi - c0;
                     let d1 = qi - c1;
                     dw += 0.5 * d.stiffness * (d1 * d1 - d0 * d0);
                 }
                 DriveKind::PushForward => {
-                    let qi = self.q[d.seg_idx];
-                    let s0 = (self.clock_from_table(prev, d.phase, d.channel) - qi).max(0.0);
-                    let s1 = (self.clock_from_table(next, d.phase, d.channel) - qi).max(0.0);
+                    let s0 = (c0 - qi).max(0.0);
+                    let s1 = (c1 - qi).max(0.0);
                     dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
                 }
                 DriveKind::ResetBackward => {
-                    let qi = self.q[d.seg_idx];
-                    let s0 =
-                        (qi - (1.0 - self.clock_from_table(prev, d.phase, d.channel))).max(0.0);
-                    let s1 =
-                        (qi - (1.0 - self.clock_from_table(next, d.phase, d.channel))).max(0.0);
+                    let s0 = (qi - (1.0 - c0)).max(0.0);
+                    let s1 = (qi - (1.0 - c1)).max(0.0);
                     dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
                 }
             }
@@ -878,14 +957,19 @@ impl SimWorld {
     /// Evaluates all conservative forces and updates potential energy & active contact telemetry.
     fn evaluate_forces_and_potentials(&mut self, t: f64) {
         let clk = self.sample_clock_table(t);
-        self.evaluate_forces_with_clock(&clk);
+        self.evaluate_forces_with_clock(&clk, true);
     }
 
-    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 3]; 16]) {
+    fn evaluate_forces_with_clock(&mut self, clk: &[[f64; 3]; 16], record_telemetry: bool) {
+        let track_side_load = matches!(self.regime, Regime::Macro { .. });
         self.f_cons.fill(0.0);
-        self.seg_steric_force.fill(0.0);
-        self.seg_side_load.fill(0.0);
-        self.active_contacts.clear();
+        if record_telemetry {
+            self.seg_steric_force.fill(0.0);
+            self.active_contacts.clear();
+        }
+        if track_side_load {
+            self.seg_side_load.fill(0.0);
+        }
 
         let mut u_axial = 0.0;
         let mut u_detent = 0.0;
@@ -975,10 +1059,16 @@ impl SimWorld {
             }
         }
 
-        // 3. 2-body steric interlocks.
+        // 3. 2-body steric interlocks (inline AABB fast-reject skips ~85% of non-contacting pairs).
         for il in &self.interlocks {
             let qa = self.q[il.seg_a];
+            if qa <= il.a_range[0] || qa >= il.a_range[1] {
+                continue;
+            }
             let qb = self.q[il.seg_b];
+            if qb <= il.b_range[0] || qb >= il.b_range[1] {
+                continue;
+            }
             let contact: StericContact = eval_steric_box(
                 qa,
                 qb,
@@ -992,23 +1082,27 @@ impl SimWorld {
                 self.f_cons[il.seg_a] += contact.force_a;
                 self.f_cons[il.seg_b] += contact.force_b;
 
-                let fa_abs = contact.force_a.abs();
-                let fb_abs = contact.force_b.abs();
-                let f_mag = fa_abs.hypot(fb_abs);
-
-                self.seg_steric_force[il.seg_a] = self.seg_steric_force[il.seg_a].max(f_mag);
-                self.seg_steric_force[il.seg_b] = self.seg_steric_force[il.seg_b].max(f_mag);
-
-                // Side load on orthogonal guide sleeves + wedge pressure-angle normal amplification.
-                self.seg_side_load[il.seg_a] += fb_abs + fa_abs * il.tan_pressure;
-                self.seg_side_load[il.seg_b] += fa_abs + fb_abs * il.tan_pressure;
-
-                self.active_contacts.push(ActiveContact {
-                    interlock_idx: il.interlock_idx,
-                    world_anchor: il.world_anchor,
-                    penetration: contact.penetration,
-                    force_magnitude: f_mag,
-                });
+                if record_telemetry || track_side_load {
+                    let fa_abs = contact.force_a.abs();
+                    let fb_abs = contact.force_b.abs();
+                    if track_side_load {
+                        self.seg_side_load[il.seg_a] += fb_abs + fa_abs * il.tan_pressure;
+                        self.seg_side_load[il.seg_b] += fa_abs + fb_abs * il.tan_pressure;
+                    }
+                    if record_telemetry {
+                        let f_mag = fa_abs.hypot(fb_abs);
+                        self.seg_steric_force[il.seg_a] =
+                            self.seg_steric_force[il.seg_a].max(f_mag);
+                        self.seg_steric_force[il.seg_b] =
+                            self.seg_steric_force[il.seg_b].max(f_mag);
+                        self.active_contacts.push(ActiveContact {
+                            interlock_idx: il.interlock_idx,
+                            world_anchor: il.world_anchor,
+                            penetration: contact.penetration,
+                            force_magnitude: f_mag,
+                        });
+                    }
+                }
             }
         }
 
@@ -1025,24 +1119,6 @@ impl SimWorld {
             k += 0.5 * self.seg_mass[i] * self.v[i] * self.v[i];
         }
         k
-    }
-
-    /// Deterministic Marsaglia polar standard normal sample `N(0, 1)`.
-    #[inline]
-    fn sample_standard_normal(&mut self) -> f64 {
-        if let Some(z) = self.normal_spare.take() {
-            return z;
-        }
-        loop {
-            let u = self.rng.next_sym_f64();
-            let v = self.rng.next_sym_f64();
-            let s = u * u + v * v;
-            if s > 1.0e-15 && s < 1.0 {
-                let scale = (-2.0 * s.ln() / s).sqrt();
-                self.normal_spare = Some(v * scale);
-                return u * scale;
-            }
-        }
     }
 
     fn record_trace_frame(&mut self) {

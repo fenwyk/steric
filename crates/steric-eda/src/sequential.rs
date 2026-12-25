@@ -1345,3 +1345,106 @@ pub fn build_alu_cpu_4bit_netlist() -> Netlist {
 
     b.build()
 }
+
+/// Builds a 4-Bit 2-Register Mechanical Mini-RISC CPU (`mini_risc_4bit`) with general-purpose
+/// registers `R0[3:0]` (init `0`) and `R1[3:0]` (init `1`), operand muxes, a 4-bit Carry-Lookahead
+/// adder/subtractor, and write-back register demux.
+///
+/// Control inputs:
+/// - `dst`: `0` writes `R0`, `1` writes `R1`
+/// - `op0`: `0` = `ADD`, `1` = `SUB`
+/// - `use_imm`: `0` = register-register `R_dst <= R_dst +/- R_other`, `1` = `R_dst <= R_dst +/- IMM`
+/// - `imm0..imm3`: 4-bit immediate operand
+///
+/// Toggling `dst = 0, 1, 0, 1, 0, 1` with `op0 = 0, use_imm = 0` computes the Fibonacci sequence
+/// `(R0, R1) = (0,1) -> (1,1) -> (1,2) -> (3,2) -> (3,5) -> (8,5) -> (8,13)` physically!
+#[must_use]
+pub fn build_mini_risc_4bit_netlist() -> Netlist {
+    let mut b = crate::netlist::NetlistBuilder::new("mini_risc_4bit");
+    let dst = b.add_input("dst");
+    let op0 = b.add_input("op0");
+    let use_imm = b.add_input("use_imm");
+    let imm = [
+        b.add_input("imm0"),
+        b.add_input("imm1"),
+        b.add_input("imm2"),
+        b.add_input("imm3"),
+    ];
+
+    // Two 4-bit general-purpose registers: R0 initialized to 0 (0000), R1 initialized to 1 (0001).
+    let mut r0_ff = [0usize; 4];
+    let mut r0 = [0usize; 4];
+    let mut r1_ff = [0usize; 4];
+    let mut r1 = [0usize; 4];
+    for i in 0..4 {
+        let (f0, q0) = b.add_dff(format!("r0_{i}"), false);
+        let (f1, q1) = b.add_dff(format!("r1_{i}"), i == 0);
+        r0_ff[i] = f0;
+        r0[i] = q0;
+        r1_ff[i] = f1;
+        r1[i] = q1;
+    }
+
+    let dst_n = b.add_unary("dst_n", LogicGateKind::Not, dst);
+    let use_imm_n = b.add_unary("use_imm_n", LogicGateKind::Not, use_imm);
+
+    let mux2 = |b: &mut crate::netlist::NetlistBuilder,
+                tag: &str,
+                sel: usize,
+                sel_n: usize,
+                v0: usize,
+                v1: usize|
+     -> usize {
+        let a0 = b.add_binary(format!("{tag}_a0"), LogicGateKind::And2, sel_n, v0);
+        let a1 = b.add_binary(format!("{tag}_a1"), LogicGateKind::And2, sel, v1);
+        b.add_binary(tag, LogicGateKind::Or2, a0, a1)
+    };
+
+    // 1. Operand select (`a = R_dst`, `other = R_src`, `b_op = use_imm ? imm : other`).
+    let mut p = [0usize; 4];
+    let mut g = [0usize; 4];
+    for i in 0..4 {
+        let a_i = mux2(&mut b, &format!("opa{i}"), dst, dst_n, r0[i], r1[i]);
+        let other_i = mux2(&mut b, &format!("oth{i}"), dst, dst_n, r1[i], r0[i]);
+        let b_i = mux2(
+            &mut b,
+            &format!("opb{i}"),
+            use_imm,
+            use_imm_n,
+            other_i,
+            imm[i],
+        );
+        let b_eff = b.add_binary(format!("beff{i}"), LogicGateKind::Xor2, b_i, op0);
+        p[i] = b.add_binary(format!("p{i}"), LogicGateKind::Xor2, a_i, b_eff);
+        g[i] = b.add_binary(format!("g{i}"), LogicGateKind::And2, a_i, b_eff);
+    }
+
+    // 2. 4-bit Carry-Lookahead prefix tree.
+    let c0 = op0;
+    let p0_c0 = b.add_binary("p0_c0", LogicGateKind::And2, p[0], c0);
+    let c1 = b.add_binary("c1", LogicGateKind::Or2, g[0], p0_c0);
+
+    let p1_c1 = b.add_binary("p1_c1", LogicGateKind::And2, p[1], c1);
+    let c2 = b.add_binary("c2", LogicGateKind::Or2, g[1], p1_c1);
+
+    let p2_g1 = b.add_binary("p2_g1", LogicGateKind::And2, p[2], g[1]);
+    let g21 = b.add_binary("g21", LogicGateKind::Or2, g[2], p2_g1);
+    let p2_p1 = b.add_binary("p2_p1", LogicGateKind::And2, p[2], p[1]);
+    let p21_c1 = b.add_binary("p21_c1", LogicGateKind::And2, p2_p1, c1);
+    let c3 = b.add_binary("c3", LogicGateKind::Or2, g21, p21_c1);
+
+    let carries = [c0, c1, c2, c3];
+
+    // 3. Result & register-file write-back demux (`dst=0 -> write R0`, `dst=1 -> write R1`).
+    for i in 0..4 {
+        let res_i = b.add_binary(format!("res{i}"), LogicGateKind::Xor2, p[i], carries[i]);
+        let next_r0 = mux2(&mut b, &format!("wr0_{i}"), dst, dst_n, res_i, r0[i]);
+        let next_r1 = mux2(&mut b, &format!("wr1_{i}"), dst, dst_n, r1[i], res_i);
+        b.connect_dff_next(r0_ff[i], next_r0);
+        b.connect_dff_next(r1_ff[i], next_r1);
+        b.add_output(format!("r0_{i}"), r0[i]);
+        b.add_output(format!("r1_{i}"), r1[i]);
+    }
+
+    b.build()
+}

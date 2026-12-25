@@ -1,33 +1,44 @@
 # steric
 
-A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline, ground-truth MD calibration harness, and interactive 3D CAD workbench for nanomechanical rod logic (`PDK-0`) and Merkle rotary linkages (`PDK-1`).
+A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline, ground-truth MD calibration harness, and interactive 3D CAD workbench for nanomechanical rod logic (`PDK-0`), Merkle rotary linkages (`PDK-1`), and sub-Landauer reversible computing.
 
 ## Crates
 
-- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin & Velocity-Verlet solver, smooth 2D steric interlock SDF potentials, compliant multi-phase power-clocks (`Retractile` & `FourPhasePipelined`), exact First-Law energy accounting, `diamond-nm` and `polymer-mm` regimes, `PDK-0` sliding-rod, `PDK-1` Merkle rotary, and sub-`kT` reversible Fredkin/Bennett retractile circuits, adiabatic/thermal sweeps, and LAMMPS AIREBO / macro-friction calibration (`steric-calibrate`).
+- **`steric-sim`** — Pure-Rust headless physics core: SI-boundary / reduced-unit BAOAB Langevin (128-level Ziggurat Gaussian thermal bath + inline steric fast-reject) & Velocity-Verlet solver, smooth $C^1$ 2D steric interlock SDF potentials, compliant multi-phase power-clocks (`Retractile` & `FourPhasePipelined`), exact First-Law energy accounting, `diamond-nm` and `polymer-mm` regimes, `PDK-0` sliding-rod, `PDK-1` Merkle rotary, and sub-`kT` reversible Fredkin/Bennett circuits, adiabatic/thermal sweeps, and LAMMPS AIREBO / macro-friction calibration (`steric-calibrate`).
 - **`steric-eda`** — Yosys `write_json` ingestion (combinational + sequential `$_DFF_P_`), dual-rail pure-inverting steric lowering, zero-latency fan-out legalization, barycenter track ordering, 2D folded racetrack & 4-row `S`-serpentine zero-overpass 3D Place & Route targeting `PDK-0` and `PDK-1`, swept-AABB 3D mechanical DRC (linear, rotary & crank-arm clearance), layout footprint/mass stats, and printable watertight ASCII STL export + `--split-plates` bed packer (`steric-eda`).
-- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`), with GPU ID picking, 3D slice cutaways, collapsible timeline scrubber, live adiabatic/thermal sweep charts, programmable 4-bit ALU CPU controls, native JSON circuit loader (`--load FILE.json` / `Open JSON…`), and one-click printable `Export STL…`.
+- **`steric-app`** — Interactive 3D CAD workbench built on `lumina-ui` + a custom shared-device `wgpu 31` instanced renderer (`foreign_viewport`), with GPU ID picking, 3D slice cutaways, collapsible timeline scrubber, live adiabatic/thermal sweep charts, programmable 4-bit ALU CPU & reversible Fredkin controls, native JSON circuit loader (`--load FILE.json` / `Open JSON…`), and one-click printable `Export STL…`.
 
 ## Quick Start
 
 ```bash
-# Run all physics, calibration, and EDA verification tests
-cargo test
+# Run all physics, calibration, reversible sub-kT, and EDA verification tests
+cargo test --release --workspace
 
-# Run headless adiabatic dissipation & shift-register benchmarks
+# Run headless adiabatic sub-kT (Fredkin & Bennett) & shift-register benchmarks
 cargo run --release -p steric-sim --bin steric-bench
 
 # Export a runnable LAMMPS AIREBO diamond(100) calibration deck & fit compact parameters
 cargo run --release -p steric-sim --bin steric-calibrate -- --export-lammps ./md_deck --out calibrated.json
 
-# Synthesize a Yosys JSON netlist (or built-in full-adder, counter2, acc4, alu4) onto PDK-0 or PDK-1
+# Synthesize built-in designs (full-adder, counter2, acc4, alu4, risc4) onto PDK-0 or PDK-1
 cargo run --release -p steric-eda --bin steric-eda -- --builtin counter2 --pdk pdk1 --material polymer --split-plates ./plates_counter2
-cargo run --release -p steric-eda --bin steric-eda -- --builtin alu4 --pdk pdk1 --circuit alu4_pdk1.json --stl alu4_pdk1.stl
+cargo run --release -p steric-eda --bin steric-eda -- --builtin risc4 --pdk pdk1 --circuit risc4_pdk1.json
 
 # Or synthesize Verilog RTL via Yosys (examples/verilog/{full_adder,counter_2bit,alu_cpu_4bit}.v)
 ./examples/verilog/synth.sh counter_2bit pdk1 polymer
 
 # Launch the interactive 3D CAD workbench (or open any synthesized circuit JSON directly)
 cargo run --release -p steric-app
-cargo run --release -p steric-app -- --load alu4_pdk1.json
+cargo run --release -p steric-app -- --load risc4_pdk1.json
 ```
+
+## Documentation
+
+- [Physics & Unit Architecture](docs/PHYSICS_AND_UNITS.md) — SI/reduced scaling, BAOAB Langevin integration, First-Law audit, sub-Landauer Fredkin/Bennett scaling, and LAMMPS calibration.
+- [Mechanical PDKs & EDA Pipeline](docs/PDK_AND_EDA.md) — `PDK-0` vs. `PDK-1` 4-bar rotary linkages, dual-rail `$_DFF_P_` sequential synthesis, 4-row `S`-serpentine floorplanning, swept-AABB DRC, and `--split-plates` 3D printing.
+- [M1 Architecture Specification](docs/M1_SPEC.md) — Original design specification and acceptance gates.
+- [Verilog RTL Examples](examples/verilog/) — Combinational & sequential Verilog modules + Yosys synthesis script.
+
+## License
+
+Dual-licensed under either [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE) at your option.
