@@ -183,6 +183,8 @@ pub struct StericRenderer {
     contact_instances: wgpu::Buffer,
     contact_cap: usize,
     contact_count: u32,
+    rod_states_scratch: Vec<RodGpuState>,
+    contact_scratch: Vec<BoxInstance>,
 
     bounds_min: Vec3,
     bounds_max: Vec3,
@@ -507,6 +509,8 @@ impl StericRenderer {
             contact_instances,
             contact_cap,
             contact_count: 0,
+            rod_states_scratch: Vec::with_capacity(64),
+            contact_scratch: Vec::with_capacity(64),
             bounds_min: Vec3::splat(-4.0),
             bounds_max: Vec3::splat(4.0),
             camera: OrbitCamera::frame_circuit(spec),
@@ -747,7 +751,8 @@ impl StericRenderer {
         settings: ViewSettings,
     ) {
         let rod_count = world.spec().rods.len();
-        let mut states = Vec::with_capacity(rod_count);
+        self.rod_states_scratch.clear();
+        self.rod_states_scratch.reserve(rod_count);
         for (i, rod) in world.spec().rods.iter().enumerate() {
             let (angle_start, pivot, angle_sweep) = match rod.motion {
                 MotionKind::Linear(_) => (0.0, [0.0; 3], 0.0),
@@ -779,7 +784,7 @@ impl StericRenderer {
             } else {
                 (0.0, 0.0, 0.0)
             };
-            states.push(RodGpuState {
+            self.rod_states_scratch.push(RodGpuState {
                 q,
                 steric_force,
                 diss_rate,
@@ -790,18 +795,22 @@ impl StericRenderer {
                 angle_sweep,
             });
         }
-        if !states.is_empty() {
-            self.queue
-                .write_buffer(&self.rod_state_buf, 0, bytemuck::cast_slice(&states));
+        if !self.rod_states_scratch.is_empty() {
+            self.queue.write_buffer(
+                &self.rod_state_buf,
+                0,
+                bytemuck::cast_slice(&self.rod_states_scratch),
+            );
         }
 
         // Dynamic active steric contact glyphs (live or scrubbed historical frame).
         let contacts =
             scrub_frame.map_or_else(|| world.active_contacts(), |tf| tf.contacts.as_slice());
-        let mut glyph_insts = Vec::with_capacity(contacts.len());
+        self.contact_scratch.clear();
+        self.contact_scratch.reserve(contacts.len());
         for c in contacts {
             let s = (0.28 + (c.force_magnitude as f32 * 0.015).min(0.28)).clamp(0.26, 0.56);
-            glyph_insts.push(BoxInstance {
+            self.contact_scratch.push(BoxInstance {
                 base_center: c.world_anchor,
                 size: [s, s, s],
                 meta: 3 | (3 << 4), // axis=Static, kind=Contact
@@ -809,8 +818,8 @@ impl StericRenderer {
                 extra: c.force_magnitude as f32,
             });
         }
-        if glyph_insts.len() > self.contact_cap {
-            self.contact_cap = glyph_insts.len().next_power_of_two();
+        if self.contact_scratch.len() > self.contact_cap {
+            self.contact_cap = self.contact_scratch.len().next_power_of_two();
             self.contact_instances = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("steric_contacts"),
                 size: (self.contact_cap * std::mem::size_of::<BoxInstance>()) as u64,
@@ -818,12 +827,12 @@ impl StericRenderer {
                 mapped_at_creation: false,
             });
         }
-        self.contact_count = glyph_insts.len() as u32;
-        if !glyph_insts.is_empty() {
+        self.contact_count = self.contact_scratch.len() as u32;
+        if !self.contact_scratch.is_empty() {
             self.queue.write_buffer(
                 &self.contact_instances,
                 0,
-                bytemuck::cast_slice(&glyph_insts),
+                bytemuck::cast_slice(&self.contact_scratch),
             );
         }
 

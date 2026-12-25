@@ -149,6 +149,9 @@ struct WorkbenchState {
     fps_smooth: f32,
     drc_errors: usize,
     drc_warnings: usize,
+    cached_footprint_str: String,
+    rod_list_show_all: bool,
+    rod_list_page: usize,
 
     // Timeline scrubbing & cached sweep curves.
     scrub_index: Option<usize>,
@@ -204,6 +207,7 @@ impl WorkbenchState {
             .filter(|i| i.severity == DrcSeverity::Warning)
             .count();
 
+        let cached_footprint_str = format_footprint_str(&spec, material);
         let mut world = SimWorld::new(spec, 2026)?;
         let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
         let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
@@ -235,6 +239,9 @@ impl WorkbenchState {
             fps_smooth: 60.0,
             drc_errors,
             drc_warnings,
+            cached_footprint_str,
+            rod_list_show_all: false,
+            rod_list_page: 0,
             scrub_index: None,
             last_slider_frac: 1.0,
             adiabatic_points: Vec::new(),
@@ -252,6 +259,8 @@ impl WorkbenchState {
             .iter()
             .filter(|i| i.severity == DrcSeverity::Warning)
             .count();
+        self.cached_footprint_str = format_footprint_str(&spec, self.material);
+        self.rod_list_page = 0;
 
         if let Some(r) = self.renderer.as_mut() {
             r.load_circuit(&spec, reset_camera);
@@ -396,16 +405,29 @@ impl WorkbenchState {
 
     fn tick_and_render(&mut self) -> Option<wgpu::CommandBuffer> {
         let now = Instant::now();
-        let wall_dt = (now - self.last_frame).as_secs_f64().clamp(0.0005, 0.05);
+        let raw_wall_dt = (now - self.last_frame).as_secs_f64().clamp(0.0005, 0.25);
         self.last_frame = now;
-        let inst_fps = (1.0 / wall_dt) as f32;
+        let inst_fps = (1.0 / raw_wall_dt) as f32;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
 
         if self.playing && self.scrub_index.is_none() {
+            // Clamp sim dt and enforce a strict 6 ms wall-clock physics budget per frame so large
+            // multi-hundred-rod processors stay locked at 60+ fps without a spiral of death.
+            let sim_wall_dt = raw_wall_dt.min(0.025);
             let period = self.world.clock().period_reduced;
-            let sim_dt_budget = wall_dt * self.cycles_per_sec * period;
-            let steps = ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2500);
-            self.world.step_n(steps);
+            let sim_dt_budget = sim_wall_dt * self.cycles_per_sec * period;
+            let target_steps =
+                ((sim_dt_budget / self.world.dt_reduced()).round() as u64).clamp(1, 2000);
+            let sim_start = Instant::now();
+            let mut done = 0u64;
+            while done < target_steps {
+                let chunk = (target_steps - done).min(64);
+                self.world.step_n(chunk);
+                done += chunk;
+                if sim_start.elapsed().as_micros() >= 6_000 {
+                    break;
+                }
+            }
         }
 
         let scrub = self
@@ -513,7 +535,7 @@ fn main() {
                             let mut st = st_render.borrow_mut();
                             let cmd = st.tick_and_render();
                             let now = Instant::now();
-                            let sync = if (now - st.last_hud_sync).as_millis() >= 50 {
+                            let sync = if (now - st.last_hud_sync).as_millis() >= 100 {
                                 st.last_hud_sync = now;
                                 true
                             } else {
@@ -616,6 +638,12 @@ fn main() {
                 drc_errors,
                 drc_warnings,
                 footprint_str,
+                total_rod_count,
+                rod_list_show_all,
+                rod_list_page,
+                rod_list_page_count,
+                counter_badge,
+                alu_badge,
                 rod_rows,
                 selected_detail,
                 sparkline_samples,
@@ -628,27 +656,7 @@ fn main() {
                 let scrub = st.current_scrub_frame();
                 let energy = scrub.map_or_else(|| st.world.energy(), |tf| tf.energy);
                 let temp_k = st.world.regime().temperature_k();
-                let stats = compute_layout_stats(st.world.spec());
-                let footprint_str = match st.material {
-                    MaterialPreset::DiamondNm => {
-                        format!(
-                            "{:.1}×{:.1}×{:.1} nm ({} DOFs)",
-                            stats.bbox_stroke[0] as f64 * scale.length_m * 1e9,
-                            stats.bbox_stroke[1] as f64 * scale.length_m * 1e9,
-                            stats.bbox_stroke[2] as f64 * scale.length_m * 1e9,
-                            stats.total_segments
-                        )
-                    }
-                    MaterialPreset::PolymerMm => {
-                        format!(
-                            "{:.0}×{:.0}×{:.1} mm ({} DOFs)",
-                            stats.bbox_stroke[0] as f64 * scale.length_m * 1e3,
-                            stats.bbox_stroke[1] as f64 * scale.length_m * 1e3,
-                            stats.bbox_stroke[2] as f64 * scale.length_m * 1e3,
-                            stats.total_segments
-                        )
-                    }
-                };
+                let footprint_str = st.cached_footprint_str.clone();
 
                 let freq_hz = scale.freq_to_si(1.0 / clk.period_reduced);
                 let diss_si = scale.energy_to_si(energy.cumulative_dissipation);
@@ -703,10 +711,111 @@ fn main() {
                     }
                 };
 
-                let mut rows = Vec::with_capacity(st.world.spec().rods.len());
-                for (idx, r) in st.world.spec().rods.iter().enumerate() {
-                    if let Some(snap) = snap_for_rod(idx) {
-                        rows.push((idx, r.name.clone(), r.role, r.phase, snap));
+                let total_rod_count = st.world.spec().rods.len();
+                let rod_list_show_all = st.rod_list_show_all;
+                const ROD_PAGE_SIZE: usize = 28;
+                let rod_list_page_count = total_rod_count.div_ceil(ROD_PAGE_SIZE).max(1);
+                let rod_list_page = st.rod_list_page.min(rod_list_page_count - 1);
+
+                // Decode dual-rail counter / ALU register state directly from snapshots (O(N) cheap lookup,
+                // independent of rod list filtering/pagination).
+                let mut q_bits = [None; 4]; // q0, q0_n, q1, q1_n
+                let mut acc_p = [None; 4];
+                let mut acc_n = [None; 4];
+                if matches!(
+                    st.preset,
+                    WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
+                ) {
+                    for (idx, r) in st.world.spec().rods.iter().enumerate() {
+                        match r.name.as_str() {
+                            "q0" => q_bits[0] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "q0_n" => q_bits[1] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "q1" => q_bits[2] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "q1_n" => q_bits[3] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            _ => {}
+                        }
+                    }
+                } else if st.preset == WorkbenchCircuit::AluCpu4Bit {
+                    for (idx, r) in st.world.spec().rods.iter().enumerate() {
+                        match r.name.as_str() {
+                            "acc0" => acc_p[0] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc0_n" => acc_n[0] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc1" => acc_p[1] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc1_n" => acc_n[1] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc2" => acc_p[2] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc2_n" => acc_n[2] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc3" => acc_p[3] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            "acc3_n" => acc_n[3] = snap_for_rod(idx).and_then(|s| s.logic_level),
+                            _ => {}
+                        }
+                    }
+                }
+                let counter_badge = match (q_bits[2], q_bits[3], q_bits[0], q_bits[1]) {
+                    (Some(b1), Some(b1n), Some(b0), Some(b0n)) if b1 != b1n && b0 != b0n => {
+                        let val = (u8::from(b1) << 1) | u8::from(b0);
+                        (
+                            format!("Counter Q: {}{} ({val})", u8::from(b1), u8::from(b0)),
+                            Color::rgb(46, 199, 158),
+                        )
+                    }
+                    _ => (
+                        "Counter Q: φ0 reset (in φ1–φ3)".to_owned(),
+                        Color::rgb(235, 163, 51),
+                    ),
+                };
+                let mut acc_valid = true;
+                let mut acc_val = 0u8;
+                for bit in 0..4 {
+                    match (acc_p[bit], acc_n[bit]) {
+                        (Some(p), Some(n)) if p != n => {
+                            if p {
+                                acc_val |= 1 << bit;
+                            }
+                        }
+                        _ => acc_valid = false,
+                    }
+                }
+                let alu_badge = if acc_valid {
+                    (
+                        format!("ACC: {:04b} ({acc_val} / 0x{acc_val:X})", acc_val),
+                        Color::rgb(46, 199, 158),
+                    )
+                } else {
+                    (
+                        "ACC: φ0 reset (in pipeline)".to_owned(),
+                        Color::rgb(235, 163, 51),
+                    )
+                };
+
+                // Build at most `ROD_PAGE_SIZE` visible rows so large CPUs (500–1,200+ rods) never
+                // stall UI layout by rebuilding thousands of DOM widgets per HUD tick.
+                let mut rows = Vec::with_capacity(ROD_PAGE_SIZE.min(total_rod_count));
+                if total_rod_count <= 48 {
+                    for (idx, r) in st.world.spec().rods.iter().enumerate() {
+                        if let Some(snap) = snap_for_rod(idx) {
+                            rows.push((idx, r.name.clone(), r.role, r.phase, snap));
+                        }
+                    }
+                } else if !rod_list_show_all {
+                    for (idx, r) in st.world.spec().rods.iter().enumerate() {
+                        let is_key = r.role == RodRole::Input
+                            || r.role == RodRole::Output
+                            || st.settings.selected_rod == Some(idx);
+                        if is_key && let Some(snap) = snap_for_rod(idx) {
+                            rows.push((idx, r.name.clone(), r.role, r.phase, snap));
+                            if rows.len() >= 40 {
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let start = rod_list_page * ROD_PAGE_SIZE;
+                    let end = (start + ROD_PAGE_SIZE).min(total_rod_count);
+                    for (idx, r) in st.world.spec().rods[start..end].iter().enumerate() {
+                        let rod_idx = start + idx;
+                        if let Some(snap) = snap_for_rod(rod_idx) {
+                            rows.push((rod_idx, r.name.clone(), r.role, r.phase, snap));
+                        }
                     }
                 }
 
@@ -842,6 +951,12 @@ fn main() {
                     st.drc_errors,
                     st.drc_warnings,
                     footprint_str,
+                    total_rod_count,
+                    rod_list_show_all,
+                    rod_list_page,
+                    rod_list_page_count,
+                    counter_badge,
+                    alu_badge,
                     rows,
                     sel_detail,
                     spark,
@@ -1153,32 +1268,7 @@ fn main() {
                     WorkbenchCircuit::Counter2Bit | WorkbenchCircuit::RotaryCounter2Bit
                 )
             {
-                let mut q0_p: Option<bool> = None;
-                let mut q0_n: Option<bool> = None;
-                let mut q1_p: Option<bool> = None;
-                let mut q1_n: Option<bool> = None;
-                for (_, name, _, _, snap) in &rod_rows {
-                    match name.as_str() {
-                        "q0" => q0_p = snap.logic_level,
-                        "q0_n" => q0_n = snap.logic_level,
-                        "q1" => q1_p = snap.logic_level,
-                        "q1_n" => q1_n = snap.logic_level,
-                        _ => {}
-                    }
-                }
-                let (state_text, badge_col) = match (q1_p, q1_n, q0_p, q0_n) {
-                    (Some(b1), Some(b1n), Some(b0), Some(b0n)) if b1 != b1n && b0 != b0n => {
-                        let val = (u8::from(b1) << 1) | u8::from(b0);
-                        (
-                            format!("Counter Q: {}{} ({val})", u8::from(b1), u8::from(b0)),
-                            Color::rgb(46, 199, 158),
-                        )
-                    }
-                    _ => (
-                        "Counter Q: φ0 reset (in φ1–φ3)".to_owned(),
-                        Color::rgb(235, 163, 51),
-                    ),
-                };
+                let (state_text, badge_col) = counter_badge;
                 left_items.push(
                     hstack([label(state_text)
                         .caption()
@@ -1196,44 +1286,7 @@ fn main() {
                     }),
                 );
             } else if !is_custom_loaded && preset == WorkbenchCircuit::AluCpu4Bit {
-                let mut acc_p = [None; 4];
-                let mut acc_n = [None; 4];
-                for (_, name, _, _, snap) in &rod_rows {
-                    match name.as_str() {
-                        "acc0" => acc_p[0] = snap.logic_level,
-                        "acc0_n" => acc_n[0] = snap.logic_level,
-                        "acc1" => acc_p[1] = snap.logic_level,
-                        "acc1_n" => acc_n[1] = snap.logic_level,
-                        "acc2" => acc_p[2] = snap.logic_level,
-                        "acc2_n" => acc_n[2] = snap.logic_level,
-                        "acc3" => acc_p[3] = snap.logic_level,
-                        "acc3_n" => acc_n[3] = snap.logic_level,
-                        _ => {}
-                    }
-                }
-                let mut valid = true;
-                let mut acc_val = 0u8;
-                for bit in 0..4 {
-                    match (acc_p[bit], acc_n[bit]) {
-                        (Some(p), Some(n)) if p != n => {
-                            if p {
-                                acc_val |= 1 << bit;
-                            }
-                        }
-                        _ => valid = false,
-                    }
-                }
-                let (acc_text, badge_col) = if valid {
-                    (
-                        format!("ACC: {:04b} ({acc_val} / 0x{acc_val:X})", acc_val),
-                        Color::rgb(46, 199, 158),
-                    )
-                } else {
-                    (
-                        "ACC: φ0 reset (in pipeline)".to_owned(),
-                        Color::rgb(235, 163, 51),
-                    )
-                };
+                let (acc_text, badge_col) = alu_badge;
                 left_items.push(
                     hstack([label(acc_text)
                         .caption()
@@ -1406,12 +1459,66 @@ fn main() {
             );
 
             left_items.push(hairline(tc.border));
-            left_items.push(
-                label(format!("Rods ({})", rod_rows.len()))
-                    .caption()
-                    .secondary()
-                    .build(),
-            );
+            if total_rod_count > 48 {
+                let mut hdr_items: Vec<View> = vec![
+                    label(format!("Rods ({total_rod_count})"))
+                        .caption()
+                        .secondary()
+                        .build(),
+                    spacer().into(),
+                    button(if rod_list_show_all {
+                        "Key I/O"
+                    } else {
+                        "Browse All"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .build()
+                    .on_click(clone!([state, hud_tick], move || {
+                        let mut st = state.borrow_mut();
+                        st.rod_list_show_all = !st.rod_list_show_all;
+                        st.rod_list_page = 0;
+                        hud_tick.update(|t| *t = t.wrapping_add(1));
+                    })),
+                ];
+                if rod_list_show_all {
+                    hdr_items.push(button("‹").variant(ButtonVariant::Ghost).build().on_click(
+                        clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            st.rod_list_page = st.rod_list_page.saturating_sub(1);
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        }),
+                    ));
+                    hdr_items.push(
+                        label(format!("{}/{rod_list_page_count}", rod_list_page + 1))
+                            .caption()
+                            .monospace()
+                            .secondary()
+                            .build(),
+                    );
+                    hdr_items.push(button("›").variant(ButtonVariant::Ghost).build().on_click(
+                        clone!([state, hud_tick], move || {
+                            let mut st = state.borrow_mut();
+                            if st.rod_list_page + 1 < rod_list_page_count {
+                                st.rod_list_page += 1;
+                            }
+                            hud_tick.update(|t| *t = t.wrapping_add(1));
+                        }),
+                    ));
+                }
+                left_items.push(with_control_size(ControlSize::Small, || {
+                    hstack(hdr_items)
+                        .align(AlignItems::Center)
+                        .gap(Space::Xs)
+                        .build()
+                }));
+            } else {
+                left_items.push(
+                    label(format!("Rods ({total_rod_count})"))
+                        .caption()
+                        .secondary()
+                        .build(),
+                );
+            }
 
             let mut rod_list_views = Vec::with_capacity(rod_rows.len());
             for (idx, name, role, phase, snap) in rod_rows {
@@ -2064,6 +2171,31 @@ fn main() {
 
     if let Err(err) = app_result {
         eprintln!("steric-app failed: {err}");
+    }
+}
+
+fn format_footprint_str(spec: &CircuitSpec, material: MaterialPreset) -> String {
+    let scale = spec.scale;
+    let stats = compute_layout_stats(spec);
+    match material {
+        MaterialPreset::DiamondNm => {
+            format!(
+                "{:.1}×{:.1}×{:.1} nm ({} DOFs)",
+                stats.bbox_stroke[0] as f64 * scale.length_m * 1e9,
+                stats.bbox_stroke[1] as f64 * scale.length_m * 1e9,
+                stats.bbox_stroke[2] as f64 * scale.length_m * 1e9,
+                stats.total_segments
+            )
+        }
+        MaterialPreset::PolymerMm => {
+            format!(
+                "{:.0}×{:.0}×{:.1} mm ({} DOFs)",
+                stats.bbox_stroke[0] as f64 * scale.length_m * 1e3,
+                stats.bbox_stroke[1] as f64 * scale.length_m * 1e3,
+                stats.bbox_stroke[2] as f64 * scale.length_m * 1e3,
+                stats.total_segments
+            )
+        }
     }
 }
 
