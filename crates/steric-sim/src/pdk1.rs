@@ -203,6 +203,7 @@ pub fn build_merkle_rotary_shift_register(
                 .with_description("Phase-0 rotary balance link storing circulating bit 1"),
         ],
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     }
 }
 

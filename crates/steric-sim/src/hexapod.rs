@@ -1114,6 +1114,7 @@ mod tests {
             steric_wall_law: Default::default(),
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 42).expect("build world");
@@ -1262,6 +1263,7 @@ mod tests {
             steric_wall_law: Default::default(),
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 7).expect("build jammed world");
@@ -1387,6 +1389,7 @@ mod tests {
             steric_wall_law: Default::default(),
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 123).expect("build clocked world");

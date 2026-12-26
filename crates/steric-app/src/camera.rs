@@ -101,6 +101,15 @@ impl OrbitCamera {
         let span = base_radius.max(3.0) * 2.6;
         self.distance = (span / (0.5 * self.fov_y).sin() * 0.85).clamp(7.0, 380.0);
     }
+
+    /// Repositions the camera to frame any coupled external mechanism at a clean 3/4 CAD angle.
+    pub fn frame_point(&mut self, center: Vec3, span: f32) {
+        self.target = center;
+        self.yaw = -0.72;
+        self.pitch = 0.46;
+        let r = span.max(4.0);
+        self.distance = (r / (0.5 * self.fov_y).sin() * 0.82).clamp(6.0, 480.0);
+    }
 }
 
 /// Computes the world-space `(min, max)` bounding box of a [`CircuitSpec`].

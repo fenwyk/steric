@@ -119,6 +119,7 @@ use crate::checkpoint::{
 };
 use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
 use crate::hexapod::{HexapodRuntime, HexapodSnapshot, HexapodSpec};
+use crate::mechanisms::{MechanismRuntime, MechanismSnapshot};
 use crate::model::{CircuitSpec, DriveKind, Regime, RodRole};
 use crate::steric::{StericContact, eval_steric_box_with_cubic};
 use crate::units::UnitScale;
@@ -293,6 +294,9 @@ pub struct TraceFrame {
     /// Coupled overhead XY gantry + 6-DOF Stewart hexapod state at this instant (when active).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hexapod: Option<HexapodSnapshot>,
+    /// Coupled external nanomechanical assembly snapshots at this instant.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanisms: Vec<MechanismSnapshot>,
 }
 
 /// Internal compiled rod metadata.
@@ -397,6 +401,8 @@ pub struct SimWorld {
     hexapod: Option<HexapodRuntime>,
     saved_input_drives: Vec<(usize, f64)>,
     saved_input_detents: Vec<(usize, f64)>,
+    // Coupled external mechanisms (sorting rotors, valves, articulated arms, custom visual rigs).
+    mechanisms: Vec<MechanismRuntime>,
 
     trace: VecDeque<TraceFrame>,
     trace_capacity: usize,
@@ -645,6 +651,7 @@ impl SimWorld {
             hexapod: None,
             saved_input_drives: Vec::new(),
             saved_input_detents: Vec::new(),
+            mechanisms: Vec::new(),
             trace: VecDeque::with_capacity(512),
             trace_capacity: 512,
             trace_stride: 10,
@@ -654,14 +661,26 @@ impl SimWorld {
         if let Some(hex_spec) = world.spec.hexapod_actuator.clone() {
             world.enable_hexapod_actuator(hex_spec);
         }
+        let (mech_temp_k, mech_conservative) = world.regime_temp_and_conservative();
+        let mech_specs = world.spec.mechanisms.clone();
+        world.mechanisms = mech_specs
+            .into_iter()
+            .map(|ms| {
+                MechanismRuntime::from_spec(
+                    ms,
+                    &world.spec,
+                    world.scale,
+                    world.dt,
+                    mech_temp_k,
+                    mech_conservative,
+                )
+            })
+            .collect();
         world.evaluate_forces_and_potentials(0.0);
         world.energy.kinetic = world.compute_kinetic();
         world.energy.flywheel_kinetic =
             0.5 * world.fw_inertia_red * world.fw_omega * world.fw_omega;
-        world.energy.actuator_kinetic = world
-            .hexapod
-            .as_ref()
-            .map_or(0.0, HexapodRuntime::kinetic_energy);
+        world.energy.actuator_kinetic = world.compute_actuator_kinetic();
         world.energy.initial_mechanical = world.energy.mechanical();
         world.energy.cumulative_clock_work = 0.0;
         world.energy.external_drive_work = 0.0;
@@ -707,20 +726,71 @@ impl SimWorld {
                 self.seg_ou_sigma[i] = sigma;
             }
         }
+        let (temp_k, conservative) = self.regime_temp_and_conservative();
         if let Some(hex) = &mut self.hexapod {
-            let (temp_k, conservative) = match self.regime {
-                Regime::Nanoscale { temp_k, drag_kgps } => {
-                    (temp_k, drag_kgps <= 0.0 && temp_k <= 0.0)
-                }
-                Regime::MemsFlexure {
-                    temp_k,
-                    squeeze_drag_kgps,
-                    ..
-                } => (temp_k, squeeze_drag_kgps <= 0.0 && temp_k <= 0.0),
-                Regime::Macro { .. } => (0.0, false),
-            };
             hex.rebuild_thermostat(self.scale, self.dt, temp_k, conservative);
         }
+        for mech in &mut self.mechanisms {
+            mech.rebuild_thermostat(self.scale, self.dt, temp_k, conservative);
+        }
+    }
+
+    const fn regime_temp_and_conservative(&self) -> (f64, bool) {
+        match self.regime {
+            Regime::Nanoscale { temp_k, drag_kgps } => (temp_k, drag_kgps <= 0.0 && temp_k <= 0.0),
+            Regime::MemsFlexure {
+                temp_k,
+                squeeze_drag_kgps,
+                ..
+            } => (temp_k, squeeze_drag_kgps <= 0.0 && temp_k <= 0.0),
+            Regime::Macro { .. } => (0.0, false),
+        }
+    }
+
+    fn compute_actuator_kinetic(&self) -> f64 {
+        let hex_k = self
+            .hexapod
+            .as_ref()
+            .map_or(0.0, HexapodRuntime::kinetic_energy);
+        let mech_k: f64 = self
+            .mechanisms
+            .iter()
+            .map(MechanismRuntime::kinetic_energy)
+            .sum();
+        hex_k + mech_k
+    }
+
+    /// Returns `true` if any coupled external mechanisms (`SortingRotor`, `LinearValve`,
+    /// `ArticulatedArm`, `CustomVisualRig`) are attached to this simulation.
+    #[must_use]
+    pub fn has_mechanisms(&self) -> bool {
+        !self.mechanisms.is_empty()
+    }
+
+    /// Returns `true` when either the 6-DOF hexapod actuator or any coupled external mechanism
+    /// is active (requiring CPU coupled BAOAB integration).
+    #[must_use]
+    pub fn has_coupled_actuators(&self) -> bool {
+        self.hexapod.is_some() || !self.mechanisms.is_empty()
+    }
+
+    /// Returns live solved snapshots of all coupled external nanomechanical assemblies.
+    #[must_use]
+    pub fn mechanism_snapshots(&self) -> Vec<MechanismSnapshot> {
+        if self.mechanisms.is_empty() {
+            return Vec::new();
+        }
+        let hex_snap = self.hexapod_snapshot();
+        let rod_q = |rod_idx: usize| {
+            self.rods
+                .get(rod_idx)
+                .and_then(|r| self.q.get(r.seg_start).copied())
+                .unwrap_or(0.0)
+        };
+        self.mechanisms
+            .iter()
+            .map(|m| m.snapshot(&self.spec, &rod_q, &self.mechanisms, hex_snap.as_ref()))
+            .collect()
     }
 
     /// Enables the coupled overhead XY gantry + 6-DOF diamondoid Stewart Platform hexapod
@@ -945,10 +1015,7 @@ impl SimWorld {
     pub fn reset_energy_counters(&mut self) {
         self.energy.kinetic = self.compute_kinetic();
         self.energy.flywheel_kinetic = 0.5 * self.fw_inertia_red * self.fw_omega * self.fw_omega;
-        self.energy.actuator_kinetic = self
-            .hexapod
-            .as_ref()
-            .map_or(0.0, HexapodRuntime::kinetic_energy);
+        self.energy.actuator_kinetic = self.compute_actuator_kinetic();
         self.energy.initial_mechanical = self.energy.mechanical();
         self.energy.cumulative_clock_work = 0.0;
         self.energy.cumulative_dissipation = 0.0;
@@ -1233,18 +1300,22 @@ impl SimWorld {
                         hex.tip_pos[a] += half_dt * hex.tip_vel[a];
                     }
                 }
+                for mech in &mut self.mechanisms {
+                    mech.step_b_a1(half_dt);
+                }
 
                 // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
                 let dq_step = self.apply_o_step(dt, record_telemetry);
                 self.energy.cumulative_dissipation += dq_step;
 
-                // 3. Exact clock & hexapod command advance t -> t + dt at frozen midpoint q_1:
+                // 3. Exact clock, hexapod, and external mechanism midpoint advance at frozen q_1:
                 //    dW = U(q_1, t + dt) - U(q_1, t) guarantees exact First-Law energy balance.
                 let t_next = self.time + dt;
                 let clk_prev = self.sample_clock_table_at_u(self.clock.cycle_fraction(self.time));
                 let clk_next = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_next));
                 self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
                 self.advance_hexapod_command_midpoint(dt);
+                self.step_mechanisms_midpoint(dt);
                 self.time = t_next;
 
                 // 4. A2 (second half drift).
@@ -1256,6 +1327,9 @@ impl SimWorld {
                         hex.tip_pos[a] += half_dt * hex.tip_vel[a];
                     }
                 }
+                for mech in &mut self.mechanisms {
+                    mech.step_a2(half_dt);
+                }
 
                 // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
                 self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
@@ -1266,8 +1340,11 @@ impl SimWorld {
                     for a in 0..3 {
                         hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
                     }
-                    self.energy.actuator_kinetic = hex.kinetic_energy();
                 }
+                for mech in &mut self.mechanisms {
+                    mech.step_b2(half_dt);
+                }
+                self.energy.actuator_kinetic = self.compute_actuator_kinetic();
             }
             ClockDriveMode::ResonantFlywheel {
                 quality_factor,
@@ -1288,6 +1365,9 @@ impl SimWorld {
                         hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
                         hex.tip_pos[a] += half_dt * hex.tip_vel[a];
                     }
+                }
+                for mech in &mut self.mechanisms {
+                    mech.step_b_a1(half_dt);
                 }
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_theta += half_dt * self.fw_omega;
@@ -1315,6 +1395,7 @@ impl SimWorld {
                 self.energy.flywheel_bearing_loss += dq_bearing;
                 self.energy.external_drive_work += dw_ext;
                 self.advance_hexapod_command_midpoint(dt);
+                self.step_mechanisms_midpoint(dt);
 
                 // 3. Coupled A2 (second half drift).
                 for i in 0..n {
@@ -1324,6 +1405,9 @@ impl SimWorld {
                     for a in 0..3 {
                         hex.tip_pos[a] += half_dt * hex.tip_vel[a];
                     }
+                }
+                for mech in &mut self.mechanisms {
+                    mech.step_a2(half_dt);
                 }
                 self.fw_theta += half_dt * self.fw_omega;
                 self.time += dt;
@@ -1350,8 +1434,11 @@ impl SimWorld {
                     for a in 0..3 {
                         hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
                     }
-                    self.energy.actuator_kinetic = hex.kinetic_energy();
                 }
+                for mech in &mut self.mechanisms {
+                    mech.step_b2(half_dt);
+                }
+                self.energy.actuator_kinetic = self.compute_actuator_kinetic();
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_omega_min = self.fw_omega_min.min(self.fw_omega);
                 self.fw_omega_max = self.fw_omega_max.max(self.fw_omega);
@@ -1383,6 +1470,36 @@ impl SimWorld {
         let u_after = hex.spring_energy();
         self.energy.external_drive_work += u_after - u_before;
         self.hexapod = Some(hex);
+    }
+
+    fn step_mechanisms_midpoint(&mut self, dt: f64) {
+        if self.mechanisms.is_empty() {
+            return;
+        }
+        let (_, conservative) = self.regime_temp_and_conservative();
+        let period = self.clock.period_reduced;
+        let mut dq_total = 0.0;
+        let mut dw_total = 0.0;
+        let rods = &self.rods;
+        let q = &self.q;
+        let rng = &mut self.rng;
+        for mech in &mut self.mechanisms {
+            let (dq, dw) = mech.step_midpoint(
+                dt,
+                period,
+                conservative,
+                &|rod_idx| {
+                    rods.get(rod_idx)
+                        .and_then(|r| q.get(r.seg_start).copied())
+                        .unwrap_or(0.0)
+                },
+                &mut || rng.sample_normal(),
+            );
+            dq_total += dq;
+            dw_total += dw;
+        }
+        self.energy.cumulative_dissipation += dq_total;
+        self.energy.external_drive_work += dw_total;
     }
 
     /// Applies the midpoint O-step (nanoscale Langevin OU or macro Coulomb+viscous friction)
@@ -2038,6 +2155,18 @@ impl SimWorld {
             self.hexapod = Some(hex);
         }
 
+        // 5. Coupled external nanomechanical assemblies (sorting rotors, valves, articulated arms).
+        if !self.mechanisms.is_empty() {
+            let rods = &self.rods;
+            for mech in &mut self.mechanisms {
+                u_actuator += mech.evaluate_forces(
+                    &|r| rods.get(r).map_or(0, |cr| cr.seg_start),
+                    &self.q,
+                    &mut self.f_cons,
+                );
+            }
+        }
+
         self.energy.u_axial = u_axial;
         self.energy.u_detent = u_detent;
         self.energy.u_stop = u_stop;
@@ -2096,6 +2225,7 @@ impl SimWorld {
                 ClockDriveMode::ResonantFlywheel { .. } => Some(self.fw_omega as f32),
             },
             hexapod: self.hexapod_snapshot(),
+            mechanisms: self.mechanism_snapshots(),
         });
     }
 }
@@ -2181,6 +2311,7 @@ mod tests {
             steric_wall_law: crate::steric::StericWallLaw::Linear,
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 42).unwrap();
@@ -2250,6 +2381,7 @@ mod tests {
             steric_wall_law: crate::steric::StericWallLaw::Linear,
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 1337).unwrap();

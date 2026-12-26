@@ -995,6 +995,7 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
         steric_wall_law: steric_sim::StericWallLaw::Linear,
         io_metadata,
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     };
 
     let audit = RevCircuitAudit {

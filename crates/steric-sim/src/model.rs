@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::clock::{ClockChannel, ClockSchedule};
 use crate::hexapod::HexapodSpec;
+use crate::mechanisms::ExternalMechanismSpec;
 use crate::steric::StericWallLaw;
 use crate::units::UnitScale;
 
@@ -477,6 +478,10 @@ pub struct CircuitSpec {
     /// Optional coupled overhead XY gantry + 6-DOF diamondoid Stewart Platform hexapod actuator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hexapod_actuator: Option<HexapodSpec>,
+    /// Optional coupled external nanomechanical assemblies (sorting rotors, linear valves,
+    /// articulated robotic arms, and data-driven custom visual rigs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mechanisms: Vec<ExternalMechanismSpec>,
 }
 
 impl CircuitSpec {
@@ -491,6 +496,13 @@ impl CircuitSpec {
     #[must_use]
     pub fn with_hexapod_actuator(mut self, hexapod: HexapodSpec) -> Self {
         self.hexapod_actuator = Some(hexapod);
+        self
+    }
+
+    /// Attaches coupled external nanomechanical assemblies to this circuit specification.
+    #[must_use]
+    pub fn with_mechanisms(mut self, mechanisms: Vec<ExternalMechanismSpec>) -> Self {
+        self.mechanisms = mechanisms;
         self
     }
 

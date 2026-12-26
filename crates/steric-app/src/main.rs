@@ -57,12 +57,12 @@ use steric_eda::{
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
-    GpuWorldState, HexapodPhase, HexapodSnapshot, LANDAUER_LIMIT_KT, MaterialPreset, PortMetadata,
-    PresetCircuit, Regime, RodRole, RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame,
-    adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
-    build_reversible_fredkin_gate, build_reversible_pipelined_ring, format_energy_si,
-    format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep,
-    thermal_sweep_to_csv,
+    GpuWorldState, HexapodPhase, HexapodSnapshot, LANDAUER_LIMIT_KT, MaterialPreset,
+    MechanismSnapshot, PortMetadata, PresetCircuit, Regime, RodRole, RodSnapshot, SimWorld,
+    StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
+    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
+    build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
+    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
 };
 
 use crate::drawer::{
@@ -956,7 +956,7 @@ impl WorkbenchState {
         self.scrub_index = None;
         if let Some(r) = self.renderer.as_mut()
             && r.has_gpu_sim()
-            && !self.world.has_hexapod_actuator()
+            && !self.world.has_coupled_actuators()
         {
             r.step_gpu_phase_degrees(degrees, self.settings.selected_rod);
             return;
@@ -977,7 +977,7 @@ impl WorkbenchState {
             .renderer
             .as_ref()
             .is_some_and(StericRenderer::has_gpu_sim)
-            && !self.world.has_hexapod_actuator();
+            && !self.world.has_coupled_actuators();
         let mut gpu_substeps = 0_u32;
 
         if self.playing && self.scrub_index.is_none() {
@@ -1042,7 +1042,7 @@ impl WorkbenchState {
         let settings = self.settings;
         let world = &self.world;
         self.renderer.as_mut().map(|r| {
-            if r.has_gpu_sim() && scrub.is_none() && !world.has_hexapod_actuator() {
+            if r.has_gpu_sim() && scrub.is_none() && !world.has_coupled_actuators() {
                 r.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
             r.render_frame_with_gpu(world, scrub.as_ref(), settings, 0)
@@ -3053,6 +3053,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         input_vals,
         io_meta_map,
         hex_snap,
+        mech_snaps,
         scale_len_m,
     ) = {
         let st = state.borrow();
@@ -3101,6 +3102,13 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .and_then(|idx| st.world.trace().get(idx))
             .and_then(|tf| tf.hexapod.clone())
             .or_else(|| st.world.hexapod_snapshot());
+        let mech_snaps: Vec<MechanismSnapshot> = st
+            .scrub_index
+            .and_then(|idx| st.world.trace().get(idx))
+            .map_or_else(
+                || st.world.mechanism_snapshots(),
+                |tf| tf.mechanisms.clone(),
+            );
 
         (
             st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit,
@@ -3112,11 +3120,16 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             in_vals,
             meta_map,
             hex_snap,
+            mech_snaps,
             st.world.scale().length_m,
         )
     };
 
-    if output_buses.is_empty() && scalar_outputs.is_empty() && input_buses.is_empty() {
+    if output_buses.is_empty()
+        && scalar_outputs.is_empty()
+        && input_buses.is_empty()
+        && mech_snaps.is_empty()
+    {
         return View::new();
     }
 
@@ -3739,6 +3752,146 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             ("Pass-through (C = 0): P = A, Q = B", BadgeVariant::Default)
         };
         sections.push(badge(msg).variant(variant).build());
+    }
+
+    // 3. Coupled Mechanisms section (live output-driven rotors, valves, articulated arms).
+    let active_mechs: Vec<&MechanismSnapshot> = mech_snaps
+        .iter()
+        .filter(|m| !matches!(m, MechanismSnapshot::CustomVisualRig { .. }))
+        .collect();
+    if !active_mechs.is_empty() {
+        if !sections.is_empty() {
+            sections.push(divider().into());
+        }
+        sections.push(
+            label("Coupled Mechanisms")
+                .caption()
+                .tertiary()
+                .build()
+                .with_style(|s| s.flex_shrink(0.0)),
+        );
+        let mut mech_rows: Vec<View> = Vec::with_capacity(active_mechs.len());
+        for mech in active_mechs {
+            let (status_txt, variant, tip_text) = match mech {
+                MechanismSnapshot::SortingRotor {
+                    label: lbl,
+                    omega_rad_per_t0,
+                    clutch_engaged,
+                    quanta_pumped,
+                    quanta_unit,
+                    ..
+                } => {
+                    let spinning = *clutch_engaged > 0.5 || omega_rad_per_t0.abs() > 0.015;
+                    let txt = if spinning {
+                        format!("{quanta_pumped} {quanta_unit}")
+                    } else if *quanta_pumped > 0 {
+                        format!("Idle · {quanta_pumped}")
+                    } else {
+                        "Idle".to_owned()
+                    };
+                    let var = if *clutch_engaged > 0.5 {
+                        BadgeVariant::Success
+                    } else if spinning {
+                        BadgeVariant::Info
+                    } else {
+                        BadgeVariant::Default
+                    };
+                    let tip = format!(
+                        "{lbl} — click to focus camera (clutch {:.0}%, {quanta_pumped} {quanta_unit} pumped)",
+                        clutch_engaged * 100.0
+                    );
+                    (txt, var, tip)
+                }
+                MechanismSnapshot::LinearValve {
+                    label: lbl,
+                    open_fraction,
+                    position_stroke,
+                    ..
+                } => {
+                    let is_open = *open_fraction > 0.55;
+                    let txt = if is_open {
+                        "Open".to_owned()
+                    } else if *open_fraction > 0.15 {
+                        format!("{:.0}%", open_fraction * 100.0)
+                    } else {
+                        "Closed".to_owned()
+                    };
+                    let var = if is_open {
+                        BadgeVariant::Warning
+                    } else {
+                        BadgeVariant::Default
+                    };
+                    let stroke_str = format_length_si(f64::from(*position_stroke) * scale_len_m);
+                    let tip = format!("{lbl} — click to focus camera (stroke {stroke_str})");
+                    (txt, var, tip)
+                }
+                MechanismSnapshot::ArticulatedArm {
+                    label: lbl,
+                    active,
+                    cycles_completed,
+                    ..
+                } => {
+                    let txt = if *active {
+                        format!("Active · {cycles_completed}")
+                    } else {
+                        "Parked".to_owned()
+                    };
+                    let var = if *active {
+                        BadgeVariant::Info
+                    } else {
+                        BadgeVariant::Default
+                    };
+                    let tip = format!(
+                        "{lbl} — click to focus camera ({cycles_completed} feed cycles completed)"
+                    );
+                    (txt, var, tip)
+                }
+                MechanismSnapshot::CustomVisualRig { label: lbl, .. } => {
+                    ("Mounted".to_owned(), BadgeVariant::Default, lbl.clone())
+                }
+            };
+
+            let (focus_pt, focus_span) = mech.focus_bounds();
+            let focus_vec = glam::Vec3::from_array(focus_pt);
+            let title = mech.label().to_owned();
+            let row = hstack([
+                label(title.clone())
+                    .caption()
+                    .truncate()
+                    .build()
+                    .with_style(|s| s.flex(1.0).min_width(0.0).text_color(tc.text)),
+                badge(status_txt)
+                    .variant(variant)
+                    .build()
+                    .with_style(|s| s.flex_shrink(0.0)),
+            ])
+            .align(AlignItems::Center)
+            .gap(Space::Xs)
+            .build()
+            .with_style(|s| {
+                s.padding_inline(Space::Xs)
+                    .padding_block(Space::Px(3.0))
+                    .background(tc.surface_elevated)
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Sm)
+            })
+            .fill_width();
+
+            let clickable = interactive_surface(row)
+                .role(Role::Button)
+                .label(format!("Focus {title}"))
+                .corner_radius(Radius::Sm)
+                .on_click(clone!([state, ui], move || {
+                    if let Some(r) = state.borrow_mut().renderer.as_mut() {
+                        r.camera.frame_point(focus_vec, focus_span);
+                    }
+                    ui.bump_hud();
+                }))
+                .build()
+                .fill_width();
+            mech_rows.push(Tooltip::new(tip_text).trigger(clickable).build());
+        }
+        sections.push(vstack(mech_rows).gap(Space::Px(3.0)).build().fill_width());
     }
 
     vstack(sections).gap(Space::Xs).build().fill_width()
@@ -6094,5 +6247,115 @@ mod tests {
             grid.width >= 500.0 && grid.height >= 100.0,
             "Shortcuts grid collapsed: {grid:?}"
         );
+    }
+
+    #[test]
+    fn workbench_layout_coupled_mechanisms_sidebar() {
+        use steric_sim::{
+            ArticulatedArmSpec, CustomVisualRigSpec, ExternalMechanismSpec, LinearValveSpec,
+            RigAttachment, RigidVisualPrimitive, SortingRotorSpec, VisualShape,
+        };
+
+        let mut spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm);
+        let k0 = spec.scale.stiffness_npm();
+        spec.mechanisms = vec![
+            ExternalMechanismSpec::SortingRotor(SortingRotorSpec {
+                id: "o2_rotor".to_owned(),
+                label: "O₂ Intake Rotor".to_owned(),
+                clutch_rod_name: spec
+                    .rods
+                    .last()
+                    .map_or_else(String::new, |r| r.name.clone()),
+                invert_clutch: false,
+                mount_pos: [24.0, 0.0, 0.0],
+                axis: Axis::Z,
+                radius_stroke: 4.5,
+                thickness_stroke: 1.4,
+                pocket_count: 10,
+                inertia_kg_m2: 0.0,
+                target_omega_rad_per_t0: 0.08,
+                drive_torque_reduced: 1.5,
+                drag_reduced: 0.1,
+                clutch_stiffness_npm: 0.2 * k0,
+                color_rgb: [0.18, 0.80, 0.96],
+                quanta_unit: "O₂".to_owned(),
+            }),
+            ExternalMechanismSpec::LinearValve(LinearValveSpec {
+                id: "ballast_v".to_owned(),
+                label: "Water Ballast Valve".to_owned(),
+                drive_rod_name: spec
+                    .rods
+                    .last()
+                    .map_or_else(String::new, |r| r.name.clone()),
+                mount_pos: [24.0, 12.0, 0.0],
+                axis: Axis::Y,
+                stroke_length: 4.0,
+                housing_size: [3.0, 5.0, 2.0],
+                mass_kg: 0.0,
+                coupling_stiffness_npm: 0.1 * k0,
+                return_stiffness_npm: 0.02 * k0,
+                color_rgb: [0.28, 0.66, 0.98],
+            }),
+            ExternalMechanismSpec::ArticulatedArm(ArticulatedArmSpec {
+                id: "feeder_arm".to_owned(),
+                label: "Glucose Feeder Arm".to_owned(),
+                trigger_rod_name: spec.rods.last().map(|r| r.name.clone()),
+                base_pos: [24.0, -12.0, 0.0],
+                pedestal_height: 4.0,
+                upper_len: 8.0,
+                forearm_len: 8.0,
+                wrist_len: 2.0,
+                home_tip: [18.0, -12.0, 4.0],
+                work_tip: [15.0, -9.0, 2.0],
+                tip_mass_kg: 0.0,
+                stiffness_npm: 18.0 * k0,
+                color_rgb: [0.96, 0.78, 0.28],
+            }),
+            ExternalMechanismSpec::CustomVisualRig(CustomVisualRigSpec {
+                id: "shroud".to_owned(),
+                label: "Manifold Shroud".to_owned(),
+                attach_to: RigAttachment::Mechanism {
+                    mechanism_id: "o2_rotor".to_owned(),
+                    slot: 0,
+                },
+                primitives: vec![RigidVisualPrimitive {
+                    shape: VisualShape::Box,
+                    local_center: [0.0, 0.0, -1.5],
+                    size: [6.0, 6.0, 0.6],
+                    local_euler_rad: [0.0; 3],
+                    color_rgb: [0.24, 0.28, 0.34],
+                    glow: 0.0,
+                }],
+            }),
+        ];
+
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            let state = Rc::new(RefCell::new(
+                WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+            ));
+            let ui = WorkbenchUi::new(0, None);
+            {
+                let mut st = state.borrow_mut();
+                st.load_custom_spec(spec.clone(), "coupled_mech_test".to_owned());
+                st.world.step_n(200);
+            }
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+            let res = tree.compute_layout(w, h);
+            assert!(
+                res.is_ok(),
+                "coupled mechanisms sidebar layout failed at {w}x{h} (dark={dark}): {res:?}"
+            );
+        }
     }
 }

@@ -361,6 +361,7 @@ pub fn place_and_route(
         steric_wall_law: steric_sim::StericWallLaw::Linear,
         io_metadata: Vec::new(),
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     };
 
     SynthesizedLayout {

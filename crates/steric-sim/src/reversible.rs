@@ -300,6 +300,7 @@ impl RetractileBuilder {
             steric_wall_law: crate::steric::StericWallLaw::Linear,
             io_metadata: Vec::new(),
             hexapod_actuator: None,
+            mechanisms: Vec::new(),
         }
     }
 }
@@ -765,6 +766,7 @@ pub fn build_reversible_pipelined_ring(
         steric_wall_law: crate::steric::StericWallLaw::Linear,
         io_metadata: Vec::new(),
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     }
 }
 

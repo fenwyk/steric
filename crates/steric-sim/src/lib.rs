@@ -10,6 +10,7 @@ pub mod clock;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hexapod;
+pub mod mechanisms;
 pub mod model;
 pub mod pdk0;
 pub mod pdk1;
@@ -40,6 +41,11 @@ pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, GpuWorldState, PHYSIC
 pub use hexapod::{
     HexapodPhase, HexapodSnapshot, HexapodSpec, HexapodStrutPose, rod_actuator_lug_base,
     rod_actuator_lug_pos_and_tangent,
+};
+pub use mechanisms::{
+    ArticulatedArmSpec, CustomVisualRigSpec, ExternalMechanismSpec, LinearValveSpec,
+    MechanismSnapshot, RigAttachment, RigidVisualPrimitive, SortingRotorSpec, VisualShape,
+    resolve_rod_by_name,
 };
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,

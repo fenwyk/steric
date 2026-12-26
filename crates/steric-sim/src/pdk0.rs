@@ -258,6 +258,7 @@ pub fn build_adiabatic_inverter(
                 .with_description("Inverted retractile output rod"),
         ],
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     }
 }
 
@@ -454,6 +455,7 @@ pub fn build_nor_gate(
                 .with_description("3-segment elastic NOR output rod"),
         ],
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     }
 }
 
@@ -725,6 +727,7 @@ pub fn build_shift_register_4bit(
             })
             .collect(),
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     }
 }
 

@@ -1093,6 +1093,7 @@ pub fn synthesize_rev_sram(
         steric_wall_law: steric_sim::StericWallLaw::Linear,
         io_metadata: Vec::new(),
         hexapod_actuator: None,
+        mechanisms: Vec::new(),
     };
 
     let audit = RevCircuitAudit {

@@ -37,6 +37,9 @@ var<storage, read> rod_states: array<RodGpuState>;
 @group(0) @binding(2)
 var<storage, read> rigid_transforms: array<mat4x4<f32>>;
 
+@group(0) @binding(3)
+var<storage, read> rigid_materials: array<vec4<f32>>;
+
 struct VertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -66,6 +69,7 @@ struct VsOut {
     @location(4) @interpolate(flat) q: f32,
     @location(5) @interpolate(flat) stress: f32,
     @location(6) @interpolate(flat) heat: f32,
+    @location(7) @interpolate(flat) mat_color: vec4<f32>,
 }
 
 fn axis_vec(axis_bits: u32) -> vec3<f32> {
@@ -94,15 +98,19 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var world_pos = p0;
     var world_normal = n0;
     var out_rod_id = inst.rod_id;
+    var mat_color = vec4<f32>(-1.0, 0.0, 0.0, 0.0);
 
     if kind_bits >= 12u {
-        // Coupled 6-DOF Stewart Platform hexapod & overhead XY gantry links transformed by
-        // `rigid_transforms[inst.rod_id]`. Clear `out_rod_id` so picking/selection ignore it.
+        // Coupled 6-DOF Stewart Platform hexapod, external mechanisms (sorting rotors, valves,
+        // articulated arms), and data-driven custom visual rigs transformed by `rigid_transforms`.
         if inst.rod_id != 0xffffffffu {
             let xform = rigid_transforms[inst.rod_id];
             world_pos = (xform * vec4<f32>(p0, 1.0)).xyz;
             let rot = mat3x3<f32>(xform[0].xyz, xform[1].xyz, xform[2].xyz);
             world_normal = normalize(rot * n0);
+            if (inst.flags & (1u << 18u)) != 0u {
+                mat_color = rigid_materials[inst.rod_id];
+            }
         }
         out_rod_id = 0xffffffffu;
     } else if inst.rod_id != 0xffffffffu {
@@ -185,6 +193,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     out.q = q;
     out.stress = stress;
     out.heat = heat;
+    out.mat_color = mat_color;
     return out;
 }
 
@@ -358,7 +367,12 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let l_fill = normalize(vec3<f32>(-0.7, 0.5, 0.45));
     let l_rim = normalize(vec3<f32>(0.2, -0.85, 0.5));
 
-    let albedo = compute_albedo(frag.flags, frag.q, frag.stress, frag.heat);
+    let has_custom_mat = frag.mat_color.x >= 0.0;
+    let albedo = select(
+        compute_albedo(frag.flags, frag.q, frag.stress, frag.heat),
+        frag.mat_color.rgb,
+        has_custom_mat
+    );
 
     let diff_key = max(dot(n, l_key), 0.0);
     let diff_fill = max(dot(n, l_fill), 0.0);
@@ -376,7 +390,9 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
         + vec3<f32>(0.42, 0.45, 0.50) * spec_key
         + vec3<f32>(0.22, 0.28, 0.36) * rim;
 
-    if kind_bits == 9u {
+    if has_custom_mat {
+        col += albedo * clamp(frag.mat_color.w, 0.0, 1.0) * 0.55;
+    } else if kind_bits == 9u {
         let dev_mag = abs(flywheel_dev_signal());
         col += albedo * (0.14 + 0.24 * dev_mag);
     } else if kind_bits == 15u {
