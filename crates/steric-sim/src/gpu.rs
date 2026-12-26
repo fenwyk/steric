@@ -1373,14 +1373,31 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn gpu_compute_matches_cpu_f64_oracle_for_kinematic_and_coupled_flywheel() {
-        // 1. Kinematic circuits (Retractile, FourPhasePipelined, ReversiblePipelined).
+        // 1. Kinematic circuits (Retractile, MemsFlexure, FourPhasePipelined, ReversiblePipelined).
+        // Each tuple: `(spec, has_high_q_steric_chatter)`.
         let mut specs = vec![
-            build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::DiamondNm),
-            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm),
-            build_reversible_pipelined_ring(
-                MaterialPreset::DiamondNm,
-                &[true, false, true, true],
-                240.0,
+            (
+                build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::DiamondNm),
+                false,
+            ),
+            (
+                build_preset_circuit(
+                    PresetCircuit::AdiabaticInverter,
+                    MaterialPreset::SiliconMemsUm,
+                ),
+                false,
+            ),
+            (
+                build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm),
+                false,
+            ),
+            (
+                build_reversible_pipelined_ring(
+                    MaterialPreset::DiamondNm,
+                    &[true, false, true, true],
+                    240.0,
+                    true,
+                ),
                 true,
             ),
         ];
@@ -1401,22 +1418,25 @@ mod tests {
                 240.0,
                 200.0,
             ));
-        specs.push(fw_ring);
+        specs.push((fw_ring, true));
 
         // Deterministic T = 0 K oracle comparison (preserve each circuit's own damping, zero noise).
-        for spec in &mut specs {
-            if let Regime::Nanoscale { temp_k, .. } = &mut spec.regime {
-                *temp_k = 0.0;
+        for (spec, _) in &mut specs {
+            match &mut spec.regime {
+                Regime::Nanoscale { temp_k, .. } | Regime::MemsFlexure { temp_k, .. } => {
+                    *temp_k = 0.0;
+                }
+                Regime::Macro { .. } => {}
             }
         }
 
-        let mut first_gpu = match GpuSimWorld::new_headless(specs[0].clone(), 2026) {
+        let mut first_gpu = match GpuSimWorld::new_headless(specs[0].0.clone(), 2026) {
             Ok(w) => Some(w),
             Err(GpuSimError::NoAdapter) => return,
             Err(err) => panic!("unexpected GPU init error: {err}"),
         };
 
-        for (idx, spec) in specs.into_iter().enumerate() {
+        for (idx, (spec, has_high_q_steric_chatter)) in specs.into_iter().enumerate() {
             let steps = (spec.clock.period_reduced / spec.dt_reduced).round() as u32;
             let mut cpu = SimWorld::new(spec.clone(), 2026).unwrap();
             cpu.set_trace_recording(0, 1);
@@ -1426,8 +1446,28 @@ mod tests {
                 GpuSimWorld::new_headless(spec.clone(), 2026).unwrap()
             };
 
-            cpu.step_n(u64::from(steps));
-            gpu.step_n(steps);
+            // Stage A: pre-impact short-horizon trajectory check (verifies exact f32/f64 shader,
+            // force, flexure, and clock parity before high-Q wall-chatter phase decorrelation).
+            let early_steps = steps.min(2_000);
+            cpu.step_n(u64::from(early_steps));
+            gpu.step_n(early_steps);
+            let early_gpu = gpu.readback_segment_qv().unwrap();
+            let early_cpu = cpu.segment_displacements();
+            let early_max_dq = early_gpu
+                .iter()
+                .zip(early_cpu.iter())
+                .map(|(&(gq, _), &cq)| (f64::from(gq) - cq).abs())
+                .fold(0.0_f64, f64::max);
+            assert!(
+                early_max_dq < 5.0e-5,
+                "circuit {idx} ({}) early ({early_steps}-step) GPU vs f64 CPU max_dq = {early_max_dq:.6e} >= 5e-5",
+                spec.name
+            );
+
+            // Stage B: complete the full clock cycle.
+            let rem_steps = steps - early_steps;
+            cpu.step_n(u64::from(rem_steps));
+            gpu.step_n(rem_steps);
 
             let gpu_qv = gpu.readback_segment_qv().unwrap();
             let cpu_q = cpu.segment_displacements();
@@ -1441,12 +1481,28 @@ mod tests {
                     gq.is_finite() && gv.is_finite(),
                     "non-finite GPU state at seg {i}"
                 );
-                max_dq = max_dq.max((f64::from(gq) - cpu_q[i]).abs());
+                let gq64 = f64::from(gq);
+                let cq64 = cpu_q[i];
+                assert_eq!(
+                    gq64 > 0.5,
+                    cq64 > 0.5,
+                    "circuit {idx} ({}) logic mismatch at seg {i}: gpu={gq64:.6} cpu={cq64:.6}",
+                    spec.name
+                );
+                max_dq = max_dq.max((gq64 - cq64).abs());
                 max_dv = max_dv.max((f64::from(gv) - cpu_v[i]).abs());
             }
+            // High-Q steric-impact rings (k_wall / k_clk = 1371 over 160k steps) exhibit
+            // Lyapunov phase drift on ~0.010-stroke wall-chatter ringdown across GPU FMA
+            // rounding modes (Metal vs Vulkan/Lavapipe), bounded by 2 * A_chatter ~ 0.020.
+            let dq_tol = if has_high_q_steric_chatter {
+                2.5e-2
+            } else {
+                1.0e-4
+            };
             assert!(
-                max_dq < 5.0e-3,
-                "circuit {idx} ({}) GPU vs f64 CPU max_dq = {max_dq:.6} >= 5e-3 (max_dv={max_dv:.6})",
+                max_dq < dq_tol,
+                "circuit {idx} ({}) GPU vs f64 CPU max_dq = {max_dq:.6} >= {dq_tol:.1e} (max_dv={max_dv:.6})",
                 spec.name
             );
 
@@ -1455,6 +1511,15 @@ mod tests {
             let gpu_e = gpu_ws.to_energy_telemetry();
             let cpu_e = cpu.energy();
             assert_eq!(gpu_ws.step_count, steps);
+            let diss_rel_err = (gpu_e.cumulative_dissipation - cpu_e.cumulative_dissipation).abs()
+                / cpu_e.cumulative_dissipation.abs().max(1.0e-4);
+            assert!(
+                diss_rel_err < 2.0e-2,
+                "circuit {idx} ({}) GPU vs CPU dissipation mismatch: gpu={:.6} cpu={:.6} (rel={diss_rel_err:.3e})",
+                spec.name,
+                gpu_e.cumulative_dissipation,
+                cpu_e.cumulative_dissipation
+            );
             assert!(
                 gpu_e.first_law_residual().abs() < 5.0e-2,
                 "circuit {idx} GPU First-Law residual too large: {}",
@@ -1475,7 +1540,7 @@ mod tests {
                     "coupled GPU flywheel recycling mismatch: gpu={gpu_rec:.4} cpu={cpu_rec:.4}"
                 );
                 eprintln!(
-                    "GPU coupled ResonantFlywheel [{}]: {steps} steps, max_dq={max_dq:.3e}, rel_domega={rel_omega_err:.3e}, recycled={:.2}% (cpu {:.2}%), contacts={}, residual={:.3e}",
+                    "GPU coupled ResonantFlywheel [{}]: {steps} steps, early_dq={early_max_dq:.3e}, max_dq={max_dq:.3e}, rel_domega={rel_omega_err:.3e}, recycled={:.2}% (cpu {:.2}%), contacts={}, residual={:.3e}",
                     spec.name,
                     gpu_rec * 100.0,
                     cpu_rec * 100.0,
@@ -1484,7 +1549,7 @@ mod tests {
                 );
             } else {
                 eprintln!(
-                    "GPU vs f64 CPU oracle [{}]: {steps} steps, max_dq={max_dq:.3e}, contacts={}, diss={:.4} (cpu {:.4}), residual={:.3e}",
+                    "GPU vs f64 CPU oracle [{}]: {steps} steps, early_dq={early_max_dq:.3e}, max_dq={max_dq:.3e}, contacts={}, diss={:.4} (cpu {:.4}), residual={:.3e}",
                     spec.name,
                     gpu_ws.active_contacts,
                     gpu_e.cumulative_dissipation,

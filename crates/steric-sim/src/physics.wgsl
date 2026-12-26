@@ -324,26 +324,31 @@ fn eval_clock_val_dtheta(phase: u32, channel: u32, u_in: f32) -> vec2<f32> {
 }
 
 // Exact C^1-smooth 2D rounded-rectangle steric SDF matching `steric.rs::eval_steric_box`.
+// Computes flat-face distances directly against `a_lo`/`a_hi` and `b_lo`/`b_hi` to avoid `f32`
+// cancellation (`c_a - h_a - r`) at stiff contact boundaries.
 // Returns `vec3(force_on_this_seg, force_magnitude, energy_full_pair)`.
 fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec3<f32> {
-    let c_a = 0.5 * (il.a_lo + il.a_hi);
-    let c_b = 0.5 * (il.b_lo + il.b_hi);
-    let h_a = 0.5 * abs(il.a_hi - il.a_lo);
-    let h_b = 0.5 * abs(il.b_hi - il.b_lo);
+    let a_lo = min(il.a_lo, il.a_hi);
+    let a_hi = max(il.a_lo, il.a_hi);
+    let b_lo = min(il.b_lo, il.b_hi);
+    let b_hi = max(il.b_lo, il.b_hi);
+    let h_a = 0.5 * (a_hi - a_lo);
+    let h_b = 0.5 * (b_hi - b_lo);
     if h_a <= 0.0 || h_b <= 0.0 || (il.stiffness <= 0.0 && il.cubic_stiffness <= 0.0) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
 
     let r = clamp(il.bevel_radius, 0.0, min(h_a, h_b) * 0.99);
-    let dx = q_a - c_a;
-    let dy = q_b - c_b;
-    let sx = select(-1.0, 1.0, dx >= 0.0);
-    let sy = select(-1.0, 1.0, dy >= 0.0);
+    let hi_side_a = q_a >= 0.5 * (a_lo + a_hi);
+    let hi_side_b = q_b >= 0.5 * (b_lo + b_hi);
+    let sx = select(-1.0, 1.0, hi_side_a);
+    let sy = select(-1.0, 1.0, hi_side_b);
 
-    let bx = max(h_a - r, 0.0);
-    let by = max(h_b - r, 0.0);
-    let px = abs(dx) - bx;
-    let py = abs(dy) - by;
+    // Direct signed distance to flat box faces (`px_edge == px - r` with zero `c_a - h_a` loss).
+    let px_edge = select(a_lo - q_a, q_a - a_hi, hi_side_a);
+    let py_edge = select(b_lo - q_b, q_b - b_hi, hi_side_b);
+    let px = px_edge + r;
+    let py = py_edge + r;
 
     var sdf = 0.0;
     var nx = 0.0;
@@ -358,12 +363,12 @@ fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec3<f32> {
             nx = sx * 0.70710678;
             ny = sy * 0.70710678;
         }
-    } else if px > py {
-        sdf = px - r;
+    } else if px_edge > py_edge {
+        sdf = px_edge;
         nx = sx;
         ny = 0.0;
     } else {
-        sdf = py - r;
+        sdf = py_edge;
         nx = 0.0;
         ny = sy;
     }
@@ -615,13 +620,7 @@ fn step_baoab_part2(
         }
 
         // 2. Travel hard stops.
-        if sim_p.flexure_k_red > 0.0 {
-        let n_seg = f32(max(rod_meta[p.rod_idx].seg_count, 1u));
-        let k_flex_seg = sim_p.flexure_k_red / n_seg;
-        f_total -= k_flex_seg * (qi - sim_p.flexure_rest_q);
-    }
-
-    if qi < p.travel_min {
+        if qi < p.travel_min {
             let pen = p.travel_min - qi;
             u_stop += 0.5 * p.stop_k * pen * pen;
             f_total += p.stop_k * pen;
