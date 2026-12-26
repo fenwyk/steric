@@ -272,6 +272,22 @@ fn discover_inputs(spec: &CircuitSpec) -> Vec<PinBus> {
     group_bits_into_buses(&order, &rails)
 }
 
+fn is_synthesized_gate_temp(name: &str) -> bool {
+    let base = name
+        .strip_suffix("_p")
+        .or_else(|| name.strip_suffix("_n"))
+        .unwrap_or(name);
+    for prefix in ["not_", "and_", "or_", "xor_", "nand_", "nor_", "xnor_"] {
+        if let Some(rest) = base.strip_prefix(prefix)
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn discover_outputs(spec: &CircuitSpec) -> Vec<PinBus> {
     let mut order: Vec<String> = Vec::new();
     let mut rails: HashMap<String, (Vec<usize>, Vec<usize>)> = HashMap::new();
@@ -318,8 +334,9 @@ fn discover_outputs(spec: &CircuitSpec) -> Vec<PinBus> {
         if rod.role != RodRole::Logic || rod.phase != 0 {
             continue;
         }
-        // Skip internal delay/gate/fan-out/2-tier Z-bridge helper rods.
+        // Skip internal delay/gate/fan-out/2-tier Z-bridge/Verilog temp gate helper rods.
         if rod.name.contains("_fo")
+            || is_synthesized_gate_temp(&rod.name)
             || rod.name.starts_with("zbridge_")
             || rod.name.starts_with("d1_")
             || rod.name.starts_with("d2_")
