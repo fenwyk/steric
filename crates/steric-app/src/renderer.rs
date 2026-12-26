@@ -1245,21 +1245,7 @@ impl StericRenderer {
             self.upload_dynamic_state(world, scrub_frame, settings);
         }
 
-        let bg = if settings.is_dark {
-            wgpu::Color {
-                r: 0.022,
-                g: 0.026,
-                b: 0.036,
-                a: 1.0,
-            }
-        } else {
-            wgpu::Color {
-                r: 0.84,
-                g: 0.86,
-                b: 0.89,
-                a: 1.0,
-            }
-        };
+        let bg = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

@@ -183,14 +183,19 @@ fn phase_palette(phase: u32) -> vec3<f32> {
 }
 
 fn heat_ramp(t_in: f32) -> vec3<f32> {
+    // Unified Lattice 4-stop Cryo-to-Thermal ramp (#2C3B4E -> #2B9EB3 -> #EAB348 -> #F25C54).
     let t = clamp(t_in, 0.0, 1.0);
-    let c0 = vec3<f32>(0.18, 0.22, 0.28);
-    let c1 = vec3<f32>(0.92, 0.55, 0.14);
-    let c2 = vec3<f32>(0.98, 0.18, 0.22);
-    if t < 0.5 {
-        return mix(c0, c1, t * 2.0);
+    let c0 = vec3<f32>(0.173, 0.231, 0.306);
+    let c1 = vec3<f32>(0.169, 0.620, 0.702);
+    let c2 = vec3<f32>(0.918, 0.702, 0.282);
+    let c3 = vec3<f32>(0.949, 0.361, 0.329);
+    if t < 0.34 {
+        return mix(c0, c1, t / 0.34);
     }
-    return mix(c1, c2, (t - 0.5) * 2.0);
+    if t < 0.68 {
+        return mix(c1, c2, (t - 0.34) / 0.34);
+    }
+    return mix(c2, c3, (t - 0.68) / 0.32);
 }
 
 fn flywheel_dev_signal() -> f32 {
@@ -338,7 +343,8 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let sel_id = i32(round(u.params.y)) - 1;
     if sel_id >= 0 && frag.rod_id != 0xffffffffu && frag.rod_id == u32(sel_id) {
         let fresnel = pow(1.0 - max(dot(n, v), 0.0), 1.6);
-        col = mix(col, vec3<f32>(1.0, 0.90, 0.42), 0.34 + 0.56 * fresnel);
+        let sel_teal = select(vec3<f32>(0.04, 0.45, 0.51), vec3<f32>(0.22, 0.78, 0.83), u.params.w > 0.5);
+        col = mix(col, sel_teal, 0.34 + 0.56 * fresnel);
     }
 
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

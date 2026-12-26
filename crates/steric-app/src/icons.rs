@@ -1,7 +1,12 @@
 //! Crisp 24×24 outlined vector SVG icons (`1.5px` stroke, rounded caps/joins)
-//! following the Lumina Studio iconography grammar.
+//! following the unified Lattice iconography grammar.
 
 use lumina_ui::widgets::IconSource;
+
+/// Etched interlocking cam-rod suite emblem for `steric`.
+pub const EMBLEM: IconSource = IconSource::Svg(
+    br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.2" y="7.5" width="19.6" height="4.2" rx="1"/><rect x="9.9" y="2.2" width="4.2" height="19.6" rx="1"/><rect x="9.9" y="7.5" width="4.2" height="4.2" fill="currentColor" stroke="none"/></svg>"##,
+);
 
 /// File/folder menu icon.
 pub const FOLDER: IconSource = IconSource::Svg(

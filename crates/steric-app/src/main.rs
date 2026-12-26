@@ -8,6 +8,7 @@ mod pendulum_ui;
 mod pins;
 mod platform_io;
 mod renderer;
+mod theme;
 mod verilog_ui;
 
 use std::cell::RefCell;
@@ -30,11 +31,11 @@ use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::{Alignment, Dropdown, ToastLayerExt, Tooltip};
 use lumina_ui::prelude::*;
-use lumina_ui::theme::{FrostedTheme, ObsidianTheme, ThemeContext, accessible_ink, tinted_surface};
+use lumina_ui::theme::{ThemeContext, accessible_ink, tinted_surface};
 use lumina_ui::widgets::{
     AlertVariant, BadgeVariant, ButtonVariant, CodeEditorState, ControlSize, DiagnosticSeverity,
     EditorDiagnostic, ScrollController, TextFieldState, ToastHost, ToolbarItem, ToolbarOverflow,
-    ToolbarPriority, alert, badge, button, chip, disclosure_group, icon_button,
+    ToolbarPriority, alert, badge, button, chip, disclosure_group, icon, icon_button,
     interactive_surface, menu, menu_item, menu_separator, scroll_view, segmented_control, slider,
     split_view, status_bar, text_input, toolbar, with_control_size,
 };
@@ -1548,7 +1549,7 @@ fn main() {
     let ui = WorkbenchUi::new(initial_mat_idx, initial_circuit_idx);
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
-    ThemeContext::set_current(ThemeContext::new(FrostedTheme::new(), ObsidianTheme::new()));
+    theme::LatticeTheme::install_context();
     lumina_ui::set_preference_overrides(PreferenceOverrides {
         color_scheme: Some(ColorScheme::Dark),
         ..Default::default()
@@ -1932,13 +1933,25 @@ fn build_top_toolbar(
         Shortcut::key_only(Key::D).display()
     );
     let theme_tip = if is_dark {
-        "Switch to Light mode"
+        "Switch to Lattice Light mode"
     } else {
-        "Switch to Dark mode"
+        "Switch to Lattice Dark mode"
     };
     let is_verilog_open = is_drawer_open && ui.drawer_tab.get_untracked() == 3;
+    let tc_brand = ThemeContext::current_theme().colors().clone();
+    let brand_mark = hstack([
+        icon(icons::EMBLEM)
+            .size(16.0)
+            .color(tc_brand.primary)
+            .build(),
+        label("steric").subheading().build(),
+    ])
+    .gap(Space::Xs)
+    .build();
 
     let items = vec![
+        ToolbarItem::custom(brand_mark),
+        ToolbarItem::Separator,
         ToolbarItem::custom(build_file_menu_button(state, ui)),
         ToolbarItem::select("Circuit", circuit_names, &ui.circuit_select)
             .on_change(clone!([state, ui], move |idx| {
