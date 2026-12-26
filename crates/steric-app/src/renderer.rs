@@ -51,7 +51,8 @@ const FLYWHEEL_SPOKE_COUNT: usize = 6;
 const FLYWHEEL_INNER_RATIO: f32 = 0.76;
 
 /// Visualization color mapping mode for the 3D CAD viewport.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ColorMode {
     /// Logic level (cool slate `0` -> emerald `1`, amber transition, brass knobs).
     Logic = 0,
@@ -95,6 +96,10 @@ pub struct ViewSettings {
     pub slice_y: f32,
     /// Dark vs. light viewport backdrop and guide tint.
     pub is_dark: bool,
+    /// Whether the 3D resonant flywheel & eccentric camshaft drive assembly is visible.
+    pub show_flywheel: bool,
+    /// Whether active steric contact octahedron markers are drawn.
+    pub show_contacts: bool,
 }
 
 impl Default for ViewSettings {
@@ -108,6 +113,8 @@ impl Default for ViewSettings {
             slice_x: 1.0,
             slice_y: 1.0,
             is_dark: true,
+            show_flywheel: true,
+            show_contacts: true,
         }
     }
 }
@@ -1774,7 +1781,7 @@ impl StericRenderer {
                 pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
             }
 
-            if self.flywheel_rim_count > 0 {
+            if settings.show_flywheel && self.flywheel_rim_count > 0 {
                 pass.set_pipeline(&self.cad_pipeline);
                 pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
                 pass.set_vertex_buffer(1, self.flywheel_rim_instances.slice(..));
@@ -1789,7 +1796,7 @@ impl StericRenderer {
                 );
             }
 
-            if self.flywheel_cyl_count > 0 {
+            if settings.show_flywheel && self.flywheel_cyl_count > 0 {
                 pass.set_pipeline(&self.cad_pipeline);
                 pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
                 pass.set_vertex_buffer(1, self.flywheel_cyl_instances.slice(..));
@@ -1801,7 +1808,7 @@ impl StericRenderer {
                 );
             }
 
-            if self.flywheel_box_count > 0 {
+            if settings.show_flywheel && self.flywheel_box_count > 0 {
                 pass.set_pipeline(&self.cad_pipeline);
                 pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
                 pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
@@ -1856,7 +1863,7 @@ impl StericRenderer {
                 pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.guide_count);
             }
 
-            if self.contact_count > 0 {
+            if settings.show_contacts && self.contact_count > 0 {
                 pass.set_pipeline(&self.contact_pipeline);
                 pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
                 pass.set_vertex_buffer(1, self.contact_instances.slice(..));

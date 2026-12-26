@@ -3,11 +3,15 @@
 mod camera;
 mod drawer;
 mod icons;
+mod menu;
 mod mesh;
 mod pendulum_ui;
 mod pins;
 mod platform_io;
+mod preferences;
+mod prefs_dialog;
 mod renderer;
+mod shortcuts_dialog;
 mod theme;
 mod verilog_ui;
 
@@ -24,8 +28,8 @@ use web_time::Instant;
 
 use lumina::{
     AlignItems, Color, ColorScheme, CursorStyle, EventResult, ForeignTextureId, JustifyContent,
-    Key, KeyEvent, Overflow, Position, PreferenceOverrides, Radius, Role, Shortcut, Signal, Space,
-    View, clone,
+    Key, KeyEvent, Modifier, Overflow, Position, PreferenceOverrides, Radius, Role, Shortcut,
+    Signal, Space, View, clone,
 };
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
@@ -37,7 +41,7 @@ use lumina_ui::widgets::{
     EditorDiagnostic, ScrollController, TextFieldState, ToastHost, ToolbarItem, ToolbarOverflow,
     ToolbarPriority, alert, badge, button, chip, disclosure_group, icon, icon_button,
     interactive_surface, menu, menu_item, menu_separator, scroll_view, segmented_control, slider,
-    split_view, status_bar, text_input, toolbar, with_control_size,
+    split_view, status_bar, text_input, toggle, toolbar, with_control_size,
 };
 use steric_eda::{
     AutonomousComputerOptions, DrcSeverity, JANUS_TEMPLATES, MirrorLayout, MirrorPnrOptions,
@@ -65,13 +69,17 @@ use crate::drawer::{
     DrawerActions, DrawerData, FlywheelData, RibbonSample, build_analysis_tab,
     build_drawer_mode_badge, build_drawer_shell,
 };
+use crate::menu::{MenuCallbacks, MenuSnapshot, build_app_menu_bar};
 use crate::pendulum_ui::{
     PendulumAsmStatus, PendulumLiveReadout, PendulumTabProps, build_pendulum_readout_strip,
     build_pendulum_tab, install_janus_highlighter, install_pendulum_highlighter,
     span_to_byte_range,
 };
 use crate::pins::CircuitPinMap;
+use crate::preferences::UserPreferences;
+use crate::prefs_dialog::{PrefsDialogState, build_preferences_modal};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
+use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::verilog_ui::{
     VerilogCompileStatus, VerilogTabProps, build_verilog_tab, install_verilog_highlighter,
     line_col_to_byte_range,
@@ -473,6 +481,19 @@ struct WorkbenchState {
     thermal_points: Vec<ThermalPoint>,
     /// Whether physical 6-DOF Stewart hexapod input actuation persists across resets/circuit loads.
     hexapod_enabled: bool,
+
+    // Persisted user preferences & cancel-safe Preferences dialog snapshot.
+    preferences: UserPreferences,
+    prefs_snapshot: Option<UserPreferences>,
+    persist_preferences: bool,
+}
+
+const fn cycles_per_sec_from_speed_idx(idx: usize) -> f64 {
+    match idx {
+        0 => 0.15,
+        2 => 1.50,
+        _ => 0.45,
+    }
 }
 
 fn material_from_scale(scale: steric_sim::UnitScale) -> MaterialPreset {
@@ -555,13 +576,29 @@ fn take_web_pending_tour() -> Option<(WorkbenchCircuit, MaterialPreset, Option<u
 }
 
 impl WorkbenchState {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(test, not(target_arch = "wasm32")))]
     fn new(
         initial_json: Option<PathBuf>,
         initial_material_json: Option<PathBuf>,
     ) -> Result<Self, steric_sim::SimError> {
+        Self::new_with_preferences(
+            initial_json,
+            initial_material_json,
+            UserPreferences::default(),
+            false,
+        )
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn new_with_preferences(
+        initial_json: Option<PathBuf>,
+        initial_material_json: Option<PathBuf>,
+        prefs: UserPreferences,
+        persist_preferences: bool,
+    ) -> Result<Self, steric_sim::SimError> {
+        let prefs = prefs.sanitized();
         let preset = WorkbenchCircuit::ShiftRegister4Bit;
-        let mut material = MaterialPreset::DiamondNm;
+        let mut material = material_from_select_index(prefs.default_material_idx);
         let mut custom_circuit_label = None;
         let mut custom_circuit_spec = None;
 
@@ -622,21 +659,25 @@ impl WorkbenchState {
             custom_circuit_label,
             custom_circuit_spec,
             active_calibrated_material,
+            prefs,
+            persist_preferences,
         )
     }
 
     #[cfg(target_arch = "wasm32")]
-    fn new_web() -> Result<Self, steric_sim::SimError> {
+    fn new_web(prefs: UserPreferences) -> Result<Self, steric_sim::SimError> {
+        let prefs = prefs.sanitized();
         // Showcase the requested ?tour=<key> preset or default to the 2-Tier 3D Mirror Pendulum CPU.
         let (preset, material, _) = read_web_url_tour().unwrap_or((
             WorkbenchCircuit::ReversibleRisc4,
-            MaterialPreset::DiamondNm,
+            material_from_select_index(prefs.default_material_idx),
             None,
         ));
         let spec = preset.build_spec(material);
-        Self::from_initial_parts(preset, material, spec, None, None, None)
+        Self::from_initial_parts(preset, material, spec, None, None, None, prefs, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn from_initial_parts(
         preset: WorkbenchCircuit,
         material: MaterialPreset,
@@ -644,7 +685,10 @@ impl WorkbenchState {
         custom_circuit_label: Option<String>,
         custom_circuit_spec: Option<CircuitSpec>,
         active_calibrated_material: Option<CalibratedMaterial>,
+        prefs: UserPreferences,
+        persist_preferences: bool,
     ) -> Result<Self, steric_sim::SimError> {
+        let prefs = prefs.sanitized();
         let drc = run_basic_drc(&spec);
         let drc_errors = drc
             .iter()
@@ -664,19 +708,27 @@ impl WorkbenchState {
         world.set_trace_recording(360, stride);
 
         let now = Instant::now();
+        let settings = ViewSettings {
+            color_mode: prefs.default_color_mode,
+            guide_alpha: prefs.guide_alpha,
+            is_dark: prefs.dark_mode,
+            show_flywheel: prefs.show_flywheel,
+            show_contacts: prefs.show_contacts,
+            ..ViewSettings::default()
+        };
         Ok(Self {
             world,
             pins,
             preset,
             material,
             playing: true,
-            cycles_per_sec: 0.45,
+            cycles_per_sec: cycles_per_sec_from_speed_idx(prefs.default_speed_idx),
             custom_circuit_label,
             custom_circuit_spec,
             active_calibrated_material,
             pendulum: None,
             renderer: None,
-            settings: ViewSettings::default(),
+            settings,
             pointer_down: false,
             pan_mode: false,
             press_pos: [0.0, 0.0],
@@ -697,7 +749,16 @@ impl WorkbenchState {
             adiabatic_points: Vec::new(),
             thermal_points: Vec::new(),
             hexapod_enabled: false,
+            preferences: prefs,
+            prefs_snapshot: None,
+            persist_preferences,
         })
+    }
+
+    fn save_preferences_if_enabled(&self) {
+        if self.persist_preferences {
+            let _ = self.preferences.save();
+        }
     }
 
     fn preset_index(&self) -> usize {
@@ -1015,6 +1076,8 @@ struct WorkbenchUi {
     tier_cutaway: Signal<usize>,
     slice_z: Signal<f32>,
     guide_alpha: Signal<f32>,
+    show_flywheel_toggle: Signal<bool>,
+    show_contacts_toggle: Signal<bool>,
     phases_open: Signal<bool>,
     cutaway_open: Signal<bool>,
     left_split: Signal<f32>,
@@ -1023,7 +1086,9 @@ struct WorkbenchUi {
     drawer_tab: Signal<usize>,
     drawer_height: Signal<f32>,
     scrub_frac: Signal<f32>,
-    viewport_res: Signal<String>,
+    prefs: PrefsDialogState,
+    shortcuts_open: Signal<bool>,
+    shortcuts_scroll: ScrollController,
     rod_filter: TextFieldState,
     left_scroll: ScrollController,
     inspector_scroll: ScrollController,
@@ -1042,7 +1107,21 @@ struct WorkbenchUi {
 }
 
 impl WorkbenchUi {
+    #[allow(dead_code)]
     fn new(initial_mat_idx: usize, initial_circuit_idx: Option<usize>) -> Self {
+        Self::new_with_preferences(
+            initial_mat_idx,
+            initial_circuit_idx,
+            UserPreferences::default(),
+        )
+    }
+
+    fn new_with_preferences(
+        initial_mat_idx: usize,
+        initial_circuit_idx: Option<usize>,
+        prefs: UserPreferences,
+    ) -> Self {
+        let prefs = prefs.sanitized();
         let initial_verilog = VERILOG_TEMPLATES
             .get(DEFAULT_VERILOG_TEMPLATE)
             .map_or("", |t| t.source);
@@ -1059,20 +1138,22 @@ impl WorkbenchUi {
             hud_tick: Signal::new(0_u64),
             circuit_rev: Signal::new(0_u64),
             playing_sig: Signal::new(true),
-            dark_mode: Signal::new(true),
+            dark_mode: Signal::new(prefs.dark_mode),
             file_menu_open: Signal::new(false),
             circuit_select: Signal::new(initial_circuit_idx),
             material_select: Signal::new(Some(initial_mat_idx)),
             calibration_select: Signal::new(Some(0)),
             calibration_open: Signal::new(false),
-            speed_select: Signal::new(Some(1)),
-            color_select: Signal::new(Some(0)),
+            speed_select: Signal::new(Some(prefs.default_speed_idx)),
+            color_select: Signal::new(Some(prefs.default_color_mode as usize)),
             alu_op_sig: Signal::new(0),
             rev_dir_sig: Signal::new(0),
             hexapod_mode_sig: Signal::new(0),
             tier_cutaway: Signal::new(0),
             slice_z: Signal::new(1.0_f32),
-            guide_alpha: Signal::new(0.22_f32),
+            guide_alpha: Signal::new(prefs.guide_alpha),
+            show_flywheel_toggle: Signal::new(prefs.show_flywheel),
+            show_contacts_toggle: Signal::new(prefs.show_contacts),
             phases_open: Signal::new(true),
             cutaway_open: Signal::new(false),
             left_split: Signal::new(0.22_f32),
@@ -1081,7 +1162,9 @@ impl WorkbenchUi {
             drawer_tab: Signal::new(0_usize),
             drawer_height: Signal::new(260.0_f32),
             scrub_frac: Signal::new(1.0_f32),
-            viewport_res: Signal::new("—".to_owned()),
+            prefs: PrefsDialogState::from_prefs(prefs),
+            shortcuts_open: Signal::new(false),
+            shortcuts_scroll: ScrollController::new(0.0, 0.0),
             rod_filter: TextFieldState::new(""),
             left_scroll: ScrollController::new(0.0, 0.0),
             inspector_scroll: ScrollController::new(0.0, 0.0),
@@ -1098,6 +1181,10 @@ impl WorkbenchUi {
             pendulum_template_open: Signal::new(false),
             pendulum_status: Signal::new(PendulumAsmStatus::Idle),
         }
+    }
+
+    fn any_modal_open(&self) -> bool {
+        self.prefs.open.get_untracked() || self.shortcuts_open.get_untracked()
     }
 
     fn bump_hud(&self) {
@@ -1612,7 +1699,311 @@ fn reset_camera_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     ui.toasts.info("Camera reset to circuit bounds");
 }
 
+fn set_dark_mode(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, enabled: bool) {
+    ui.dark_mode.set(enabled);
+    lumina_ui::set_preference_overrides(PreferenceOverrides {
+        color_scheme: Some(if enabled {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }),
+        ..Default::default()
+    });
+    let mut st = state.borrow_mut();
+    st.settings.is_dark = enabled;
+    st.preferences.dark_mode = enabled;
+    st.save_preferences_if_enabled();
+}
+
+fn toggle_theme(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let next = !ui.dark_mode.get_untracked();
+    set_dark_mode(state, ui, next);
+}
+
+fn open_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    ui.file_menu_open.set(false);
+    ui.shortcuts_open.set(false);
+    let current = {
+        let mut st = state.borrow_mut();
+        let snap = st.preferences;
+        st.prefs_snapshot = Some(snap);
+        snap
+    };
+    ui.prefs.sync_from(current);
+    ui.prefs.open.set(true);
+}
+
+fn cancel_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    if let Some(snap) = state.borrow_mut().prefs_snapshot.take() {
+        ui.prefs.sync_from(snap);
+    }
+    ui.prefs.open.set(false);
+}
+
+fn save_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let next = ui.prefs.read_draft();
+    let target_mat = material_from_select_index(next.default_material_idx);
+    let mat_changed = {
+        let mut st = state.borrow_mut();
+        st.prefs_snapshot = None;
+        let changed = st.material != target_mat && st.active_calibrated_material.is_none();
+        st.preferences = next;
+        st.settings.is_dark = next.dark_mode;
+        st.settings.color_mode = next.default_color_mode;
+        st.settings.guide_alpha = next.guide_alpha;
+        st.settings.show_flywheel = next.show_flywheel;
+        st.settings.show_contacts = next.show_contacts;
+        st.cycles_per_sec = cycles_per_sec_from_speed_idx(next.default_speed_idx);
+        if changed {
+            st.material = target_mat;
+            st.reload_circuit(false, true);
+        }
+        st.save_preferences_if_enabled();
+        changed
+    };
+    ui.dark_mode.set(next.dark_mode);
+    lumina_ui::set_preference_overrides(PreferenceOverrides {
+        color_scheme: Some(if next.dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }),
+        ..Default::default()
+    });
+    if mat_changed {
+        ui.material_select.set(Some(next.default_material_idx));
+    }
+    ui.color_select.set(Some(next.default_color_mode as usize));
+    ui.speed_select.set(Some(next.default_speed_idx));
+    ui.guide_alpha.set(next.guide_alpha);
+    ui.show_flywheel_toggle.set(next.show_flywheel);
+    ui.show_contacts_toggle.set(next.show_contacts);
+    ui.prefs.open.set(false);
+    ui.toasts.success("Preferences saved");
+    if mat_changed {
+        ui.bump_circuit();
+    } else {
+        ui.bump_hud();
+    }
+}
+
+fn toggle_shortcuts_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    if ui.shortcuts_open.get_untracked() {
+        ui.shortcuts_open.set(false);
+        return;
+    }
+    ui.file_menu_open.set(false);
+    if ui.prefs.open.get_untracked() {
+        cancel_preferences_dialog(state, ui);
+    }
+    ui.shortcuts_open.set(true);
+}
+
+fn set_flywheel_overlay(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    visible: bool,
+    notify: bool,
+) {
+    ui.show_flywheel_toggle.set(visible);
+    {
+        let mut st = state.borrow_mut();
+        st.settings.show_flywheel = visible;
+        st.preferences.show_flywheel = visible;
+        st.save_preferences_if_enabled();
+    }
+    if notify {
+        ui.toasts.info(if visible {
+            "Flywheel & camshaft drive shown"
+        } else {
+            "Flywheel & camshaft drive hidden"
+        });
+    }
+    ui.bump_hud();
+}
+
+fn set_contacts_overlay(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, visible: bool) {
+    ui.show_contacts_toggle.set(visible);
+    {
+        let mut st = state.borrow_mut();
+        st.settings.show_contacts = visible;
+        st.preferences.show_contacts = visible;
+        st.save_preferences_if_enabled();
+    }
+    ui.bump_hud();
+}
+
+fn toggle_guides_overlay(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let next_alpha = if ui.guide_alpha.get_untracked() > 0.01 {
+        0.0
+    } else {
+        0.22
+    };
+    ui.guide_alpha.set(next_alpha);
+    {
+        let mut st = state.borrow_mut();
+        st.settings.guide_alpha = next_alpha;
+        st.preferences.guide_alpha = next_alpha;
+        st.save_preferences_if_enabled();
+    }
+    ui.bump_hud();
+}
+
+fn clear_selection_or_filter(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    if !ui.rod_filter.get_untracked().is_empty() {
+        ui.rod_filter.set("");
+    }
+    {
+        let mut st = state.borrow_mut();
+        st.settings.selected_rod = None;
+        if st.scrub_index.is_some() {
+            st.scrub_index = None;
+            st.last_slider_frac = 1.0;
+            st.playing = true;
+            ui.playing_sig.set(true);
+            ui.scrub_frac.set(1.0);
+        }
+    }
+    ui.bump_hud();
+}
+
+fn build_steric_menu_bar(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> Vec<lumina_ui::widgets::MenuBarItem> {
+    let is_dark = ui.dark_mode.get();
+    let is_playing = ui.playing_sig.get();
+    let drawer_open = ui.drawer_open.get();
+    let tier_cutaway = ui.tier_cutaway.get();
+    let show_flywheel = ui.show_flywheel_toggle.get();
+    let show_contacts = ui.show_contacts_toggle.get();
+    let show_guides = ui.guide_alpha.get() > 0.01;
+    let _circuit_rev = ui.circuit_rev.get();
+    let _color = ui.color_select.get();
+    let _prefs_open = ui.prefs.open.get();
+    let _shortcuts_open = ui.shortcuts_open.get();
+    let filter_nonempty = !ui.rod_filter.get().is_empty();
+
+    let (color_mode, has_clearable_state) = {
+        let st = state.borrow();
+        (
+            st.settings.color_mode,
+            filter_nonempty || st.scrub_index.is_some() || st.settings.selected_rod.is_some(),
+        )
+    };
+
+    let snap = MenuSnapshot {
+        is_dark,
+        is_playing,
+        drawer_open,
+        color_mode,
+        tier_cutaway,
+        show_flywheel,
+        show_contacts,
+        show_guides,
+        has_clearable_state,
+    };
+
+    let cb = MenuCallbacks {
+        open_circuit: Rc::new(clone!([state, ui], move || {
+            open_circuit_dialog(&state, &ui);
+        })),
+        open_material: Rc::new(clone!([state, ui], move || {
+            open_material_dialog(&state, &ui);
+        })),
+        export_stl: Rc::new(clone!([state, ui], move || {
+            export_stl_dialog(&state, &ui, false);
+        })),
+        export_split_stl: Rc::new(clone!([state, ui], move || {
+            export_stl_dialog(&state, &ui, true);
+        })),
+        open_preferences: Rc::new(clone!([state, ui], move || {
+            open_preferences_dialog(&state, &ui);
+        })),
+        clear_selection: Rc::new(clone!([state, ui], move || {
+            clear_selection_or_filter(&state, &ui);
+        })),
+        toggle_theme: Rc::new(clone!([state, ui], move || {
+            toggle_theme(&state, &ui);
+        })),
+        set_color_mode: Rc::new(clone!([state, ui], move |idx| {
+            let mode = ColorMode::from_index(idx);
+            ui.color_select.set(Some(idx));
+            {
+                let mut st = state.borrow_mut();
+                st.settings.color_mode = mode;
+                st.preferences.default_color_mode = mode;
+                st.save_preferences_if_enabled();
+            }
+            ui.bump_hud();
+        })),
+        set_tier_cutaway: Rc::new(clone!([ui], move |idx| {
+            ui.tier_cutaway.set(idx);
+        })),
+        toggle_flywheel: Rc::new(clone!([state, ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            let next = !ui.show_flywheel_toggle.get_untracked();
+            set_flywheel_overlay(&state, &ui, next, true);
+        })),
+        toggle_contacts: Rc::new(clone!([state, ui], move || {
+            let next = !ui.show_contacts_toggle.get_untracked();
+            set_contacts_overlay(&state, &ui, next);
+        })),
+        toggle_guides: Rc::new(clone!([state, ui], move || {
+            toggle_guides_overlay(&state, &ui);
+        })),
+        reset_camera: Rc::new(clone!([state, ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            reset_camera_action(&state, &ui);
+        })),
+        toggle_drawer: Rc::new(clone!([ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            ui.drawer_open.set(!ui.drawer_open.get_untracked());
+        })),
+        toggle_play_pause: Rc::new(clone!([state, ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            toggle_play_pause(&state, &ui);
+        })),
+        step_5deg: Rc::new(clone!([state, ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            step_simulation_5deg(&state, &ui);
+        })),
+        reset_sim: Rc::new(clone!([state, ui], move || {
+            reset_simulation(&state, &ui);
+        })),
+        open_verilog: Rc::new(clone!([ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            ui.open_verilog_editor();
+        })),
+        open_pendulum: Rc::new(clone!([ui], move || {
+            if ui.any_modal_open() {
+                return;
+            }
+            ui.open_pendulum_editor();
+        })),
+        toggle_shortcuts: Rc::new(clone!([state, ui], move || {
+            toggle_shortcuts_dialog(&state, &ui);
+        })),
+    };
+
+    build_app_menu_bar(&snap, cb)
+}
+
 fn main() {
+    let prefs = UserPreferences::load();
+
     #[cfg(not(target_arch = "wasm32"))]
     let (initial, cli_hexapod) = {
         let cli_args: Vec<String> = env::args().skip(1).collect();
@@ -1645,12 +2036,12 @@ fn main() {
             i += 1;
         }
         (
-            WorkbenchState::new(load_json_path, load_material_path),
+            WorkbenchState::new_with_preferences(load_json_path, load_material_path, prefs, true),
             enable_hexapod,
         )
     };
     #[cfg(target_arch = "wasm32")]
-    let (initial, cli_hexapod) = (WorkbenchState::new_web(), false);
+    let (initial, cli_hexapod) = (WorkbenchState::new_web(prefs), false);
 
     let mut initial = match initial {
         Ok(s) => s,
@@ -1673,7 +2064,7 @@ fn main() {
         Some(initial.preset_index())
     };
     let state = Rc::new(RefCell::new(initial));
-    let ui = WorkbenchUi::new(initial_mat_idx, initial_circuit_idx);
+    let ui = WorkbenchUi::new_with_preferences(initial_mat_idx, initial_circuit_idx, prefs);
     if initial_hexapod {
         ui.hexapod_mode_sig.set(1);
     }
@@ -1681,7 +2072,11 @@ fn main() {
 
     theme::LatticeTheme::install_context();
     lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(ColorScheme::Dark),
+        color_scheme: Some(if prefs.dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }),
         ..Default::default()
     });
 
@@ -1689,44 +2084,29 @@ fn main() {
         .size(1360, 840)
         .min_size(960, 600)
         .continuous_redraw()
-        // App-level shortcuts (suppressed automatically when a text field or code editor has focus).
+        .menu_bar(clone!([state, ui], move |_cx| {
+            build_steric_menu_bar(&state, &ui)
+        }))
         .shortcut(
-            Shortcut::key_only(Key::Space),
-            "Play / Pause",
-            clone!([state, ui], move || toggle_play_pause(&state, &ui)),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::R),
-            "Reset Camera",
-            clone!([state, ui], move || reset_camera_action(&state, &ui)),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::S),
-            "Step +5°",
-            clone!([state, ui], move || step_simulation_5deg(&state, &ui)),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::D),
-            "Toggle Analysis Drawer",
-            clone!([ui], move || {
-                ui.drawer_open.set(!ui.drawer_open.get_untracked());
+            Shortcut::new(Modifier::Shift, Key::Slash),
+            "Keyboard Shortcuts Directory",
+            clone!([state, ui], move || {
+                toggle_shortcuts_dialog(&state, &ui);
             }),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::V),
-            "Open Verilog RTL Editor",
-            clone!([ui], move || ui.open_verilog_editor()),
-        )
-        .shortcut(
-            Shortcut::key_only(Key::P),
-            "Open Pendulum Assembly Editor",
-            clone!([ui], move || ui.open_pendulum_editor()),
         )
         // Escape steps back cleanly (never kills the app!).
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
-            "Exit Scrub / Clear Selection",
+            "Dismiss Modal / Exit Scrub / Clear Selection",
             clone!([state, ui], move || {
+                if ui.prefs.open.get_untracked() {
+                    cancel_preferences_dialog(&state, &ui);
+                    return;
+                }
+                if ui.shortcuts_open.get_untracked() {
+                    ui.shortcuts_open.set(false);
+                    return;
+                }
                 if ui.file_menu_open.get_untracked() {
                     ui.file_menu_open.set(false);
                     return;
@@ -1917,13 +2297,34 @@ fn build_workbench_shell(
 
     let footer = build_status_footer(state, ui);
 
-    vstack([top_bar, workspace_body, footer])
+    let root = vstack([top_bar, workspace_body, footer])
         .gap(Space::None)
         .build()
         .with_style(|s| s.background(tc.background))
         .fill_width()
         .fill_height()
-        .toasts(&ui.toasts)
+        .toasts(&ui.toasts);
+
+    let modal = build_preferences_modal(
+        &ui.prefs,
+        Rc::new(clone!([state, ui], move || {
+            cancel_preferences_dialog(&state, &ui);
+        })),
+        Rc::new(clone!([state, ui], move || {
+            save_preferences_dialog(&state, &ui);
+        })),
+    )
+    .or_else(|| build_shortcuts_modal(&ui.shortcuts_open, &ui.shortcuts_scroll));
+
+    if let Some(modal) = modal {
+        View::new()
+            .with_style(|s| s.position(Position::Relative))
+            .fill_width()
+            .fill_height()
+            .children(vec![root, modal])
+    } else {
+        root
+    }
 }
 
 /// Custom File menu trigger matching toolbar button metrics, with tooltip explicitly placed
@@ -1979,15 +2380,10 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                             }))
                             .into(),
                         menu_separator(),
-                        menu_item("Reset Camera")
-                            .shortcut(Shortcut::key_only(Key::R))
+                        menu_item("Preferences…")
+                            .shortcut(Shortcut::new(Modifier::Primary, Key::Comma))
                             .action(clone!([state, ui], move || {
-                                reset_camera_action(&state, &ui);
-                            }))
-                            .into(),
-                        menu_item("Reset Simulation")
-                            .action(clone!([state, ui], move || {
-                                reset_simulation(&state, &ui);
+                                open_preferences_dialog(&state, &ui);
                             }))
                             .into(),
                     ];
@@ -2191,19 +2587,22 @@ fn build_top_toolbar(
         .with_tooltip(drawer_tip)
         .priority(ToolbarPriority::High),
         ToolbarItem::icon(
+            icons::SETTINGS,
+            "Preferences",
+            clone!([state, ui], move || {
+                open_preferences_dialog(&state, &ui);
+            }),
+        )
+        .with_tooltip(format!(
+            "Preferences ({})",
+            Shortcut::new(Modifier::Primary, Key::Comma).display()
+        ))
+        .priority(ToolbarPriority::High),
+        ToolbarItem::icon(
             if is_dark { icons::SUN } else { icons::MOON },
             theme_tip,
-            clone!([ui], move || {
-                let next = !ui.dark_mode.get_untracked();
-                ui.dark_mode.set(next);
-                lumina_ui::set_preference_overrides(PreferenceOverrides {
-                    color_scheme: Some(if next {
-                        ColorScheme::Dark
-                    } else {
-                        ColorScheme::Light
-                    }),
-                    ..Default::default()
-                });
+            clone!([state, ui], move || {
+                toggle_theme(&state, &ui);
             }),
         )
         .with_tooltip(theme_tip)
@@ -2302,6 +2701,8 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                         let cur_tier = ui.tier_cutaway.get();
                         let cur_z = ui.slice_z.get();
                         let cur_g = ui.guide_alpha.get();
+                        let cur_fw = ui.show_flywheel_toggle.get();
+                        let cur_ct = ui.show_contacts_toggle.get();
                         let (eff_z_min, eff_z_max) = match cur_tier {
                             1 => (0.0_f32, 0.48_f32),
                             2 => (0.48_f32, 1.0_f32),
@@ -2312,64 +2713,137 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                             st.settings.slice_z_min = eff_z_min;
                             st.settings.slice_z = eff_z_max;
                             st.settings.guide_alpha = cur_g;
+                            st.settings.show_flywheel = cur_fw;
+                            st.settings.show_contacts = cur_ct;
                         }
                         vstack([
-                        label("3D Tier Cutaway").caption().secondary().build(),
-                        with_control_size(ControlSize::Small, || {
-                            segmented_control(
-                                &["Both", "Forward (F)", "Mirror (F⁻¹)"],
-                                &ui.tier_cutaway,
-                            )
-                            .size(ControlSize::Small)
-                            .full_width(true)
+                            hstack([
+                                label("3D Tier Cutaway").caption().secondary().build(),
+                                spacer().into(),
+                                with_control_size(ControlSize::Small, || {
+                                    button("Reset")
+                                        .variant(ButtonVariant::Ghost)
+                                        .icon(icons::RESET)
+                                        .build()
+                                        .on_click(clone!([state, ui], move || {
+                                            ui.tier_cutaway.set(0);
+                                            ui.slice_z.set(1.0);
+                                            ui.guide_alpha.set(0.22);
+                                            ui.show_flywheel_toggle.set(true);
+                                            ui.show_contacts_toggle.set(true);
+                                            {
+                                                let mut st = state.borrow_mut();
+                                                st.settings.slice_z_min = 0.0;
+                                                st.settings.slice_z = 1.0;
+                                                st.settings.guide_alpha = 0.22;
+                                                st.settings.show_flywheel = true;
+                                                st.settings.show_contacts = true;
+                                            }
+                                            ui.bump_hud();
+                                        }))
+                                }),
+                            ])
+                            .align(AlignItems::Center)
                             .build()
-                        }),
-                        hstack([
-                            Tooltip::new(
-                                "Clip upper Z layers of the 3D assembly to inspect interior rods",
-                            )
-                            .trigger(label("Z Slice").caption().build())
-                            .build(),
-                            spacer().into(),
-                            label(format!("{:.0}%", eff_z_max * 100.0))
-                                .caption()
-                                .monospace()
-                                .tabular_nums()
-                                .secondary()
+                            .fill_width(),
+                            with_control_size(ControlSize::Small, || {
+                                segmented_control(
+                                    &["Both", "Forward (F)", "Mirror (F⁻¹)"],
+                                    &ui.tier_cutaway,
+                                )
+                                .size(ControlSize::Small)
+                                .full_width(true)
+                                .build()
+                            }),
+                            hstack([
+                                Tooltip::new(
+                                    "Clip upper Z layers of the 3D assembly (dragging returns tier cutaway to Both)",
+                                )
+                                .trigger(label("Z Slice").caption().build())
                                 .build(),
-                        ])
-                        .align(AlignItems::Center)
-                        .build(),
-                        slider(&ui.slice_z)
-                            .key("slice-z-slider")
-                            .range(0.15, 1.0)
-                            .build()
-                            .with_style(|s| s.min_height(20.0)),
-                        hstack([
-                            Tooltip::new(
-                                "Adjust translucency of stationary guide rails and housing frames",
-                            )
-                            .trigger(label("Guide X-Ray").caption().build())
+                                spacer().into(),
+                                label(format!("{:.0}%", eff_z_max * 100.0))
+                                    .caption()
+                                    .monospace()
+                                    .tabular_nums()
+                                    .secondary()
+                                    .build(),
+                            ])
+                            .align(AlignItems::Center)
                             .build(),
-                            spacer().into(),
-                            label(format!("{:.0}%", cur_g * 100.0))
-                                .caption()
-                                .monospace()
-                                .tabular_nums()
-                                .secondary()
+                            slider(&ui.slice_z)
+                                .key("slice-z-slider")
+                                .range(0.15, 1.0)
+                                .on_change(clone!([ui], move |_| {
+                                    if ui.tier_cutaway.get_untracked() != 0 {
+                                        ui.tier_cutaway.set(0);
+                                    }
+                                }))
+                                .build()
+                                .with_style(|s| s.min_height(20.0)),
+                            hstack([
+                                Tooltip::new(
+                                    "Adjust translucency of stationary guide rails and housing frames",
+                                )
+                                .trigger(label("Guide X-Ray").caption().build())
                                 .build(),
+                                spacer().into(),
+                                label(format!("{:.0}%", cur_g * 100.0))
+                                    .caption()
+                                    .monospace()
+                                    .tabular_nums()
+                                    .secondary()
+                                    .build(),
+                            ])
+                            .align(AlignItems::Center)
+                            .build(),
+                            slider(&ui.guide_alpha)
+                                .key("guide-alpha-slider")
+                                .range(0.0, 0.65)
+                                .build()
+                                .with_style(|s| s.min_height(20.0)),
+                            with_control_size(ControlSize::Small, || {
+                                hstack([
+                                    Tooltip::new(
+                                        "Show or hide the 3D flywheel rotor and eccentric camshaft drive (G)",
+                                    )
+                                    .trigger(label("Flywheel & camshaft").caption().secondary().build())
+                                    .build()
+                                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                    toggle(&ui.show_flywheel_toggle, "")
+                                        .on_change(clone!([state, ui], move |enabled| {
+                                            set_flywheel_overlay(&state, &ui, enabled, false);
+                                        }))
+                                        .build(),
+                                ])
+                                .align(AlignItems::Center)
+                                .gap(Space::Sm)
+                                .build()
+                                .fill_width()
+                            }),
+                            with_control_size(ControlSize::Small, || {
+                                hstack([
+                                    Tooltip::new(
+                                        "Show or hide active 3D steric contact highlight markers",
+                                    )
+                                    .trigger(label("Contact markers").caption().secondary().build())
+                                    .build()
+                                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                    toggle(&ui.show_contacts_toggle, "")
+                                        .on_change(clone!([state, ui], move |enabled| {
+                                            set_contacts_overlay(&state, &ui, enabled);
+                                        }))
+                                        .build(),
+                                ])
+                                .align(AlignItems::Center)
+                                .gap(Space::Sm)
+                                .build()
+                                .fill_width()
+                            }),
                         ])
-                        .align(AlignItems::Center)
-                        .build(),
-                        slider(&ui.guide_alpha)
-                            .key("guide-alpha-slider")
-                            .range(0.0, 0.65)
-                            .build()
-                            .with_style(|s| s.min_height(20.0)),
-                    ])
-                    .gap(Space::Xs)
-                    .build()
-                    .fill_width()
+                        .gap(Space::Xs)
+                        .build()
+                        .fill_width()
                     }),
                 ))
         }),
@@ -3784,10 +4258,6 @@ fn build_3d_viewport(
                         EventResult::Consume
                     }
                     ViewportEvent::Resize(r) => {
-                        ui.viewport_res.set(format!(
-                            "{}×{} px ({:.1}×)",
-                            r.physical_width, r.physical_height, r.scale_factor
-                        ));
                         if let Some(renderer) = state.borrow_mut().renderer.as_mut() {
                             let new_view = renderer.resize(r.physical_width, r.physical_height);
                             foreign_updater.update(id, new_view);
@@ -4487,8 +4957,13 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         "drawer-mode-badge",
         clone!([state, ui], move || {
             let _tick = ui.hud_tick.get();
+            let active_tab = ui.drawer_tab.get();
             let is_scrub = state.borrow().scrub_index.is_some();
-            build_drawer_mode_badge(is_scrub)
+            if is_scrub || active_tab == 0 || active_tab == 4 {
+                build_drawer_mode_badge(is_scrub)
+            } else {
+                View::new()
+            }
         }),
     );
 
@@ -4967,20 +5442,24 @@ fn build_drawer_analysis_body(
 }
 
 fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
-    let hint = format!(
-        "Drag: Orbit · Shift+Drag: Pan · Scroll: Zoom · {}: Play/Pause · {}: Step · {}: Reset View · {}: Verilog · {}: Pendulum ASM · {}: Drawer",
-        Shortcut::key_only(Key::Space).display(),
-        Shortcut::key_only(Key::S).display(),
-        Shortcut::key_only(Key::R).display(),
-        Shortcut::key_only(Key::V).display(),
-        Shortcut::key_only(Key::P).display(),
-        Shortcut::key_only(Key::D).display(),
-    );
-
-    let (drc_err, drc_warn) = {
+    let (rod_count, interlock_count, phase_count, scale_label, drc_err, drc_warn) = {
         let st = state.borrow();
-        (st.drc_errors, st.drc_warnings)
+        let spec = st.world.spec();
+        let scale_lbl = match st.material {
+            MaterialPreset::DiamondNm => "Diamond (nm)",
+            MaterialPreset::SiliconMemsUm => "Silicon MEMS (µm)",
+            MaterialPreset::PolymerMm => "Polymer (mm)",
+        };
+        (
+            spec.rods.len(),
+            spec.interlocks.len(),
+            spec.clock.num_phases(),
+            scale_lbl,
+            st.drc_errors,
+            st.drc_warnings,
+        )
     };
+
     let drc_pill = if drc_err == 0 && drc_warn == 0 {
         badge("DRC Clean").variant(BadgeVariant::Success).build()
     } else if drc_err > 0 {
@@ -4993,21 +5472,40 @@ fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             .build()
     };
 
-    let res_comp = component(
-        "status-viewport-res",
-        clone!([ui], move || {
-            label(ui.viewport_res.get())
+    let shortcuts_btn = with_control_size(ControlSize::Small, || {
+        Tooltip::new("Keyboard shortcuts directory (?)")
+            .trigger(
+                button("Shortcuts")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::KEYBOARD)
+                    .build()
+                    .on_click(clone!([state, ui], move || {
+                        toggle_shortcuts_dialog(&state, &ui);
+                    }))
+                    .key("status-shortcuts-btn"),
+            )
+            .build()
+    });
+
+    status_bar()
+        .left(vec![
+            label(format!("{} rods", format_thousands(rod_count)))
                 .caption()
                 .monospace()
                 .tabular_nums()
-                .secondary()
-                .build()
-        }),
-    );
-
-    status_bar()
-        .left(vec![label(hint).caption().secondary().truncate().build()])
-        .right(vec![drc_pill, res_comp])
+                .build(),
+            label(format!(
+                "{} interlocks · {phase_count}-phase clock",
+                format_thousands(interlock_count)
+            ))
+            .caption()
+            .secondary()
+            .monospace()
+            .tabular_nums()
+            .build(),
+            label(scale_label).caption().secondary().build(),
+        ])
+        .right(vec![shortcuts_btn, drc_pill])
         .build()
 }
 
@@ -5491,6 +5989,14 @@ mod tests {
                 res.is_ok(),
                 "annotated I/O panel layout failed at {w}x{h} (dark={dark}): {res:?}"
             );
+            let sc_btn = tree
+                .find_view_by_key("status-shortcuts-btn")
+                .and_then(|id| tree.get_bounds(id))
+                .expect("status bar Shortcuts button must exist");
+            assert!(
+                sc_btn.width >= 24.0 && sc_btn.height >= 16.0,
+                "status bar Shortcuts button collapsed at {w}x{h}: {sc_btn:?}"
+            );
         }
     }
 
@@ -5532,5 +6038,61 @@ mod tests {
                 "hexapod arm workbench layout failed at {w}x{h} (dark={dark}): {res:?}"
             );
         }
+    }
+
+    #[test]
+    fn preferences_and_shortcuts_modals_and_menu_bar_hold_invariants() {
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // Native platform menu bar exposes File, Edit, View, Simulation, Help.
+        let menus = build_steric_menu_bar(&state, &ui);
+        assert_eq!(menus.len(), 5, "expected 5 top-level menus");
+
+        // Preferences modal layout check.
+        open_preferences_dialog(&state, &ui);
+        let prefs_shell = with_dark_theme(|| {
+            prefs_dialog::build_preferences_shell(
+                &ui.prefs,
+                Rc::new(clone!([state, ui], move || {
+                    cancel_preferences_dialog(&state, &ui);
+                })),
+                Rc::new(clone!([state, ui], move || {
+                    save_preferences_dialog(&state, &ui);
+                })),
+            )
+        });
+        let mut prefs_tree =
+            ViewTree::new(prefs_shell).expect("Preferences ViewTree construction failed");
+        prefs_tree
+            .compute_layout(560.0, 520.0)
+            .expect("Preferences layout failed");
+        let prefs_body = prefs_tree
+            .find_view_by_key("dialog-shell-body")
+            .and_then(|id| prefs_tree.get_bounds(id))
+            .expect("Preferences body missing");
+        assert!(
+            prefs_body.height >= 240.0,
+            "Preferences body crushed: {prefs_body:?}"
+        );
+
+        // Keyboard Shortcuts directory modal layout check.
+        let sc_shell = with_dark_theme(|| {
+            shortcuts_dialog::build_shortcuts_shell(&ui.shortcuts_open, &ui.shortcuts_scroll)
+        });
+        let mut sc_tree = ViewTree::new(sc_shell).expect("Shortcuts ViewTree construction failed");
+        sc_tree
+            .compute_layout(680.0, 490.0)
+            .expect("Shortcuts layout failed");
+        let grid = sc_tree
+            .find_view_by_key("shortcuts-directory-grid")
+            .and_then(|id| sc_tree.get_bounds(id))
+            .expect("Shortcuts grid missing");
+        assert!(
+            grid.width >= 500.0 && grid.height >= 100.0,
+            "Shortcuts grid collapsed: {grid:?}"
+        );
     }
 }

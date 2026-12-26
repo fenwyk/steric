@@ -945,6 +945,37 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
         });
     }
 
+    let mut io_metadata = Vec::new();
+    for r in 0..replicas {
+        let prefix = if replicas > 1 {
+            format!("Replica {r} ")
+        } else {
+            String::new()
+        };
+        io_metadata.push(
+            steric_sim::PortMetadata::new(format!("rep{r}_r0"), format!("{prefix}Register R0"))
+                .with_description("4-bit reversible Fibonacci accumulator register R0"),
+        );
+        io_metadata.push(
+            steric_sim::PortMetadata::new(format!("rep{r}_r1"), format!("{prefix}Register R1"))
+                .with_description("4-bit reversible Fibonacci accumulator register R1"),
+        );
+        io_metadata.push(
+            steric_sim::PortMetadata::new(
+                format!("rep{r}_s0_w"),
+                format!("{prefix}Pipeline Stage 0"),
+            )
+            .with_description("8-phase SCRL pipeline word entering stage 0"),
+        );
+        io_metadata.push(
+            steric_sim::PortMetadata::new(
+                format!("rep{r}_s8_w"),
+                format!("{prefix}Pipeline Stage 8"),
+            )
+            .with_description("8-phase SCRL pipeline word latched at stage 8"),
+        );
+    }
+
     let spec = CircuitSpec {
         name: if replicas >= 3 {
             format!("streaming_rev_risc4_tmr{} ({} rods)", replicas, rods.len())
@@ -962,7 +993,7 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
         interlocks,
         guides,
         steric_wall_law: steric_sim::StericWallLaw::Linear,
-        io_metadata: Vec::new(),
+        io_metadata,
         hexapod_actuator: None,
     };
 

@@ -405,6 +405,21 @@ pub fn build_reversible_fredkin_gate(
         3,
         period_reduced,
     )
+    .with_io_metadata(vec![
+        crate::model::PortMetadata::new("in_c", "Control C")
+            .with_description("Swaps A and B when set to 1")
+            .with_value_labels(["Pass", "Swap"]),
+        crate::model::PortMetadata::new("in_a", "Input A")
+            .with_description("First data input rod"),
+        crate::model::PortMetadata::new("in_b", "Input B")
+            .with_description("Second data input rod"),
+        crate::model::PortMetadata::new("out_c", "Control Out C")
+            .with_description("Conservative pass-through of Control C"),
+        crate::model::PortMetadata::new("out_p", "Output P (C ? B : A)")
+            .with_description("First swapped output rod"),
+        crate::model::PortMetadata::new("out_q", "Output Q (C ? A : B)")
+            .with_description("Second swapped output rod"),
+    ])
 }
 
 /// Builds a Bennett Compute–Read–Uncompute retractile **2-Bit Reversible Counter Step**

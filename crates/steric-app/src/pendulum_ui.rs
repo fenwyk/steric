@@ -338,9 +338,9 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
 
     let status_badge = match &status {
         PendulumAsmStatus::Idle => badge(if is_janus {
-            format!("Edit Janus · {assemble_shortcut} to compile")
+            format!("{assemble_shortcut} compile")
         } else {
-            format!("Edit ASM · {assemble_shortcut} to assemble")
+            format!("{assemble_shortcut} assemble")
         })
         .variant(BadgeVariant::Default)
         .build(),
@@ -370,7 +370,7 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
 
     let controls = with_control_size(ControlSize::Small, || {
         hstack([
-            segmented_control(&["Pendulum ASM", "Janus"], props.lang_sig)
+            segmented_control(&["ASM", "Janus"], props.lang_sig)
                 .size(ControlSize::Small)
                 .on_change(move |idx| (props.on_select_lang)(idx))
                 .build(),
@@ -391,18 +391,18 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
                 "Synthesize into the Autonomous Stored-Program 8-Phase Computer (physical PC/BR/ROM, zero host stepping)",
             )
             .trigger(
-                button("Autonomous ROM")
+                button("Auto ROM")
                     .variant(ButtonVariant::Secondary)
                     .build()
                     .on_click(move || on_load_auto_btn()),
             )
             .build(),
-            segmented_control(&["Forward (+1)", "Reverse (-1)"], props.rev_dir_sig)
+            segmented_control(&["Fwd", "Rev"], props.rev_dir_sig)
                 .size(ControlSize::Small)
                 .build(),
             Tooltip::new("Execute 1 Pendulum cycle in the active direction and update 3D rods")
                 .trigger(
-                    button("Step 1")
+                    button("+1")
                         .variant(ButtonVariant::Secondary)
                         .build()
                         .on_click(move || on_step_1(1)),
@@ -410,7 +410,7 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
                 .build(),
             Tooltip::new("Execute 4 Pendulum cycles in the active direction")
                 .trigger(
-                    button("Step 4")
+                    button("+4")
                         .variant(ButtonVariant::Secondary)
                         .build()
                         .on_click(move || on_step_4(4)),

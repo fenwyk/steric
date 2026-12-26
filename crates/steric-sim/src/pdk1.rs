@@ -196,7 +196,12 @@ pub fn build_merkle_rotary_shift_register(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
-        io_metadata: Vec::new(),
+        io_metadata: vec![
+            crate::model::PortMetadata::new("c0_bal_p0", "Cell 0 Balance Link")
+                .with_description("Phase-0 rotary balance link storing circulating bit 0"),
+            crate::model::PortMetadata::new("c1_bal_p0", "Cell 1 Balance Link")
+                .with_description("Phase-0 rotary balance link storing circulating bit 1"),
+        ],
         hexapod_actuator: None,
     }
 }

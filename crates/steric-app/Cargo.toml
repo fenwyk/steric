@@ -20,6 +20,8 @@ bytemuck.workspace = true
 glam.workspace = true
 lumina.workspace = true
 lumina-ui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 steric-eda = { version = "0.1.0", path = "../steric-eda" }
 steric-sim = { version = "0.1.0", path = "../steric-sim", features = ["gpu"] }
 web-time.workspace = true

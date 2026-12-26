@@ -251,7 +251,12 @@ pub fn build_adiabatic_inverter(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
-        io_metadata: Vec::new(),
+        io_metadata: vec![
+            crate::model::PortMetadata::new("in_a", "Input A")
+                .with_description("Retractile logic input rod"),
+            crate::model::PortMetadata::new("out_y", "Output Y (!A)")
+                .with_description("Inverted retractile output rod"),
+        ],
         hexapod_actuator: None,
     }
 }
@@ -440,7 +445,14 @@ pub fn build_nor_gate(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
-        io_metadata: Vec::new(),
+        io_metadata: vec![
+            crate::model::PortMetadata::new("in_a", "Input A")
+                .with_description("First orthogonal lock rod"),
+            crate::model::PortMetadata::new("in_b", "Input B")
+                .with_description("Second orthogonal lock rod"),
+            crate::model::PortMetadata::new("out_y", "Output Y (!(A | B))")
+                .with_description("3-segment elastic NOR output rod"),
+        ],
         hexapod_actuator: None,
     }
 }
@@ -704,7 +716,14 @@ pub fn build_shift_register_4bit(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
-        io_metadata: Vec::new(),
+        io_metadata: (0..4)
+            .map(|i| {
+                crate::model::PortMetadata::new(format!("b{i}_p0"), format!("Bit {i} (Stage 0)"))
+                    .with_description(format!(
+                        "Circulating shift-register cell {i}, phase-0 output latch"
+                    ))
+            })
+            .collect(),
         hexapod_actuator: None,
     }
 }

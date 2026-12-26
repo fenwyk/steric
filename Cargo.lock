@@ -3918,6 +3918,8 @@ dependencies = [
  "lumina-ui",
  "naga",
  "rfd",
+ "serde",
+ "serde_json",
  "steric-eda",
  "steric-sim",
  "wasm-bindgen",
