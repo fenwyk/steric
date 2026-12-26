@@ -1,6 +1,10 @@
+![steric — Mechanical SPICE, reversible EDA & 3D CAD for sub-Landauer nanomechanical computing](docs/assets/banner.png)
+
 # steric
 
 A reduced-order physics simulator ("Mechanical SPICE"), mechanical EDA pipeline, ground-truth MD & tribology calibration harness, and interactive 3D CAD workbench for nanomechanical diamondoid rod logic (`PDK-0`), Merkle rotary linkages (`PDK-1`), monolithic SOI silicon MEMS flexures (`PDK-2`), and sub-Landauer reversible computing.
+
+![steric Lattice Dark workbench showing the 8-Phase Streaming Reversible CPU with Resonant Flywheel and live Timeline Scrubber](docs/assets/workbench.png)
 
 ## Crates
 
