@@ -1574,6 +1574,7 @@ impl StericRenderer {
                 theta_rad,
                 clutch_engaged,
                 color_rgb,
+                drive_rod_pos,
                 ..
             } => {
                 let c = Vec3::from_array(*mount_pos);
@@ -1668,6 +1669,12 @@ impl StericRenderer {
                         });
                     }
                 }
+                if let Some(rod_p) = drive_rod_pos {
+                    let rp = Vec3::from_array(*rod_p);
+                    let to_rod_x = (rp.x - c.x).signum();
+                    let clutch_yoke = Vec3::new(c.x + to_rod_x * r * 0.72, c.y, c.z - h * 0.50);
+                    self.append_drive_linkage(rp, clutch_yoke, *color_rgb, eng);
+                }
             }
             MechanismSnapshot::LinearValve {
                 mount_pos,
@@ -1677,10 +1684,12 @@ impl StericRenderer {
                 position_stroke,
                 open_fraction,
                 color_rgb,
+                drive_rod_pos,
                 ..
             } => {
                 let c = Vec3::from_array(*mount_pos);
                 let d = Vec3::from_array(axis.unit_vec());
+                let dir = d * if *stroke_length < 0.0 { -1.0 } else { 1.0 };
                 let hs = Vec3::from_array(*housing_size);
                 let open = open_fraction.clamp(0.0, 1.0);
 
@@ -1716,7 +1725,7 @@ impl StericRenderer {
                         Axis::Z => [hs.x * 0.46, hs.y * 0.46, len * 1.15],
                     };
                     self.hexapod_box_scratch.push(BoxInstance {
-                        base_center: (d * (0.45 * len)).to_array(),
+                        base_center: (dir * (0.45 * len)).to_array(),
                         size: shaft_sz,
                         meta: meta_custom,
                         rod_id: xf_piston,
@@ -1724,12 +1733,18 @@ impl StericRenderer {
                     });
                     let cap_s = hs.z.max(1.2) * 0.65;
                     self.hexapod_octa_scratch.push(BoxInstance {
-                        base_center: (d * (len * 1.02)).to_array(),
+                        base_center: (dir * (len * 1.02)).to_array(),
                         size: [cap_s, cap_s, cap_s],
                         meta: meta_custom,
                         rod_id: xf_piston,
                         extra: 0.0,
                     });
+                }
+                if let Some(rod_p) = drive_rod_pos {
+                    let rp = Vec3::from_array(*rod_p);
+                    let to_rod_x = (rp.x - c.x).signum();
+                    let inlet = Vec3::new(c.x + to_rod_x * hs.x * 0.50, c.y, c.z - hs.z * 0.15);
+                    self.append_drive_linkage(rp, inlet, *color_rgb, open);
                 }
             }
             MechanismSnapshot::ArticulatedArm {
@@ -1741,6 +1756,7 @@ impl StericRenderer {
                 tip_pos,
                 turret_yaw_rad,
                 color_rgb,
+                drive_rod_pos,
                 ..
             } => {
                 let b = Vec3::from_array(*base_pos);
@@ -1840,6 +1856,11 @@ impl StericRenderer {
                         });
                     }
                 }
+                if let Some(rod_p) = drive_rod_pos {
+                    let rp = Vec3::from_array(*rod_p);
+                    let cam = Vec3::new(b.x, b.y, b.z + 2.4);
+                    self.append_drive_linkage(rp, cam, *color_rgb, if *active { 1.0 } else { 0.0 });
+                }
             }
             MechanismSnapshot::CustomVisualRig {
                 anchor_pos,
@@ -1888,6 +1909,111 @@ impl StericRenderer {
                 }
             }
         }
+    }
+
+    /// Renders a physical diamondoid mechanical drive linkage (lug clevis collar, Z-riser,
+    /// orthogonal pushrod + bellcrank pivot pins, and target clutch/spool yoke) directly
+    /// connecting a live moving output rod to its coupled external mechanism.
+    fn append_drive_linkage(
+        &mut self,
+        rod_pos: Vec3,
+        target_pos: Vec3,
+        color_rgb: [f32; 3],
+        active_frac: f32,
+    ) {
+        let act = active_frac.clamp(0.0, 1.0);
+        let meta_custom = 3 | (KIND_HEXAPOD_FRAME << 4) | FLAG_CUSTOM_RIGID_MAT;
+        let meta_inner = 3 | (KIND_HEXAPOD_STRUT_INNER << 4);
+        let mat = [
+            0.34 + (color_rgb[0] - 0.34) * (0.35 + 0.65 * act),
+            0.39 + (color_rgb[1] - 0.39) * (0.35 + 0.65 * act),
+            0.47 + (color_rgb[2] - 0.47) * (0.35 + 0.65 * act),
+            0.06 + 0.62 * act,
+        ];
+        let Some(xf) = self.push_rigid_xform(Mat4::IDENTITY, mat) else {
+            return;
+        };
+
+        let bar = 1.05_f32;
+        let collar = 2.0_f32;
+        let z_bus = (rod_pos.z + 2.2).max(target_pos.z);
+
+        // 1. Live lug clevis collar riding on the driving output rod + short Z riser pin.
+        self.hexapod_cyl_scratch.push(BoxInstance {
+            base_center: [rod_pos.x, rod_pos.y, rod_pos.z + 0.35],
+            size: [collar, collar, 1.4],
+            meta: meta_custom,
+            rod_id: xf,
+            extra: 0.0,
+        });
+        let rise_h = (z_bus - rod_pos.z).abs().max(0.4);
+        self.hexapod_cyl_scratch.push(BoxInstance {
+            base_center: [rod_pos.x, rod_pos.y, 0.5 * (rod_pos.z + z_bus)],
+            size: [bar * 0.9, bar * 0.9, rise_h],
+            meta: meta_inner,
+            rod_id: xf,
+            extra: 0.0,
+        });
+
+        // 2. Orthogonal bellcrank pushrod bus: X run out of die -> bellcrank pivot -> Y run -> X into yoke.
+        let elbow_x = rod_pos.x + 0.52 * (target_pos.x - rod_pos.x);
+        let push_box = |scratch: &mut Vec<BoxInstance>, a: Vec3, b: Vec3| {
+            let mid = 0.5 * (a + b);
+            let dx = (b.x - a.x).abs();
+            let dy = (b.y - a.y).abs();
+            let dz = (b.z - a.z).abs();
+            if dx.max(dy).max(dz) < 0.15 {
+                return;
+            }
+            scratch.push(BoxInstance {
+                base_center: mid.to_array(),
+                size: [dx.max(bar), dy.max(bar), dz.max(bar * 0.85)],
+                meta: meta_custom,
+                rod_id: xf,
+                extra: 0.0,
+            });
+        };
+
+        let p0 = Vec3::new(rod_pos.x, rod_pos.y, z_bus);
+        let p1 = Vec3::new(elbow_x, rod_pos.y, z_bus);
+        let p2 = Vec3::new(elbow_x, target_pos.y, z_bus);
+        let p3 = Vec3::new(target_pos.x, target_pos.y, z_bus);
+
+        if (target_pos.y - rod_pos.y).abs() < 1.2 {
+            push_box(&mut self.hexapod_box_scratch, p0, p3);
+        } else {
+            push_box(&mut self.hexapod_box_scratch, p0, p1);
+            push_box(&mut self.hexapod_box_scratch, p1, p2);
+            push_box(&mut self.hexapod_box_scratch, p2, p3);
+            for &piv in &[p1, p2] {
+                self.hexapod_cyl_scratch.push(BoxInstance {
+                    base_center: piv.to_array(),
+                    size: [collar * 1.15, collar * 1.15, bar * 1.7],
+                    meta: meta_inner,
+                    rod_id: xf,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        // 3. Drop pin & yoke collar into the mechanism's clutch fork / valve spool / turret cam.
+        let drop_h = (z_bus - target_pos.z).abs();
+        if drop_h > 0.25 {
+            self.hexapod_cyl_scratch.push(BoxInstance {
+                base_center: [target_pos.x, target_pos.y, 0.5 * (z_bus + target_pos.z)],
+                size: [bar * 0.95, bar * 0.95, drop_h],
+                meta: meta_inner,
+                rod_id: xf,
+                extra: 0.0,
+            });
+        }
+        self.hexapod_cyl_scratch.push(BoxInstance {
+            base_center: target_pos.to_array(),
+            size: [collar * 1.3, collar * 1.3, bar * 1.6],
+            meta: meta_custom,
+            rod_id: xf,
+            extra: 0.0,
+        });
     }
 
     fn upload_dynamic_state(

@@ -338,6 +338,9 @@ pub enum MechanismSnapshot {
         quanta_unit: String,
         /// Display RGB color.
         color_rgb: [f32; 3],
+        /// Live world-space position of the coupled driving output rod lug (for mechanical linkage rendering).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_rod_pos: Option<[f32; 3]>,
     },
     /// Live state of a coupled reciprocating diamondoid valve piston.
     LinearValve {
@@ -359,6 +362,9 @@ pub enum MechanismSnapshot {
         open_fraction: f32,
         /// Display RGB color.
         color_rgb: [f32; 3],
+        /// Live world-space position of the coupled driving output rod lug (for mechanical linkage rendering).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_rod_pos: Option<[f32; 3]>,
     },
     /// Live solved 3-DOF IK state of a Drexlerian articulated diamondoid robotic arm.
     ArticulatedArm {
@@ -384,6 +390,9 @@ pub enum MechanismSnapshot {
         cycles_completed: u64,
         /// Display RGB color.
         color_rgb: [f32; 3],
+        /// Live world-space position of the coupled trigger output rod lug (for mechanical linkage rendering).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drive_rod_pos: Option<[f32; 3]>,
     },
     /// Live resolved world transform + primitives for a data-driven custom visual rig.
     CustomVisualRig {
@@ -972,6 +981,12 @@ impl MechanismRuntime {
         all_mechs: &[MechanismRuntime],
         hexapod_snap: Option<&HexapodSnapshot>,
     ) -> MechanismSnapshot {
+        let rod_lug = |rod_opt: Option<usize>| -> Option<[f32; 3]> {
+            let rod_idx = rod_opt?;
+            let rod = circuit.rods.get(rod_idx)?;
+            let (p, _) = rod_actuator_lug_pos_and_tangent(rod, rod_q(rod_idx));
+            Some([p[0] as f32, p[1] as f32, p[2] as f32])
+        };
         match self {
             Self::SortingRotor(r) => {
                 let quanta = ((r.total_abs_angle / TAU) * f64::from(r.spec.pocket_count.max(1)))
@@ -990,6 +1005,7 @@ impl MechanismRuntime {
                     quanta_pumped: quanta,
                     quanta_unit: r.spec.quanta_unit.clone(),
                     color_rgb: r.spec.color_rgb,
+                    drive_rod_pos: rod_lug(r.clutch_rod),
                 }
             }
             Self::LinearValve(v) => {
@@ -1005,6 +1021,7 @@ impl MechanismRuntime {
                     position_stroke: pos_stroke as f32,
                     open_fraction: open as f32,
                     color_rgb: v.spec.color_rgb,
+                    drive_rod_pos: rod_lug(v.drive_rod),
                 }
             }
             Self::ArticulatedArm(a) => {
@@ -1025,6 +1042,7 @@ impl MechanismRuntime {
                     turret_yaw_rad: yaw as f32,
                     cycles_completed: a.cycles_completed,
                     color_rgb: a.spec.color_rgb,
+                    drive_rod_pos: rod_lug(a.trigger_rod),
                 }
             }
             Self::CustomVisualRig(c) => {
