@@ -15,7 +15,7 @@ use lumina_ui::widgets::{
     BadgeVariant, ButtonVariant, CodeEditorState, ControlSize, ResolvedSyntaxPalette, badge,
     button, code_editor, fn_highlighter, segmented_control, select, with_control_size,
 };
-use steric_eda::{PENDULUM_TEMPLATES, PendulumState};
+use steric_eda::{JANUS_TEMPLATES, PENDULUM_TEMPLATES, PendulumState};
 
 use crate::icons;
 
@@ -70,6 +70,101 @@ impl Default for PendulumLiveReadout {
 /// [`ResolvedSyntaxPalette`].
 pub fn install_pendulum_highlighter(editor: &CodeEditorState) {
     editor.set_highlighter(fn_highlighter(highlight_pendulum_line));
+}
+
+/// Installs a Janus structured reversible language syntax highlighter on `editor` using the
+/// active theme's WCAG-AA [`ResolvedSyntaxPalette`].
+pub fn install_janus_highlighter(editor: &CodeEditorState) {
+    editor.set_highlighter(fn_highlighter(highlight_janus_line));
+}
+
+fn is_janus_keyword(word: &str) -> bool {
+    matches!(
+        word.to_ascii_lowercase().as_str(),
+        "procedure"
+            | "init"
+            | "mem"
+            | "if"
+            | "then"
+            | "else"
+            | "fi"
+            | "from"
+            | "do"
+            | "loop"
+            | "until"
+            | "call"
+            | "uncall"
+            | "local"
+            | "delocal"
+            | "rotl"
+            | "rotr"
+            | "skip"
+    )
+}
+
+fn highlight_janus_line(
+    _line_idx: usize,
+    line: &str,
+    palette: &ResolvedSyntaxPalette,
+    out: &mut Vec<StyledSpan>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' || (b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+            out.push(StyledSpan::new(
+                i..bytes.len(),
+                SpanStyle::new().color(palette.comment),
+            ));
+            break;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &line[start..i];
+            if is_janus_keyword(word) {
+                out.push(StyledSpan::new(
+                    start..i,
+                    SpanStyle::new().color(palette.keyword),
+                ));
+            } else if is_pendulum_register(word) || word.eq_ignore_ascii_case("m") {
+                out.push(StyledSpan::new(
+                    start..i,
+                    SpanStyle::new().color(palette.type_name),
+                ));
+            } else if i < bytes.len() && bytes[i] == b'(' {
+                out.push(StyledSpan::new(
+                    start..i,
+                    SpanStyle::new().color(palette.function),
+                ));
+            }
+            continue;
+        }
+        if b.is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push(StyledSpan::new(
+                start..i,
+                SpanStyle::new().color(palette.number),
+            ));
+            continue;
+        }
+        if matches!(
+            b,
+            b'+' | b'-' | b'^' | b'<' | b'>' | b'=' | b'!' | b'[' | b']'
+        ) {
+            out.push(StyledSpan::new(
+                i..i + 1,
+                SpanStyle::new().color(palette.operator),
+            ));
+        }
+        i += 1;
+    }
 }
 
 fn is_pendulum_opcode(word: &str) -> bool {
@@ -195,10 +290,12 @@ pub fn span_to_byte_range(source: &str, line: usize, col: usize, len: usize) -> 
     end.saturating_sub(1)..end
 }
 
-/// State signals and callbacks wired into the **Pendulum ASM** workbench tab.
+/// State signals and callbacks wired into the **Pendulum / Janus** workbench tab.
 pub struct PendulumTabProps<'a> {
     /// Persistent rope-backed editor state.
     pub editor: &'a CodeEditorState,
+    /// Editor source language (`0 = Pendulum ASM`, `1 = Janus`).
+    pub lang_sig: &'a Signal<usize>,
     /// Selected starter program template index.
     pub template_idx: &'a Signal<Option<usize>>,
     /// Dropdown open signal for the starter program selector.
@@ -209,30 +306,44 @@ pub struct PendulumTabProps<'a> {
     pub status: &'a Signal<PendulumAsmStatus>,
     /// Reactive readout strip (built inside a separate `component(...)` so typing never flickers).
     pub readout_view: View,
+    /// Callback invoked when the user toggles between Pendulum ASM (`0`) and Janus (`1`).
+    pub on_select_lang: Box<dyn Fn(usize)>,
     /// Callback invoked when the user picks a starter program template.
     pub on_select_template: Box<dyn Fn(usize)>,
-    /// Callback invoked when the user clicks "Assemble & Load" or presses `⌘Enter`.
+    /// Callback invoked when the user clicks "Assemble/Compile & Load" or presses `⌘Enter`.
     pub on_assemble: Rc<dyn Fn()>,
+    /// Callback invoked to synthesize the program into the Autonomous Stored-Program 8-Phase ROM CPU.
+    pub on_load_autonomous: Rc<dyn Fn()>,
     /// Callback invoked to execute `N` instruction steps in the active direction (`+1` or `-1`).
     pub on_step_cycles: Rc<dyn Fn(usize)>,
     /// Callback invoked to reset the loaded program back to `.init` (`PC=0, BR=0, DIR=+1`).
     pub on_reset_program: Rc<dyn Fn()>,
 }
 
-/// Builds the live **Pendulum ASM** drawer tab with syntax highlighting, starter reversible
-/// programs, inline diagnostics, forward/reverse stepping, and live register telemetry.
+/// Builds the live **Pendulum / Janus** drawer tab with syntax highlighting, starter reversible
+/// programs, inline diagnostics, autonomous ROM synthesis, forward/reverse stepping, and live
+/// register telemetry.
 pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
     let status = props.status.get();
+    let is_janus = props.lang_sig.get() == 1;
 
-    let template_names: Vec<&str> = PENDULUM_TEMPLATES.iter().map(|t| t.name).collect();
+    let template_names: Vec<&str> = if is_janus {
+        JANUS_TEMPLATES.iter().map(|t| t.name).collect()
+    } else {
+        PENDULUM_TEMPLATES.iter().map(|t| t.name).collect()
+    };
     let assemble_shortcut = Shortcut::new(Modifier::Primary, Key::Enter).display();
 
     let status_badge = match &status {
-        PendulumAsmStatus::Idle => badge(format!("Edit ASM · {assemble_shortcut} to assemble"))
-            .variant(BadgeVariant::Default)
-            .build(),
+        PendulumAsmStatus::Idle => badge(if is_janus {
+            format!("Edit Janus · {assemble_shortcut} to compile")
+        } else {
+            format!("Edit ASM · {assemble_shortcut} to assemble")
+        })
+        .variant(BadgeVariant::Default)
+        .build(),
         PendulumAsmStatus::Ready(msg) => badge(msg).variant(BadgeVariant::Success).build(),
         PendulumAsmStatus::Error(msg) => Tooltip::new(msg)
             .trigger(badge(msg).variant(BadgeVariant::Error).build())
@@ -241,30 +352,51 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
 
     let on_assemble_btn = Rc::clone(&props.on_assemble);
     let on_assemble_key = Rc::clone(&props.on_assemble);
+    let on_load_auto_btn = Rc::clone(&props.on_load_autonomous);
     let on_step_1 = Rc::clone(&props.on_step_cycles);
     let on_step_4 = Rc::clone(&props.on_step_cycles);
     let on_reset = Rc::clone(&props.on_reset_program);
 
+    let compile_label = if is_janus {
+        "Compile & Load"
+    } else {
+        "Assemble & Load"
+    };
+    let compile_tooltip = if is_janus {
+        "Compile Janus to Pendulum ASM and load onto the 2-Tier 3D Mirror CPU"
+    } else {
+        "Assemble Pendulum code and load onto the 2-Tier 3D Mirror CPU"
+    };
+
     let controls = with_control_size(ControlSize::Small, || {
         hstack([
-            label("Program")
-                .caption()
-                .secondary()
-                .build()
-                .with_style(|s| s.flex_shrink(0.0)),
+            segmented_control(&["Pendulum ASM", "Janus"], props.lang_sig)
+                .size(ControlSize::Small)
+                .on_change(move |idx| (props.on_select_lang)(idx))
+                .build(),
             select(&template_names, props.template_idx, props.template_open)
                 .on_change(move |idx, _| (props.on_select_template)(idx))
                 .build(),
-            Tooltip::new("Assemble Pendulum code and load onto the 2-Tier 3D Mirror CPU")
+            Tooltip::new(compile_tooltip)
                 .shortcut(assemble_shortcut)
                 .trigger(
-                    button("Assemble & Load")
+                    button(compile_label)
                         .variant(ButtonVariant::Primary)
                         .icon(icons::CODE)
                         .build()
                         .on_click(move || on_assemble_btn()),
                 )
                 .build(),
+            Tooltip::new(
+                "Synthesize into the Autonomous Stored-Program 8-Phase Computer (physical PC/BR/ROM, zero host stepping)",
+            )
+            .trigger(
+                button("Autonomous ROM")
+                    .variant(ButtonVariant::Secondary)
+                    .build()
+                    .on_click(move || on_load_auto_btn()),
+            )
+            .build(),
             segmented_control(&["Forward (+1)", "Reverse (-1)"], props.rev_dir_sig)
                 .size(ControlSize::Small)
                 .build(),
@@ -302,12 +434,16 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
         .fill_width()
     });
 
+    let placeholder_text = if is_janus {
+        "// Write Janus (procedure main() { from r3 == 0 do r0 += r1 ... until r3 == 0 })…"
+    } else {
+        "; Write Pendulum assembly (ADD, SUB, XOR, ROTL, ROTR, SWAP, EXCH, XORL, BNEZ, COMEFROM, NOP)…"
+    };
+
     let editor_view = code_editor(props.editor)
         .key("steric-pendulum-code-editor")
-        .label("Pendulum reversible assembly source editor")
-        .placeholder(
-            "; Write Pendulum assembly (ADD, SUB, XOR, ROTL, ROTR, SWAP, EXCH, XORL, BNEZ, COMEFROM, NOP)…",
-        )
+        .label("Reversible language source editor")
+        .placeholder(placeholder_text)
         .line_numbers(true)
         .highlight_active_line(true)
         .tab_width(4)

@@ -6,16 +6,17 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    DrcSeverity, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules, PebbleSchedule,
-    RevSramOptions, SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
-    assemble_pendulum, audit_ascii_stl_mesh, bennett_compile_netlist,
-    build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist, build_counter_2bit_netlist,
-    build_cuccaro_adder_rev, build_fredkin_rev, build_full_adder_netlist,
-    build_mini_risc_4bit_netlist, build_pendulum_risc4_rev, build_rev_alu4_rev,
-    build_rev_alu16_rev, build_rev_risc16_rev, compute_layout_stats, export_printable_assembly_stl,
-    export_split_plates_stl, lower_and_balance, lower_and_balance_sequential, lower_rev_netlist,
-    parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
-    place_and_route_sequential_with_pdk, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
+    AutonomousComputerOptions, DrcSeverity, JANUS_TEMPLATES, MirrorPnrOptions, PENDULUM_TEMPLATES,
+    Pdk0Rules, Pdk2MemsRules, PebbleSchedule, RevSramOptions, SequentialPdk, StlExportOptions,
+    StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum, audit_ascii_stl_mesh,
+    bennett_compile_netlist, build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist,
+    build_counter_2bit_netlist, build_cuccaro_adder_rev, build_fredkin_rev,
+    build_full_adder_netlist, build_mini_risc_4bit_netlist, build_pendulum_risc4_rev,
+    build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev, compile_janus,
+    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
+    lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib,
+    parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
+    run_full_drc, run_pdk2_mems_drc, run_reversible_drc, synthesize_autonomous_computer,
     synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4, synthesize_streaming_rev_risc16,
 };
@@ -25,6 +26,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let mut yosys_path: Option<PathBuf> = None;
     let mut real_path: Option<PathBuf> = None;
+    let mut janus_path: Option<PathBuf> = None;
     let mut bennett_mode = false;
     let mut builtin_name = String::from("full-adder");
     let mut top_module: Option<String> = None;
@@ -55,6 +57,12 @@ fn main() {
                 i += 1;
                 if let Some(p) = args.get(i) {
                     real_path = Some(PathBuf::from(p));
+                }
+            }
+            "--janus" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    janus_path = Some(PathBuf::from(p));
                 }
             }
             "--bennett" => {
@@ -162,13 +170,13 @@ fn main() {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
-                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16]\n\
+                    "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real | --janus FILE.janus |\n\
+                     \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16|autonomous_computer]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--material-json FILE.json] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
-                     and reversible targets (--real, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, cuccaro*) to 2-Tier 3D Mirror P&R."
+                     and reversible targets (--real, --janus, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, autonomous_computer, cuccaro*) to 2-Tier 3D Mirror P&R."
                 );
                 return;
             }
@@ -249,10 +257,59 @@ fn main() {
             | "streaming-rev-risc4-tmr"
     );
 
-    let (mut spec, drc, seq_summary) = if yosys_path.is_none()
-        && real_path.is_none()
-        && is_streaming_computer_builtin
+    let is_autonomous_builtin = matches!(
+        builtin_name.as_str(),
+        "autonomous_computer" | "autonomous-computer" | "autonomous_janus" | "autonomous-janus"
+    );
+
+    let (mut spec, drc, seq_summary) = if janus_path.is_some()
+        || (yosys_path.is_none() && real_path.is_none() && is_autonomous_builtin)
     {
+        if !period_explicit {
+            period_reduced = 240.0;
+        }
+        let janus_src = if let Some(path) = &janus_path {
+            match fs::read_to_string(path) {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("Failed to read Janus source {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+            }
+        } else {
+            JANUS_TEMPLATES[0].source.to_owned()
+        };
+        let compiled = match compile_janus(&janus_src) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("Janus compile error: {err}");
+                std::process::exit(1);
+            }
+        };
+        let layout = match synthesize_autonomous_computer(
+            &compiled.program,
+            AutonomousComputerOptions::for_material(material, period_reduced),
+        ) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("Autonomous computer synthesis error: {err}");
+                std::process::exit(1);
+            }
+        };
+        let drc = run_reversible_drc(&layout.spec, rules, &layout.audit);
+        let summary = format!(
+            "Autonomous Stored-Program 8-Phase Computer (Janus '{}', {}-word steric ROM, {} pegs, {}-bit PC/BR, {} cycles/pass): {} Tier-0 rods, {} Z-couplers, {} Tier-1 rods",
+            compiled.entry_proc,
+            layout.rom_len,
+            layout.rom_peg_count,
+            layout.pc_bits,
+            layout.cpu_cycles_per_pass,
+            layout.audit.tier0_rod_count,
+            layout.audit.z_coupler_count,
+            layout.audit.tier1_rod_count
+        );
+        (layout.spec, drc, Some(summary))
+    } else if yosys_path.is_none() && real_path.is_none() && is_streaming_computer_builtin {
         if !period_explicit {
             period_reduced = 240.0;
         }

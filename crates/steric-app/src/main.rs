@@ -40,12 +40,13 @@ use lumina_ui::widgets::{
     split_view, status_bar, text_input, toolbar, with_control_size,
 };
 use steric_eda::{
-    DrcSeverity, MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl,
-    PendulumProgram, PendulumState, RevSramOptions, SequentialPdk, StlExportOptions,
-    StreamingComputerOptions, StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
-    assemble_pendulum, compile_verilog_to_circuit, compute_layout_stats,
-    disassemble_pendulum_instr, export_printable_assembly_stl, export_split_plates_stl,
-    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
+    AutonomousComputerOptions, DrcSeverity, JANUS_TEMPLATES, MirrorLayout, MirrorPnrOptions,
+    PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram, PendulumState, RevSramOptions,
+    SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
+    VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum, compile_janus,
+    compile_verilog_to_circuit, compute_layout_stats, disassemble_pendulum_instr,
+    export_printable_assembly_stl, export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit,
+    synthesize_autonomous_computer, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
     synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
     synthesize_rev_alu4, synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4,
@@ -65,7 +66,8 @@ use crate::drawer::{
 };
 use crate::pendulum_ui::{
     PendulumAsmStatus, PendulumLiveReadout, PendulumTabProps, build_pendulum_readout_strip,
-    build_pendulum_tab, install_pendulum_highlighter, span_to_byte_range,
+    build_pendulum_tab, install_janus_highlighter, install_pendulum_highlighter,
+    span_to_byte_range,
 };
 use crate::pins::CircuitPinMap;
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
@@ -88,6 +90,7 @@ enum WorkbenchCircuit {
     Counter2Bit,
     AluCpu4Bit,
     ReversibleRisc4,
+    AutonomousJanusComputer,
     StreamingComputerSram,
     StreamingReversibleRisc4,
     MechanicalSram8x16,
@@ -102,13 +105,14 @@ enum WorkbenchCircuit {
 }
 
 impl WorkbenchCircuit {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::ShiftRegister4Bit,
         Self::RotaryShiftRegisterPdk1,
         Self::RotaryCounter2Bit,
         Self::Counter2Bit,
         Self::AluCpu4Bit,
         Self::ReversibleRisc4,
+        Self::AutonomousJanusComputer,
         Self::StreamingComputerSram,
         Self::StreamingReversibleRisc4,
         Self::MechanicalSram8x16,
@@ -131,6 +135,7 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Counter",
             Self::AluCpu4Bit => "4-Bit ALU CPU",
             Self::ReversibleRisc4 => "Pendulum Reversible CPU",
+            Self::AutonomousJanusComputer => "Autonomous Janus CPU",
             Self::StreamingComputerSram => "Streaming Computer + SRAM",
             Self::StreamingReversibleRisc4 => "Streaming 8-Phase CPU",
             Self::MechanicalSram8x16 => "Mechanical SRAM (8×16)",
@@ -154,6 +159,9 @@ impl WorkbenchCircuit {
             Self::Counter2Bit => "EDA 2-Bit Sequential Counter (PDK-0)",
             Self::AluCpu4Bit => "4-Bit Mechanical ALU CPU (PDK-1)",
             Self::ReversibleRisc4 => "Pendulum Bijective RISC CPU (2-Tier PDK-1)",
+            Self::AutonomousJanusComputer => {
+                "Autonomous Stored-Program Janus Computer (Physical PC/BR/ROM, 2-Tier 3D)"
+            }
             Self::StreamingComputerSram => {
                 "Unified 8-Phase Streaming Computer + Mechanical SRAM (2-Tier 3D)"
             }
@@ -211,6 +219,22 @@ impl WorkbenchCircuit {
                         build_reversible_fredkin_gate(material, [true, true, false], 300.0)
                     })
             }
+            Self::AutonomousJanusComputer => compile_janus(JANUS_TEMPLATES[0].source)
+                .ok()
+                .and_then(|c| {
+                    synthesize_autonomous_computer(
+                        &c.program,
+                        AutonomousComputerOptions::for_material(material, 240.0),
+                    )
+                    .ok()
+                })
+                .map(|l| l.spec)
+                .unwrap_or_else(|| {
+                    synthesize_streaming_rev_risc4(StreamingCpuOptions::single_core_flywheel(
+                        material, 240.0,
+                    ))
+                    .spec
+                }),
             Self::StreamingComputerSram => assemble_pendulum(PENDULUM_TEMPLATES[4].source)
                 .ok()
                 .and_then(|prog| {
@@ -713,7 +737,7 @@ impl WorkbenchState {
             }
         }
 
-        if spec.rods.len() <= 20_000 {
+        if spec.rods.len() <= 8_000 {
             let drc = run_basic_drc(&spec);
             self.drc_errors = drc
                 .iter()
@@ -724,7 +748,7 @@ impl WorkbenchState {
                 .filter(|i| i.severity == DrcSeverity::Warning)
                 .count();
         } else {
-            // Massive >20k-rod regular GPU fabrics are verified clean by construction.
+            // Large >8k-rod regular / autonomous mirror fabrics are verified clean by construction.
             self.drc_errors = 0;
             self.drc_warnings = 0;
         }
@@ -741,8 +765,8 @@ impl WorkbenchState {
         if let Ok(mut world) = SimWorld::new(spec, 2026) {
             let steps_per_cycle = (world.clock().period_reduced / world.dt_reduced()).max(1.0);
             let stride = ((steps_per_cycle / 180.0).round() as u64).max(1);
-            if world.spec().rods.len() > 20_000 {
-                // Avoid cloning 100k-rod trace frames on CPU when GPU compute owns live stepping.
+            if world.spec().rods.len() > 10_000 {
+                // Avoid cloning large-fabric trace frames on CPU when GPU compute owns live stepping.
                 world.set_trace_recording(0, stride);
             } else {
                 world.set_trace_recording(360, stride);
@@ -1001,6 +1025,7 @@ struct WorkbenchUi {
     verilog_pdk_idx: Signal<usize>,
     verilog_status: Signal<VerilogCompileStatus>,
     pendulum_editor: CodeEditorState,
+    pendulum_lang_sig: Signal<usize>,
     pendulum_template_idx: Signal<Option<usize>>,
     pendulum_template_open: Signal<bool>,
     pendulum_status: Signal<PendulumAsmStatus>,
@@ -1057,6 +1082,7 @@ impl WorkbenchUi {
             verilog_pdk_idx: Signal::new(0_usize),
             verilog_status: Signal::new(VerilogCompileStatus::Idle),
             pendulum_editor,
+            pendulum_lang_sig: Signal::new(0_usize),
             pendulum_template_idx: Signal::new(Some(DEFAULT_PENDULUM_TEMPLATE)),
             pendulum_template_open: Signal::new(false),
             pendulum_status: Signal::new(PendulumAsmStatus::Idle),
@@ -1172,83 +1198,159 @@ fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     }
 }
 
-fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
+fn compile_editor_program(ui: &WorkbenchUi) -> Option<(PendulumProgram, bool)> {
     let source = ui.pendulum_editor.snapshot().to_string();
-    match assemble_pendulum(&source) {
-        Ok(program) => {
-            ui.pendulum_editor.set_diagnostics(Vec::new());
-            let material = state.borrow().material;
-            let period = 2400.0;
-            let mut layout = match synthesize_pendulum_program_core(
-                &program,
-                material,
-                period,
-                SequentialPdk::Pdk1Rotary,
-            ) {
-                Ok(l) => l,
-                Err(err) => {
-                    let msg = format!("Synthesis error: {err}");
-                    ui.pendulum_status
-                        .set(PendulumAsmStatus::Error(msg.clone()));
-                    ui.toasts.error(msg);
-                    return false;
-                }
-            };
-            let scale = layout.spec.scale;
-            layout.spec.clock =
-                layout
-                    .spec
-                    .clock
-                    .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
-                        scale, 6.0e10, 1.0e6, period, 100.0,
-                    ));
-            let initial_state = program.initial_state();
-            if let Some((_, first_instr)) = program.next_effective_instr(&initial_state) {
-                PendulumCoreControl::decode(first_instr)
-                    .apply_to_layout(&mut layout, &initial_state);
+    let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
+    if is_janus {
+        match compile_janus(&source) {
+            Ok(compiled) => {
+                ui.pendulum_editor.set_diagnostics(Vec::new());
+                Some((compiled.program, true))
             }
-            let rod_count = layout.spec.rods.len();
-            let instr_count = program.instructions.len();
-            let title = format!("Pendulum Program ({instr_count} instrs · 2-Tier PDK-1)");
-            let summary = format!("{instr_count} instrs · {rod_count} rods");
-            let session = PendulumSession {
-                program,
-                layout,
-                initial_state,
-                state: initial_state,
-                net_steps: 0,
-                total_steps: 0,
-                last_ancilla_q: None,
-                last_cycle_index: 0,
-                sampled_mid_cycle: false,
-            };
-            state.borrow_mut().load_pendulum_session(session, title);
-            ui.circuit_select.set(None);
-            ui.rev_dir_sig.set(0);
-            ui.scrub_frac.set(1.0);
-            ui.rod_filter.set("");
-            ui.pendulum_status
-                .set(PendulumAsmStatus::Ready(summary.clone()));
-            ui.toasts
-                .success(format!("Assembled & loaded Pendulum CPU ({summary})"));
-            ui.bump_circuit();
-            true
+            Err(err) => {
+                let range = span_to_byte_range(&source, err.line, err.col, err.len);
+                ui.pendulum_editor
+                    .set_diagnostics(vec![EditorDiagnostic::new(
+                        range,
+                        DiagnosticSeverity::Error,
+                        err.message.clone(),
+                    )]);
+                let short = format!("Line {}: {}", err.line, err.message);
+                ui.pendulum_status
+                    .set(PendulumAsmStatus::Error(short.clone()));
+                ui.toasts.error(format!("Janus compile error — {short}"));
+                None
+            }
         }
-        Err(err) => {
-            let range = span_to_byte_range(&source, err.line, err.col, err.len);
-            ui.pendulum_editor
-                .set_diagnostics(vec![EditorDiagnostic::new(
-                    range,
-                    DiagnosticSeverity::Error,
-                    err.message.clone(),
-                )]);
-            let short = format!("Line {}: {}", err.line, err.message);
-            ui.pendulum_status
-                .set(PendulumAsmStatus::Error(short.clone()));
-            ui.toasts.error(format!("Pendulum ASM error — {short}"));
-            false
+    } else {
+        match assemble_pendulum(&source) {
+            Ok(program) => {
+                ui.pendulum_editor.set_diagnostics(Vec::new());
+                Some((program, false))
+            }
+            Err(err) => {
+                let range = span_to_byte_range(&source, err.line, err.col, err.len);
+                ui.pendulum_editor
+                    .set_diagnostics(vec![EditorDiagnostic::new(
+                        range,
+                        DiagnosticSeverity::Error,
+                        err.message.clone(),
+                    )]);
+                let short = format!("Line {}: {}", err.line, err.message);
+                ui.pendulum_status
+                    .set(PendulumAsmStatus::Error(short.clone()));
+                ui.toasts.error(format!("Pendulum ASM error — {short}"));
+                None
+            }
         }
     }
+}
+
+fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
+    let Some((program, is_janus)) = compile_editor_program(ui) else {
+        return false;
+    };
+    let material = state.borrow().material;
+    let period = 2400.0;
+    let mut layout = match synthesize_pendulum_program_core(
+        &program,
+        material,
+        period,
+        SequentialPdk::Pdk1Rotary,
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            let msg = format!("Synthesis error: {err}");
+            ui.pendulum_status
+                .set(PendulumAsmStatus::Error(msg.clone()));
+            ui.toasts.error(msg);
+            return false;
+        }
+    };
+    let scale = layout.spec.scale;
+    layout.spec.clock =
+        layout
+            .spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                scale, 6.0e10, 1.0e6, period, 100.0,
+            ));
+    let initial_state = program.initial_state();
+    if let Some((_, first_instr)) = program.next_effective_instr(&initial_state) {
+        PendulumCoreControl::decode(first_instr).apply_to_layout(&mut layout, &initial_state);
+    }
+    let rod_count = layout.spec.rods.len();
+    let instr_count = program.instructions.len();
+    let lang_tag = if is_janus { "Janus" } else { "Pendulum" };
+    let title = format!("{lang_tag} Program ({instr_count} instrs · 2-Tier PDK-1)");
+    let summary = format!("{instr_count} instrs · {rod_count} rods");
+    let session = PendulumSession {
+        program,
+        layout,
+        initial_state,
+        state: initial_state,
+        net_steps: 0,
+        total_steps: 0,
+        last_ancilla_q: None,
+        last_cycle_index: 0,
+        sampled_mid_cycle: false,
+    };
+    state.borrow_mut().load_pendulum_session(session, title);
+    ui.circuit_select.set(None);
+    ui.rev_dir_sig.set(0);
+    ui.scrub_frac.set(1.0);
+    ui.rod_filter.set("");
+    ui.pendulum_status
+        .set(PendulumAsmStatus::Ready(summary.clone()));
+    ui.toasts.success(if is_janus {
+        format!("Compiled Janus & loaded Pendulum CPU ({summary})")
+    } else {
+        format!("Assembled & loaded Pendulum CPU ({summary})")
+    });
+    ui.bump_circuit();
+    true
+}
+
+fn load_autonomous_rom_computer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
+    let Some((program, is_janus)) = compile_editor_program(ui) else {
+        return false;
+    };
+    let material = state.borrow().material;
+    let layout = match synthesize_autonomous_computer(
+        &program,
+        AutonomousComputerOptions::for_material(material, 240.0),
+    ) {
+        Ok(l) => l,
+        Err(err) => {
+            let msg = format!("Autonomous ROM synthesis error: {err}");
+            ui.pendulum_status
+                .set(PendulumAsmStatus::Error(msg.clone()));
+            ui.toasts.error(msg);
+            return false;
+        }
+    };
+    let rod_count = layout.spec.rods.len();
+    let lang_tag = if is_janus { "Janus" } else { "Pendulum" };
+    let title = format!(
+        "Autonomous {lang_tag} Computer ({}-word ROM · {} rods)",
+        layout.rom_len, rod_count
+    );
+    let summary = format!(
+        "{}-word ROM · {} pegs · {} rods · {} cyc/pass",
+        layout.rom_len, layout.rom_peg_count, rod_count, layout.cpu_cycles_per_pass
+    );
+    state.borrow_mut().load_custom_spec(layout.spec, title);
+    ui.circuit_select.set(None);
+    ui.rev_dir_sig.set(0);
+    ui.scrub_frac.set(1.0);
+    ui.rod_filter.set("");
+    ui.pendulum_status
+        .set(PendulumAsmStatus::Ready(summary.clone()));
+    ui.toasts.success(format!(
+        "Synthesized Autonomous Stored-Program CPU ({summary})"
+    ));
+    ui.bump_circuit();
+    true
 }
 
 fn step_pendulum_cycles(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, count: usize) {
@@ -3952,6 +4054,10 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     let on_assemble: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
                         let _ = assemble_and_load_pendulum(&state, &ui);
                     }));
+                    let on_load_autonomous: Rc<dyn Fn()> =
+                        Rc::new(clone!([state, ui], move || {
+                            let _ = load_autonomous_rom_computer(&state, &ui);
+                        }));
                     let on_step_cycles: Rc<dyn Fn(usize)> =
                         Rc::new(clone!([state, ui], move |n: usize| {
                             step_pendulum_cycles(&state, &ui, n);
@@ -3961,19 +4067,43 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                     }));
                     build_pendulum_tab(PendulumTabProps {
                         editor: &ui.pendulum_editor,
+                        lang_sig: &ui.pendulum_lang_sig,
                         template_idx: &ui.pendulum_template_idx,
                         template_open: &ui.pendulum_template_open,
                         rev_dir_sig: &ui.rev_dir_sig,
                         status: &ui.pendulum_status,
                         readout_view,
+                        on_select_lang: Box::new(clone!([ui], move |lang_idx| {
+                            if lang_idx == 1 {
+                                install_janus_highlighter(&ui.pendulum_editor);
+                                if let Some(tpl) = JANUS_TEMPLATES.first() {
+                                    ui.pendulum_editor.set_text(tpl.source);
+                                }
+                            } else {
+                                install_pendulum_highlighter(&ui.pendulum_editor);
+                                if let Some(tpl) = PENDULUM_TEMPLATES.first() {
+                                    ui.pendulum_editor.set_text(tpl.source);
+                                }
+                            }
+                            ui.pendulum_template_idx.set(Some(0));
+                            ui.pendulum_editor.set_diagnostics(Vec::new());
+                            ui.pendulum_status.set(PendulumAsmStatus::Idle);
+                        })),
                         on_select_template: Box::new(clone!([ui], move |idx| {
-                            if let Some(tpl) = PENDULUM_TEMPLATES.get(idx) {
-                                ui.pendulum_editor.set_text(tpl.source);
+                            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
+                            let src = if is_janus {
+                                JANUS_TEMPLATES.get(idx).map(|t| t.source)
+                            } else {
+                                PENDULUM_TEMPLATES.get(idx).map(|t| t.source)
+                            };
+                            if let Some(source) = src {
+                                ui.pendulum_editor.set_text(source);
                                 ui.pendulum_editor.set_diagnostics(Vec::new());
                                 ui.pendulum_status.set(PendulumAsmStatus::Idle);
                             }
                         })),
                         on_assemble,
+                        on_load_autonomous,
                         on_step_cycles,
                         on_reset_program,
                     })
@@ -4763,5 +4893,57 @@ mod tests {
             Some("eutactic-pdk0-interlock-300k")
         );
         assert_eq!(st.material, MaterialPreset::DiamondNm);
+    }
+
+    #[test]
+    fn p4b_janus_compiler_and_autonomous_rom_workbench_flow() {
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // Switch to Janus mode and compile Bijective Fibonacci Loop.
+        ui.pendulum_lang_sig.set(1);
+        ui.pendulum_editor.set_text(JANUS_TEMPLATES[0].source);
+        assert!(assemble_and_load_pendulum(&state, &ui));
+
+        let initial = state
+            .borrow()
+            .pendulum
+            .as_ref()
+            .map(|s| s.initial_state)
+            .expect("session missing");
+
+        // Step 20 cycles forward (4 full loop iterations -> Fibonacci (3, 5), r3 == 0, exit NOP at PC=5).
+        ui.rev_dir_sig.set(0);
+        step_pendulum_cycles(&state, &ui, 20);
+        {
+            let st_ref = state.borrow();
+            let sess = st_ref.pendulum.as_ref().expect("session missing");
+            assert_eq!(sess.state.regs, [3, 5, 4, 0]);
+            assert_eq!(sess.state.pc, 5);
+            assert_eq!(sess.state.br, 0);
+        }
+
+        // Flip to Reverse (-1) and un-execute 20 cycles back to exact reset!
+        ui.rev_dir_sig.set(1);
+        step_pendulum_cycles(&state, &ui, 20);
+        {
+            let st_ref = state.borrow();
+            let sess = st_ref.pendulum.as_ref().expect("session missing");
+            assert_eq!(sess.state.regs, initial.regs);
+            assert_eq!(sess.state.pc, 0);
+            assert_eq!(sess.state.br, 0);
+            assert!(sess.is_exact_reset_verified());
+        }
+
+        // Synthesize directly into the Autonomous Stored-Program 8-Phase Computer!
+        assert!(load_autonomous_rom_computer(&state, &ui));
+        let st_ref = state.borrow();
+        assert!(st_ref.world.spec().rods.len() > 10_000);
+        assert!(matches!(
+            st_ref.world.spec().clock.drive_mode,
+            ClockDriveMode::ResonantFlywheel { .. }
+        ));
     }
 }

@@ -198,6 +198,55 @@ impl PendulumProgram {
             Some((prev_pc, self.instructions[prev_pc].inverse()))
         }
     }
+
+    /// Pads this program with trailing `NOP` instructions up to `rom_len` (typically a power of
+    /// two in `{4, 8, 16}` for autonomous on-fabric `pc_bits`-bit modular `PC` wrap-around) and
+    /// remaps all `BNEZ` / `COMEFROM` modular branch offsets so every branch lands on the exact
+    /// same instruction index modulo `rom_len` in both forward and reverse execution.
+    #[must_use]
+    pub fn pad_to_rom_len(&self, rom_len: usize) -> Self {
+        let orig_len = self.instructions.len().max(1);
+        let target_len = rom_len.max(orig_len).min(MAX_PENDULUM_PROGRAM_LEN);
+        let orig_i = orig_len as i32;
+        let targ_i = target_len as i32;
+
+        let mut instructions = Vec::with_capacity(target_len);
+        for (idx, &instr) in self.instructions.iter().enumerate() {
+            let here = idx as i32;
+            let mapped = match instr {
+                PendulumInstr::Bnez { rs, offset } => {
+                    let target_pc = (here + i32::from(offset)).rem_euclid(orig_i);
+                    let new_off = (target_pc - here).rem_euclid(targ_i) as u8;
+                    PendulumInstr::Bnez {
+                        rs,
+                        offset: new_off & 0xF,
+                    }
+                }
+                PendulumInstr::ComeFrom { rs, offset } => {
+                    let source_pc = (here - i32::from(offset)).rem_euclid(orig_i);
+                    let new_off = (here - source_pc).rem_euclid(targ_i) as u8;
+                    PendulumInstr::ComeFrom {
+                        rs,
+                        offset: new_off & 0xF,
+                    }
+                }
+                other => other,
+            };
+            instructions.push(mapped);
+        }
+        let mut source_lines = self.source_lines.clone();
+        while instructions.len() < target_len {
+            instructions.push(PendulumInstr::Nop);
+            source_lines.push(0);
+        }
+        Self {
+            instructions,
+            source_lines,
+            initial_regs: self.initial_regs,
+            initial_mem: self.initial_mem,
+            labels: self.labels.clone(),
+        }
+    }
 }
 
 /// Formats a [`PendulumInstr`] into canonical uppercase Pendulum assembly syntax.

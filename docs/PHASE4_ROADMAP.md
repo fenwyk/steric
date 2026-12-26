@@ -1,6 +1,6 @@
 # `steric` — Phase 4 Roadmap (Autonomous Mechanical Computing, Atomistic Co-Design & Foundry Tapeout)
 
-> **Status:** Active — **P4-A Complete**, ready for **P4-B** (Follow-on to M1–M11, Reversible Milestones R1–R5, Phase 2 P1–P4, and Phase 3 P3-A–P3-D)
+> **Status:** Active — **P4-A & P4-B Complete**, ready for **P4-C** (Follow-on to M1–M11, Reversible Milestones R1–R5, Phase 2 P1–P4, and Phase 3 P3-A–P3-D)
 
 ---
 
@@ -31,11 +31,21 @@ P4-A (Closed-Loop eutactic <-> steric Material Ingestion & Anharmonic Steric Con
 
 ---
 
-## P4-B — Autonomous Stored-Program 8-Phase Computer & Structured Reversible Language (`Janus` → Pendulum)
+## P4-B — Autonomous Stored-Program 8-Phase Computer & Structured Reversible Language (`Janus` → Pendulum) ✅ Complete
 
-- Synthesize physical on-fabric reversible `PC`, `BR`, `DIR` registers, physical `BNEZ`/`COMEFROM` zero-comparator, and steric-interlock Instruction ROM inside `streaming_computer.rs` so programs loop and reverse autonomously off a single `Q = 1e6` resonant flywheel with zero host stepping.
-- Add a pure-Rust **Janus** structured reversible language compiler targeting Pendulum ASM (`procedure`, `local`/`delocal`, `if/then/else/fi`, `from/do/loop/until`, `+=`, `-=`, `^=`, `<=>`, `call`/`uncall`) plus workbench editor integration.
-- **Verification Gate (P4-B):** Compiled Janus algorithm runs forward $N$ cycles and reverses $N$ cycles autonomously on the stored-program 8-phase fabric back to exact initial `PC`, `BR`, registers, and `rev_sram` with `0` DRC errors/warnings and `< 0.50 kT/op`.
+**Shipped Results:**
+- **Pure-Rust Janus Structured Reversible Language Compiler (`crates/steric-eda/src/janus.rs`):**
+  - Added recursive-descent lexer/parser, bijectivity static validator with exact 1-based `(line, col, len)` spans, scoped `local`/`delocal` zero-ancilla verifier, compile-time acyclic inliner, exact syntactic program inverter (`uncall`), and 1-to-1 symbolic lowering to `PendulumProgram` + `PendulumProgram::pad_to_rom_len` modular branch-offset remapping (`rom_len ∈ {4, 8, 16}`).
+  - Supports `init`, `mem` (keyed or `[v0, v1, v2, v3]`), `procedure`, `call`/`uncall`, `local`/`delocal`, reversible updates (`+=`, `-=`, `^=`, `<=>`, `^= m[r]`, `<=> m[r]`, `rotl`, `rotr`, `skip`), and zero-history reversible control flow (`if rC == 0 then ... fi rC == 0`, `from rC == 0 do ... until rC == 0`) lowering directly to paired `BNEZ`/`COMEFROM`, plus 4 starter `JANUS_TEMPLATES` (`Bijective Fibonacci Loop`, `SRAM Array Loop Accumulator`, `Bennett Compute / Uncall Proof`, `Conditional Swap (if / fi)`).
+- **Autonomous Stored-Program 8-Phase Reversible Computer (`crates/steric-eda/src/autonomous_computer.rs`):**
+  - Synthesizes a completely self-driving 2-Tier 3D Mirror 8-phase computer onto one unified `CircuitSpec` under one shared `Q = 1e6` `ResonantFlywheel` with **zero host control stepping during execution**: circulating `R0..R3`, `cin`, `M0..M3` (1-pass conservative Fredkin 4-to-1 binary word-routed mechanical SRAM bank), `PC` (`2..=4` bits), `BR` (`2..=4` bits), and `ACTIVE` thread-valid token, plus a single physical `DIR` direction lever.
+  - Implements exact forward/reverse symmetry in 5 zero-garbage blocks: Block 1 Reverse Pre-Step (`DIR == 1`: `PC <- (PC - step(BR)) mod rom_len`), Block 2 MSB-first binary `Split` one-hot `PC` decode + mask-programmed bijective CNOT steric ROM + `DIR` opcode modulation (`ADD <-> SUB`, `ROTL <-> ROTR`), Block 3 pipelined Beneš routers + zero-history `BNEZ`/`COMEFROM` non-zero comparator + parallel 7-stage Cuccaro/`XOR`/`SWAP`/`EXCH`/`XORL` datapath, Block 4 Mirror ROM Uncompute (`Unsplit` + zero-clamps), and Block 5 Forward Post-Step (`DIR == 0`: `PC <- (PC + step(BR)) mod rom_len`).
+  - Added live GPU `ConstantTarget` update (`GpuSimWorld::set_constant_input`) and `1024`-step command-buffer batching in `steric-sim::gpu` (`312.6 M segment-steps/s` on Apple Metal), `--janus FILE.janus` & `--builtin autonomous_computer` in `steric-eda`, and the **Autonomous Janus CPU** preset + **Pendulum ASM | Janus** switcher, syntax highlighter, and **Autonomous ROM** synthesis button in `steric-app`.
+- **Verified P4-B Gates:**
+  - `p4b_gate_autonomous_computer_drc_clean_zero_errors_zero_warnings`: **`0` DRC errors and `0` DRC warnings** across all 4 compiled Janus templates (`19,177` to `25,710` rods, `max_fanout <= 6`, balanced Tier-0 / Z-coupler / Tier-1 mirror stacks).
+  - `verify_interlock_graph_bijective_forward_and_reverse_all_janus_templates`: **128/128** autonomous passes (16 forward + `DIR` flip + 16 reverse per template) match `PendulumState::step_arch` bit-for-bit across all 4 Janus templates with zero non-complementary dual-rail pairs and zero ancilla leaks.
+  - `p4b_gate_autonomous_adiabatic_sub_landauer_energy_audit_gpu`: **`0.2896 kT/op`** (`< 0.50 kT/op`, `42%` below Landauer `kT ln 2`) and **`100.00%` flywheel energy recycling** at `T = 2400 T0` (`41.7 MHz`) on the 19,177-rod Janus Fibonacci computer (`rel_residual = 3.3e-3` over `1.5M` `f32` GPU steps).
+  - `p4b_gate_janus_autonomous_loop_and_sram_runs_forward_and_reverses_on_dir_flip_gpu`: compiled Janus loop + SRAM program (`17,865` rods, `22` cycles/pass) runs 3 autonomous forward passes (`COMEFROM`, `ADD`, `BNEZ` backward jump `PC: 2 -> 0`, `BR = 2`) on live 300 K Metal GPU with zero host control updates, flips **only** the physical `DIR` lever during `u = 0.00..0.09`, and reverses 3 autonomous passes back to exact initial `(PC=0, BR=0, R0..R3=[0,1,8,0], M0..M3=[3,5,2,4], cin=false, active=true)` (`89.26%` flywheel recycling at fast 714 MHz clock).
 
 ---
 

@@ -1,8 +1,10 @@
 //! `steric-eda`: Yosys JSON ingestion, phase-balanced steric synthesis, 3D Place & Route,
 //! swept-AABB mechanical DRC, and watertight STL export.
 
+pub mod autonomous_computer;
 pub mod drc;
 pub mod export;
+pub mod janus;
 pub mod memory;
 pub mod mirror_pnr;
 pub mod netlist;
@@ -16,6 +18,12 @@ pub mod streaming_computer;
 pub mod streaming_cpu;
 pub mod verilog;
 
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+pub use autonomous_computer::run_autonomous_computer_forward_and_reverse_gpu;
+pub use autonomous_computer::{
+    AutonomousComputerLayout, AutonomousComputerOptions, AutonomousRunReport,
+    run_autonomous_computer_forward_and_reverse, synthesize_autonomous_computer,
+};
 pub use drc::{
     DrcIssue, DrcSeverity, DualRailBalanceReport, LayoutStats, audit_dual_rail_balance,
     compute_layout_stats, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
@@ -24,6 +32,7 @@ pub use export::{
     StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh, export_ascii_stl,
     export_clearance_coupon_stl, export_printable_assembly_stl, export_split_plates_stl,
 };
+pub use janus::{CompiledJanus, JANUS_TEMPLATES, JanusError, JanusTemplate, compile_janus};
 pub use memory::{
     RevAlu16Op, RevSramLayout, RevSramOptions, RevSramPortLayout, build_rev_alu16_rev,
     build_rev_risc16_rev, eval_rev_risc16_step, synthesize_rev_risc16,

@@ -324,6 +324,8 @@ pub struct GpuSimWorld {
 
     #[cfg(not(target_arch = "wasm32"))]
     seg_state_buf: wgpu::Buffer,
+    drives_buf: wgpu::Buffer,
+    rod_const_drive_indices: Vec<Vec<usize>>,
     world_state_buf: wgpu::Buffer,
     rod_render_buf: wgpu::Buffer,
 
@@ -523,6 +525,7 @@ impl GpuSimWorld {
             seg_params_vec[i].drive_count = drv_counts[i] as u32;
         }
         let mut seg_drives_vec = vec![GpuSegDrive::default(); drv_offsets[total_segs].max(1)];
+        let mut rod_const_drive_indices: Vec<Vec<usize>> = vec![Vec::new(); rod_count];
         let mut drv_cursor = drv_offsets[..total_segs].to_vec();
         for d in &spec.drives {
             let seg = seg_start_per_rod[d.rod] + d.segment;
@@ -537,7 +540,10 @@ impl GpuSimWorld {
                 DriveKind::Bidirectional => 0,
                 DriveKind::PushForward => 1,
                 DriveKind::ResetBackward => 2,
-                DriveKind::ConstantTarget => 3,
+                DriveKind::ConstantTarget => {
+                    rod_const_drive_indices[d.rod].push(pos);
+                    3
+                }
             };
             let flags = ((d.phase as u32) & 0xffff) | (ch_bits << 16) | (kind_bits << 20);
             seg_drives_vec[pos] = GpuSegDrive {
@@ -960,6 +966,8 @@ impl GpuSimWorld {
             bind_group,
             #[cfg(not(target_arch = "wasm32"))]
             seg_state_buf,
+            drives_buf,
+            rod_const_drive_indices,
             world_state_buf,
             rod_render_buf,
             async_slots,
@@ -1046,10 +1054,26 @@ impl GpuSimWorld {
         &self.rod_render_buf
     }
 
+    /// Updates all `ConstantTarget` clock drives attached to `rod_id` directly in GPU storage
+    /// memory (e.g. flipping the physical `DIR` lever live on GPU without rebuilding buffers).
+    pub fn set_constant_input(&mut self, rod_id: usize, target: f64) {
+        let Some(indices) = self.rod_const_drive_indices.get(rod_id) else {
+            return;
+        };
+        let goal_f32 = target as f32;
+        let stride = std::mem::size_of::<GpuSegDrive>() as u64;
+        for &pos in indices {
+            let offset = (pos as u64) * stride + 4;
+            self.queue
+                .write_buffer(&self.drives_buf, offset, bytemuck::bytes_of(&goal_f32));
+        }
+    }
+
     /// Advances the GPU simulation by `steps` autonomous BAOAB integration steps.
     pub fn step_n(&mut self, mut steps: u32) {
+        let mut submits = 0u32;
         while steps > 0 {
-            let chunk = steps.min(128);
+            let chunk = steps.min(1024);
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1057,6 +1081,10 @@ impl GpuSimWorld {
                 });
             self.encode_batch(&mut encoder, chunk);
             self.queue.submit(Some(encoder.finish()));
+            submits += 1;
+            if submits.is_multiple_of(8) {
+                let _ = self.device.poll(wgpu::PollType::Poll);
+            }
             steps -= chunk;
         }
     }

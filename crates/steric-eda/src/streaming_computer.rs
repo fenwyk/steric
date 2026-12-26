@@ -270,11 +270,11 @@ impl MirrorGridBuilder {
         });
     }
 
-    fn pair_init_bit(&self, pair: (usize, usize)) -> bool {
+    pub(crate) fn pair_init_bit(&self, pair: (usize, usize)) -> bool {
         self.rods[pair.0].initial_q > 0.5
     }
 
-    fn pair_is_active_init(&self, pair: (usize, usize)) -> bool {
+    pub(crate) fn pair_is_active_init(&self, pair: (usize, usize)) -> bool {
         self.rods[pair.0].initial_q > 0.5 || self.rods[pair.1].initial_q > 0.5
     }
 
