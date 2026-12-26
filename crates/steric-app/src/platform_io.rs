@@ -107,7 +107,55 @@ pub fn open_json_file(on_result: impl FnOnce(Result<(String, String), String>) +
     input.click();
 }
 
-/// Saves a text document (`.stl`, `.csv`, `.json`) to disk on desktop or triggers a browser Blob
+/// Saves a binary file (e.g. `.gds`) to disk on desktop or triggers a browser Blob download on
+/// `wasm32`. Returns `Ok(Some(saved_label))` on save, `Ok(None)` if cancelled.
+///
+/// # Errors
+/// Returns an error string if writing or creating the browser download fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_binary_file(
+    title: &str,
+    default_name: &str,
+    filter_label: &str,
+    ext: &str,
+    _mime: &str,
+    bytes: &[u8],
+) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title(title)
+        .set_file_name(default_name)
+        .add_filter(filter_label, &[ext])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(default_name)
+        .to_owned();
+    Ok(Some(name))
+}
+
+/// Triggers a browser Blob download of raw binary `bytes` with filename `default_name`.
+///
+/// # Errors
+/// Returns an error string if browser DOM/Blob APIs fail.
+#[cfg(target_arch = "wasm32")]
+pub fn save_binary_file(
+    _title: &str,
+    default_name: &str,
+    _filter_label: &str,
+    _ext: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<Option<String>, String> {
+    trigger_browser_download(default_name, mime, bytes)?;
+    Ok(Some(default_name.to_owned()))
+}
+
+/// Saves a text document (`.stl`, `.csv`, `.json`, `.svg`) to disk on desktop or triggers a browser Blob
 /// download on `wasm32`. Returns `Ok(Some(saved_label))` on save, `Ok(None)` if cancelled.
 ///
 /// # Errors

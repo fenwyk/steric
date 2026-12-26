@@ -4,6 +4,7 @@
 pub mod autonomous_computer;
 pub mod drc;
 pub mod export;
+pub mod gdsii;
 pub mod janus;
 pub mod memory;
 pub mod mirror_pnr;
@@ -29,8 +30,15 @@ pub use drc::{
     compute_layout_stats, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
 };
 pub use export::{
-    StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh, export_ascii_stl,
-    export_clearance_coupon_stl, export_printable_assembly_stl, export_split_plates_stl,
+    SplitPlateSummary, StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh,
+    compute_split_plate_bom, export_ascii_stl, export_clearance_coupon_stl,
+    export_printable_assembly_stl, export_split_plates_stl,
+};
+pub use gdsii::{
+    DATATYPE_DEFAULT, GDSII_DB_UNIT_M, GDSII_USER_UNIT_IN_DB, GDSII_VERSION_6, GdsiiAudit,
+    GdsiiError, GdsiiExportOptions, GdsiiLayerStats, LAYER_BOND_PADS, LAYER_COMB_DRIVES,
+    LAYER_DEVICE_SI, LAYER_FLEXURES, LAYER_RELEASE_VIAS, PDK2_ALL_LAYERS, decode_gds_real8,
+    encode_gds_real8, export_pdk2_gdsii, export_pdk2_svg_masks, parse_and_validate_gdsii,
 };
 pub use janus::{CompiledJanus, JANUS_TEMPLATES, JanusError, JanusTemplate, compile_janus};
 pub use memory::{

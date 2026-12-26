@@ -6,15 +6,16 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    AutonomousComputerOptions, DrcSeverity, JANUS_TEMPLATES, MirrorPnrOptions, PENDULUM_TEMPLATES,
-    Pdk0Rules, Pdk2MemsRules, PebbleSchedule, RevSramOptions, SequentialPdk, StlExportOptions,
-    StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum, audit_ascii_stl_mesh,
-    bennett_compile_netlist, build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist,
-    build_counter_2bit_netlist, build_cuccaro_adder_rev, build_fredkin_rev,
-    build_full_adder_netlist, build_mini_risc_4bit_netlist, build_pendulum_risc4_rev,
-    build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev, compile_janus,
-    compute_layout_stats, export_printable_assembly_stl, export_split_plates_stl,
-    lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_real_revlib,
+    AutonomousComputerOptions, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES, MirrorPnrOptions,
+    PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules, PebbleSchedule, RevSramOptions, SequentialPdk,
+    StlExportOptions, StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum,
+    audit_ascii_stl_mesh, bennett_compile_netlist, build_accumulator_4bit_netlist,
+    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
+    build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
+    build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
+    compile_janus, compute_layout_stats, export_pdk2_gdsii, export_pdk2_svg_masks,
+    export_printable_assembly_stl, export_split_plates_stl, lower_and_balance,
+    lower_and_balance_sequential, lower_rev_netlist, parse_and_validate_gdsii, parse_real_revlib,
     parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
     run_full_drc, run_pdk2_mems_drc, run_reversible_drc, synthesize_autonomous_computer,
     synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
@@ -38,6 +39,8 @@ fn main() {
     let mut out_stl: Option<PathBuf> = None;
     let mut out_plates_dir: Option<PathBuf> = None;
     let mut out_json: Option<PathBuf> = None;
+    let mut out_gds: Option<PathBuf> = None;
+    let mut out_svg: Option<PathBuf> = None;
     let mut stl_scale_mm: Option<f32> = None;
     let mut stl_clearance_mm = 0.25_f32;
     let mut stl_chamfer_mm = 0.30_f32;
@@ -168,12 +171,24 @@ fn main() {
                     out_json = Some(PathBuf::from(p));
                 }
             }
+            "--export-gds" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_gds = Some(PathBuf::from(p));
+                }
+            }
+            "--export-svg" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_svg = Some(PathBuf::from(p));
+                }
+            }
             "--help" | "-h" => {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real | --janus FILE.janus |\n\
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16|autonomous_computer]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--material-json FILE.json] [--period REDUCED_T]\n\
-                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
+                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR] [--export-gds OUT.gds] [--export-svg OUT.svg]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
                      and reversible targets (--real, --janus, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, autonomous_computer, cuccaro*) to 2-Tier 3D Mirror P&R."
@@ -794,6 +809,52 @@ fn main() {
                 }
             );
         }
+    }
+
+    if let Some(path) = out_gds {
+        let gds_opts = GdsiiExportOptions::for_spec(&spec);
+        let gds_bytes = export_pdk2_gdsii(&spec, gds_opts.clone());
+        match parse_and_validate_gdsii(&gds_bytes, gds_opts.rules) {
+            Ok(audit) => {
+                if let Err(err) = fs::write(&path, &gds_bytes) {
+                    eprintln!("Failed to write {}: {err}", path.display());
+                    std::process::exit(1);
+                }
+                println!(
+                    "Wrote PDK-2 binary GDSII v6.0: {} ({} bytes, {} polygons, {} layers, {:.2} x {:.2} um, min feature {:.3} um, {})",
+                    path.display(),
+                    audit.byte_len,
+                    audit.polygon_count,
+                    audit.layers.len(),
+                    audit.die_width_um(),
+                    audit.die_height_um(),
+                    audit.min_feature_width_um,
+                    if audit.passes_pdk2_rules(gds_opts.rules) {
+                        "PDK-2 PASS"
+                    } else {
+                        "PDK-2 FAIL"
+                    }
+                );
+            }
+            Err(err) => {
+                eprintln!("Generated GDSII failed self-validation: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(path) = out_svg {
+        let gds_opts = GdsiiExportOptions::for_spec(&spec);
+        let svg = export_pdk2_svg_masks(&spec, gds_opts);
+        if let Err(err) = fs::write(&path, &svg) {
+            eprintln!("Failed to write {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote PDK-2 multi-layer SVG mask set: {} ({} bytes)",
+            path.display(),
+            svg.len()
+        );
     }
 
     if errors > 0 {

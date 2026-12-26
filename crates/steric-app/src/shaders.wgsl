@@ -13,7 +13,8 @@ struct Uniforms {
     flywheel_pose: vec4<f32>,
     // x = normalized speed deviation (omega - target_omega) / target_omega,
     // y = is_resonant_flywheel (1.0 = resonant flywheel, 0.0 = kinematic camshaft),
-    // z = reserved, w = reserved
+    // z = vertical Z-layer explosion step in stroke units (0.0 = assembled),
+    // w = build_plate_preview mode (1.0 = flat Z=0 build bed, 0.0 = live 3D assembly)
     flywheel_dyn: vec4<f32>,
 }
 
@@ -55,6 +56,8 @@ struct InstanceIn {
     // bits 8..11: role (0=Input, 1=Logic, 2=Output, 3=ClockBar)
     // bits 12..15: phase (0..15)
     // bits 16..17: motion_mode (0=Linear, 1=Rotary, 2=ParallelCrank)
+    // bit 18: custom rigid material flag (reads rigid_materials[rod_id])
+    // bits 19..21: explode_layer (0=GuideFrame, 1=Tier0Lo, 2=Tier0Hi, 3=ZCoupler, 4=Tier1Lo, 5=Tier1Hi)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
     @location(6) extra: f32,
@@ -86,6 +89,9 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     let axis_bits = inst.flags & 3u;
     let kind_bits = (inst.flags >> 4u) & 15u;
     let motion_bits = (inst.flags >> 16u) & 3u;
+    let explode_layer = (inst.flags >> 19u) & 7u;
+    let is_plate_preview = u.flywheel_dyn.w > 0.5;
+    let explode_z = select(u.flywheel_dyn.z, 0.0, is_plate_preview);
 
     var q = 0.0;
     var stress = inst.extra;
@@ -163,7 +169,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
                 world_pos = p0 + axis_vec(axis_bits) * q;
             }
         }
-    } else if kind_bits >= 7u && kind_bits <= 10u {
+    } else if kind_bits >= 7u && kind_bits <= 10u && !is_plate_preview {
         // Rotating resonant flywheel & phase-offset eccentric camshaft parts around the
         // horizontal Y-aligned shaft axis `(u.flywheel_pose.x, *, u.flywheel_pose.z)`.
         // `inst.extra` carries the per-spoke or per-cam-lobe fixed angular offset (`2*pi*p/N`).
@@ -182,6 +188,19 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
             n0.y,
             -s * n0.x + c * n0.z
         ));
+    }
+
+    // Apply vertical Z-layer explosion (and lateral camshaft pull-out) in assembled mode.
+    if explode_z > 0.0001 {
+        if kind_bits >= 7u && kind_bits <= 11u {
+            world_pos.x -= 1.6 * explode_z;
+        } else if kind_bits < 12u {
+            if explode_layer == 0u {
+                world_pos.z -= 1.2 * explode_z;
+            } else if explode_layer > 1u {
+                world_pos.z += f32(explode_layer - 1u) * explode_z;
+            }
+        }
     }
 
     var out: VsOut;
@@ -357,7 +376,7 @@ fn check_clip(wp: vec3<f32>) -> bool {
 @fragment
 fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let kind_bits = (frag.flags >> 4u) & 15u;
-    if kind_bits < 7u && check_clip(frag.world_pos) {
+    if u.flywheel_dyn.w <= 0.5 && kind_bits < 7u && check_clip(frag.world_pos) {
         discard;
     }
 

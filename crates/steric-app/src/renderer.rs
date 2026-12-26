@@ -43,6 +43,10 @@ const KIND_HEXAPOD_STRUT_INNER: u32 = 14;
 const KIND_HEXAPOD_STYLUS: u32 = 15;
 /// Bit flag in `BoxInstance::meta` selecting per-transform RGBA material from `rigid_materials`.
 const FLAG_CUSTOM_RIGID_MAT: u32 = 1 << 18;
+/// Bit shift in `BoxInstance::meta` for the 3-bit vertical explosion layer (`0..=5`).
+const EXPLODE_LAYER_SHIFT: u32 = 19;
+/// Maximum vertical separation per mechanical layer at `explode_factor = 1.0` (in stroke units).
+const EXPLODE_Z_STEP_STROKES: f32 = 2.2;
 /// Maximum number of rigid-body transforms uploaded per frame for articulated mechanisms.
 const MAX_RIGID_TRANSFORMS: usize = 256;
 /// Maximum per-frame coupled-mechanism instance buffer capacity per mesh type.
@@ -103,6 +107,11 @@ pub struct ViewSettings {
     pub show_flywheel: bool,
     /// Whether active steric contact octahedron markers are drawn.
     pub show_contacts: bool,
+    /// Vertical Z-layer assembly explosion factor (`0.0` = assembled, `1.0` = fully exploded).
+    pub explode_factor: f32,
+    /// Flat Z=0 3D-printer build-plate preview layout (`plate_frame`, `plate_rods`,
+    /// `plate_camshaft`, `plate_clearance_coupon`).
+    pub build_plate_preview: bool,
 }
 
 impl Default for ViewSettings {
@@ -118,6 +127,8 @@ impl Default for ViewSettings {
             is_dark: true,
             show_flywheel: true,
             show_contacts: true,
+            explode_factor: 0.0,
+            build_plate_preview: false,
         }
     }
 }
@@ -251,6 +262,14 @@ pub struct StericRenderer {
     flywheel_rim_count: u32,
     flywheel_shaft_center: Vec3,
     flywheel_is_resonant: bool,
+    plate_box_instances: wgpu::Buffer,
+    plate_box_count: u32,
+    plate_cyl_instances: wgpu::Buffer,
+    plate_cyl_count: u32,
+    plate_cyl_y_instances: wgpu::Buffer,
+    plate_cyl_y_count: u32,
+    plate_bounds_min: Vec3,
+    plate_bounds_max: Vec3,
     hexapod_box_instances: wgpu::Buffer,
     hexapod_box_count: u32,
     hexapod_cyl_instances: wgpu::Buffer,
@@ -638,6 +657,24 @@ impl StericRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dummy_plate_box = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_plate_box"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_plate_cyl = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_plate_cyl"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_plate_cyl_y = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_plate_cyl_y"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let hexapod_inst_bytes = (HEXAPOD_INST_CAP * std::mem::size_of::<BoxInstance>()) as u64;
         let hexapod_box_instances = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_hexapod_boxes"),
@@ -722,6 +759,14 @@ impl StericRenderer {
             flywheel_rim_count: 0,
             flywheel_shaft_center: Vec3::ZERO,
             flywheel_is_resonant: false,
+            plate_box_instances: dummy_plate_box,
+            plate_box_count: 0,
+            plate_cyl_instances: dummy_plate_cyl,
+            plate_cyl_count: 0,
+            plate_cyl_y_instances: dummy_plate_cyl_y,
+            plate_cyl_y_count: 0,
+            plate_bounds_min: Vec3::splat(-4.0),
+            plate_bounds_max: Vec3::splat(4.0),
             hexapod_box_instances,
             hexapod_box_count: 0,
             hexapod_cyl_instances,
@@ -758,6 +803,18 @@ impl StericRenderer {
     #[must_use]
     pub fn color_view(&self) -> Arc<wgpu::TextureView> {
         Arc::clone(&self.color_view)
+    }
+
+    /// Repositions the orbit camera cleanly over the flat Z=0 build-plate preview bed.
+    pub fn frame_build_plate(&mut self) {
+        let center = 0.5 * (self.plate_bounds_min + self.plate_bounds_max);
+        let span = (self.plate_bounds_max - self.plate_bounds_min)
+            .length()
+            .max(8.0);
+        self.camera.target = center;
+        self.camera.yaw = -0.78;
+        self.camera.pitch = 0.86;
+        self.camera.distance = (span * 0.55 / (0.5 * self.camera.fov_y).sin()).clamp(8.0, 1200.0);
     }
 
     /// Reallocates offscreen color, depth, and picking textures on viewport resize.
@@ -981,7 +1038,12 @@ impl StericRenderer {
                 RodRole::ClockBar => 3_u32,
             };
             let phase_bits = (rod.phase as u32) & 15;
-            let meta = axis_bits | (role_bits << 8) | (phase_bits << 12) | (motion_bits << 16);
+            let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
+            let meta = axis_bits
+                | (role_bits << 8)
+                | (phase_bits << 12)
+                | (motion_bits << 16)
+                | explode_bits;
 
             let (center, size) = match rod.axis {
                 Axis::X => (
@@ -1041,12 +1103,14 @@ impl StericRenderer {
                     MotionKind::ParallelCrank { .. } => 2_u32,
                 };
                 let phase_bits = (rod.phase as u32) & 15;
+                let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
                 // kind = 1 (Knob)
                 let meta = axis_bits
                     | (1 << 4)
                     | (role_bits << 8)
                     | (phase_bits << 12)
-                    | (motion_bits << 16);
+                    | (motion_bits << 16)
+                    | explode_bits;
                 let center = [
                     rod.origin[0] + knob.local_offset[0],
                     rod.origin[1] + knob.local_offset[1],
@@ -1078,8 +1142,10 @@ impl StericRenderer {
                     MotionKind::ParallelCrank { .. } => 2_u32,
                 };
                 let phase_bits = (rod.phase as u32) & 15;
+                let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
                 let lug_base = rod_actuator_lug_base(rod);
-                let meta = axis_bits | (1 << 4) | (phase_bits << 12) | (motion_bits << 16);
+                let meta =
+                    axis_bits | (1 << 4) | (phase_bits << 12) | (motion_bits << 16) | explode_bits;
                 opaque.push(BoxInstance {
                     base_center: [lug_base[0] as f32, lug_base[1] as f32, lug_base[2] as f32],
                     size: [0.28, 0.28, 0.54],
@@ -1093,13 +1159,14 @@ impl StericRenderer {
         let mut pins = Vec::new();
         for (rod_idx, rod) in spec.rods.iter().enumerate() {
             let phase_bits = (rod.phase as u32) & 15;
+            let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
             match rod.motion {
                 MotionKind::Linear(_) => {}
                 MotionKind::Rotary { pivot, .. } => {
                     pins.push(BoxInstance {
                         base_center: [pivot[0], pivot[1], 0.24],
                         size: [0.34, 0.34, 1.18],
-                        meta: 3 | (4 << 4), // axis=Static, kind=PivotPin
+                        meta: 3 | (4 << 4) | explode_bits, // axis=Static, kind=PivotPin
                         rod_id: rod_idx as u32,
                         extra: 0.0,
                     });
@@ -1117,7 +1184,7 @@ impl StericRenderer {
                         opaque.push(BoxInstance {
                             base_center: pv,
                             size: [crank_radius, 0.18, 0.14],
-                            meta: 3 | (5 << 4) | (phase_bits << 12) | (2 << 16),
+                            meta: 3 | (5 << 4) | (phase_bits << 12) | (2 << 16) | explode_bits,
                             rod_id: rod_idx as u32,
                             extra: 0.0,
                         });
@@ -1130,7 +1197,7 @@ impl StericRenderer {
                         pins.push(BoxInstance {
                             base_center: [pv[0], pv[1], pin_z],
                             size: [0.24, 0.24, 0.34],
-                            meta: 3 | (4 << 4), // static PivotPin
+                            meta: 3 | (4 << 4) | explode_bits, // static PivotPin
                             rod_id: rod_idx as u32,
                             extra: 0.0,
                         });
@@ -1142,7 +1209,7 @@ impl StericRenderer {
                         pins.push(BoxInstance {
                             base_center: [wrist_x, wrist_y, wrist_z],
                             size: [0.20, 0.20, wrist_h],
-                            meta: 3 | (6 << 4) | (phase_bits << 12) | (2 << 16),
+                            meta: 3 | (6 << 4) | (phase_bits << 12) | (2 << 16) | explode_bits,
                             rod_id: rod_idx as u32,
                             extra: 0.0,
                         });
@@ -1196,6 +1263,31 @@ impl StericRenderer {
             &self.queue,
             "steric_flywheel_rims",
             &fw_asm.rim_instances,
+        );
+
+        let plate_asm = build_plate_preview_assembly(spec);
+        self.plate_bounds_min = plate_asm.bounds_min;
+        self.plate_bounds_max = plate_asm.bounds_max;
+        self.plate_box_count = plate_asm.box_instances.len() as u32;
+        self.plate_box_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_plate_boxes",
+            &plate_asm.box_instances,
+        );
+        self.plate_cyl_count = plate_asm.cyl_instances.len() as u32;
+        self.plate_cyl_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_plate_cyls",
+            &plate_asm.cyl_instances,
+        );
+        self.plate_cyl_y_count = plate_asm.cyl_y_instances.len() as u32;
+        self.plate_cyl_y_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_plate_cyls_y",
+            &plate_asm.cyl_y_instances,
         );
     }
 
@@ -2106,10 +2198,11 @@ impl StericRenderer {
         self.contact_scratch.reserve(contacts.len());
         for c in contacts {
             let s = (0.28 + (c.force_magnitude as f32 * 0.015).min(0.28)).clamp(0.26, 0.56);
+            let explode_bits = z_explode_layer(c.world_anchor[2]) << EXPLODE_LAYER_SHIFT;
             self.contact_scratch.push(BoxInstance {
                 base_center: c.world_anchor,
                 size: [s, s, s],
-                meta: 3 | (3 << 4), // axis=Static, kind=Contact
+                meta: 3 | (3 << 4) | explode_bits, // axis=Static, kind=Contact
                 rod_id: u32::MAX,
                 extra: c.force_magnitude as f32,
             });
@@ -2175,8 +2268,12 @@ impl StericRenderer {
             flywheel_dyn: [
                 fw_omega_dev,
                 if self.flywheel_is_resonant { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                explode_step_strokes(settings),
+                if settings.build_plate_preview {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         };
         self.queue
@@ -2232,8 +2329,12 @@ impl StericRenderer {
             flywheel_dyn: [
                 fw_omega_dev,
                 if self.flywheel_is_resonant { 1.0 } else { 0.0 },
-                0.0,
-                0.0,
+                explode_step_strokes(settings),
+                if settings.build_plate_preview {
+                    1.0
+                } else {
+                    0.0
+                },
             ],
         };
         self.queue
@@ -2313,127 +2414,151 @@ impl StericRenderer {
 
             pass.set_bind_group(0, &self.bind_group, &[]);
 
-            if self.opaque_count > 0 {
-                let mesh = if self.opaque_count > 16_000 {
-                    &self.simple_box_mesh
-                } else {
-                    &self.box_mesh
-                };
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
-                pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
-            }
+            if settings.build_plate_preview {
+                if self.plate_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.plate_box_count);
+                }
+                if self.plate_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.plate_cyl_count);
+                }
+                if self.plate_cyl_y_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_cyl_y_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_y_mesh.index_count, 0, 0..self.plate_cyl_y_count);
+                }
+            } else {
+                if self.opaque_count > 0 {
+                    let mesh = if self.opaque_count > 16_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
+                }
 
-            if self.pin_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.pin_instances.slice(..));
-                pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
-            }
+                if self.pin_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.pin_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
+                }
 
-            if settings.show_flywheel && self.flywheel_rim_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.flywheel_rim_instances.slice(..));
-                pass.set_index_buffer(
-                    self.flywheel_rim_mesh.ib.slice(..),
-                    wgpu::IndexFormat::Uint16,
-                );
-                pass.draw_indexed(
-                    0..self.flywheel_rim_mesh.index_count,
-                    0,
-                    0..self.flywheel_rim_count,
-                );
-            }
+                if settings.show_flywheel && self.flywheel_rim_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_rim_instances.slice(..));
+                    pass.set_index_buffer(
+                        self.flywheel_rim_mesh.ib.slice(..),
+                        wgpu::IndexFormat::Uint16,
+                    );
+                    pass.draw_indexed(
+                        0..self.flywheel_rim_mesh.index_count,
+                        0,
+                        0..self.flywheel_rim_count,
+                    );
+                }
 
-            if settings.show_flywheel && self.flywheel_cyl_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.flywheel_cyl_instances.slice(..));
-                pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(
-                    0..self.cyl_y_mesh.index_count,
-                    0,
-                    0..self.flywheel_cyl_count,
-                );
-            }
+                if settings.show_flywheel && self.flywheel_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.cyl_y_mesh.index_count,
+                        0,
+                        0..self.flywheel_cyl_count,
+                    );
+                }
 
-            if settings.show_flywheel && self.flywheel_box_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
-                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
-            }
+                if settings.show_flywheel && self.flywheel_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
+                }
 
-            if self.hexapod_box_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.hexapod_box_instances.slice(..));
-                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.hexapod_box_count);
-            }
+                if self.hexapod_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.hexapod_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.hexapod_box_count);
+                }
 
-            if self.hexapod_rim_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.hexapod_rim_instances.slice(..));
-                pass.set_index_buffer(
-                    self.flywheel_rim_mesh.ib.slice(..),
-                    wgpu::IndexFormat::Uint16,
-                );
-                pass.draw_indexed(
-                    0..self.flywheel_rim_mesh.index_count,
-                    0,
-                    0..self.hexapod_rim_count,
-                );
-            }
+                if self.hexapod_rim_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.hexapod_rim_instances.slice(..));
+                    pass.set_index_buffer(
+                        self.flywheel_rim_mesh.ib.slice(..),
+                        wgpu::IndexFormat::Uint16,
+                    );
+                    pass.draw_indexed(
+                        0..self.flywheel_rim_mesh.index_count,
+                        0,
+                        0..self.hexapod_rim_count,
+                    );
+                }
 
-            if self.hexapod_cyl_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.hexapod_cyl_instances.slice(..));
-                pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.hexapod_cyl_count);
-            }
+                if self.hexapod_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.hexapod_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.hexapod_cyl_count);
+                }
 
-            if self.hexapod_cyl_y_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.hexapod_cyl_y_instances.slice(..));
-                pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(
-                    0..self.cyl_y_mesh.index_count,
-                    0,
-                    0..self.hexapod_cyl_y_count,
-                );
-            }
+                if self.hexapod_cyl_y_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.hexapod_cyl_y_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.cyl_y_mesh.index_count,
+                        0,
+                        0..self.hexapod_cyl_y_count,
+                    );
+                }
 
-            if self.hexapod_octa_count > 0 {
-                pass.set_pipeline(&self.cad_pipeline);
-                pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.hexapod_octa_instances.slice(..));
-                pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.hexapod_octa_count);
-            }
+                if self.hexapod_octa_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.hexapod_octa_instances.slice(..));
+                    pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.hexapod_octa_count);
+                }
 
-            if self.guide_count > 0 && settings.guide_alpha > 0.01 {
-                pass.set_pipeline(&self.guide_pipeline);
-                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.guide_instances.slice(..));
-                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.guide_count);
-            }
+                if self.guide_count > 0 && settings.guide_alpha > 0.01 {
+                    pass.set_pipeline(&self.guide_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.guide_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.guide_count);
+                }
 
-            if settings.show_contacts && self.contact_count > 0 {
-                pass.set_pipeline(&self.contact_pipeline);
-                pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
-                pass.set_vertex_buffer(1, self.contact_instances.slice(..));
-                pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
-                pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.contact_count);
+                if settings.show_contacts && self.contact_count > 0 {
+                    pass.set_pipeline(&self.contact_pipeline);
+                    pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.contact_instances.slice(..));
+                    pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.contact_count);
+                }
             }
         }
 
@@ -2454,7 +2579,11 @@ impl StericRenderer {
         u: f32,
         v: f32,
     ) -> Option<usize> {
-        if self.opaque_count == 0 || self.width == 0 || self.height == 0 {
+        if settings.build_plate_preview
+            || self.opaque_count == 0
+            || self.width == 0
+            || self.height == 0
+        {
             return None;
         }
         let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
@@ -2593,16 +2722,25 @@ impl StericRenderer {
 
 /// Computes world-space clip bounds matching [`StericRenderer::upload_dynamic_state`].
 fn compute_clip_bounds(bounds_min: Vec3, bounds_max: Vec3, settings: ViewSettings) -> (Vec3, Vec3) {
+    let explode_z = explode_step_strokes(settings);
     let pad = Vec3::splat(1.5);
-    let lo = bounds_min - pad;
-    let hi = bounds_max + pad;
+    let lo = Vec3::new(
+        bounds_min.x - pad.x,
+        bounds_min.y - pad.y,
+        bounds_min.z - pad.z - 1.3 * explode_z,
+    );
+    let hi = Vec3::new(
+        bounds_max.x + pad.x,
+        bounds_max.y + pad.y,
+        bounds_max.z + pad.z + 4.2 * explode_z,
+    );
     let z_min_f = settings.slice_z_min.clamp(0.0, 0.92);
     let z_max_f = settings.slice_z.clamp((z_min_f + 0.06).min(1.0), 1.0);
     let (clip_z_lo, clip_z_hi) = if z_min_f <= 0.001 && z_max_f >= 0.999 {
         (lo.z, hi.z)
     } else {
-        let z0 = bounds_min.z - 0.15;
-        let z1 = bounds_max.z + 0.15;
+        let z0 = bounds_min.z - 0.15 - 1.25 * explode_z;
+        let z1 = bounds_max.z + 0.15 + 4.05 * explode_z;
         (z0 + (z1 - z0) * z_min_f, z0 + (z1 - z0) * z_max_f)
     };
     let clip_min = Vec3::new(lo.x, lo.y, clip_z_lo);
@@ -2612,6 +2750,56 @@ fn compute_clip_bounds(bounds_min: Vec3, bounds_max: Vec3, settings: ViewSetting
         clip_z_hi,
     );
     (clip_min, clip_max)
+}
+
+/// Classifies a rod into its vertical Z-explosion layer (`1..=5`, with `0` reserved for guides).
+#[must_use]
+fn rod_explode_layer(rod: &steric_sim::RodSpec) -> u32 {
+    if rod.axis == Axis::Z {
+        return 3;
+    }
+    z_explode_layer(rod.origin[2])
+}
+
+/// Classifies a world-space Z coordinate into its vertical Z-explosion layer (`1..=5`).
+#[must_use]
+fn z_explode_layer(z: f32) -> u32 {
+    if z < 0.26 {
+        1
+    } else if z < 0.90 {
+        2
+    } else if z < 1.35 {
+        3
+    } else if z < 1.86 {
+        4
+    } else {
+        5
+    }
+}
+
+/// Active vertical Z-explosion spacing in stroke units (`0.0` when assembled or in build-plate mode).
+#[must_use]
+fn explode_step_strokes(settings: ViewSettings) -> f32 {
+    if settings.build_plate_preview {
+        0.0
+    } else {
+        settings.explode_factor.clamp(0.0, 1.0) * EXPLODE_Z_STEP_STROKES
+    }
+}
+
+/// Evaluates the exact vertical Z shift applied to a given explosion layer (`0..=5`).
+#[cfg(any(target_arch = "wasm32", test))]
+#[must_use]
+fn explode_layer_z_offset(layer: u32, explode_z: f32) -> f32 {
+    if explode_z <= 0.0001 {
+        0.0
+    } else if layer == 0 {
+        -1.2 * explode_z
+    } else if layer > 1 {
+        ((layer - 1) as f32) * explode_z
+    } else {
+        0.0
+    }
 }
 
 /// Pure-CPU analytical ray-OBB rod picking matching `shaders.wgsl` kinematics and cutaway slices.
@@ -2645,6 +2833,10 @@ pub fn ray_pick_circuit(
         return None;
     }
 
+    if settings.build_plate_preview {
+        return None;
+    }
+    let explode_z = explode_step_strokes(settings);
     let (clip_min, clip_max) = compute_clip_bounds(bounds_min, bounds_max, settings);
     let spec = world.spec();
 
@@ -2740,7 +2932,15 @@ pub fn ray_pick_circuit(
                 Vec3::new(rod.cross_section[0], rod.cross_section[1], rod.length),
             ),
         };
-        test_box(rod_idx, center, size, &rod.motion, rod.axis, q);
+        let dz = explode_layer_z_offset(rod_explode_layer(rod), explode_z);
+        test_box(
+            rod_idx,
+            center + Vec3::new(0.0, 0.0, dz),
+            size,
+            &rod.motion,
+            rod.axis,
+            q,
+        );
     }
 
     for knob in &spec.knobs {
@@ -2752,10 +2952,11 @@ pub fn ray_pick_circuit(
         } else {
             world.rod_snapshot(knob.rod).map_or(0.0, |s| s.q as f32)
         };
+        let dz = explode_layer_z_offset(rod_explode_layer(rod), explode_z);
         let center = Vec3::new(
             rod.origin[0] + knob.local_offset[0],
             rod.origin[1] + knob.local_offset[1],
-            rod.origin[2] + knob.local_offset[2],
+            rod.origin[2] + knob.local_offset[2] + dz,
         );
         test_box(
             knob.rod,
@@ -2931,6 +3132,363 @@ fn upload_instances(
         queue.write_buffer(&buf, 0, bytemuck::cast_slice(items));
     }
     buf
+}
+
+/// Static Z=0 3D-printer build-plate preview geometry arranging `plate_frame`, `plate_rods`,
+/// `plate_camshaft`, and `plate_clearance_coupon` flat on a printable bed.
+#[derive(Debug, Clone)]
+struct BuildPlatePreviewAssembly {
+    box_instances: Vec<BoxInstance>,
+    cyl_instances: Vec<BoxInstance>,
+    cyl_y_instances: Vec<BoxInstance>,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+}
+
+/// Builds a clean 4-plate Z=0 flat build-plate preview matching `export_split_plates_stl`:
+/// 1. `plate_frame`: carrier perimeter frame, corner standoffs/dowels, and matching top cap frame
+/// 2. `plate_rods`: compact 2D shelf of rods laid flat on `z = 0` with knobs oriented strictly `+Z`
+/// 3. `plate_camshaft`: keyed Y-aligned camshaft, hand-crank arm + handle, eccentric cam lobes, and follower bars
+/// 4. `plate_clearance_coupon`: `0.15 / 0.25 / 0.35 mm` 3-slot clearance gauge block + test slider rod
+#[must_use]
+fn build_plate_preview_assembly(spec: &CircuitSpec) -> BuildPlatePreviewAssembly {
+    let mut boxes = Vec::with_capacity(256);
+    let mut cyls = Vec::with_capacity(48);
+    let mut cyls_y = Vec::with_capacity(8);
+
+    // Representative stroke-unit extents for the carrier frame.
+    let mut min_b = [f32::INFINITY; 3];
+    let mut max_b = [f32::NEG_INFINITY; 3];
+    let rod_cap = spec.rods.len().min(384);
+    for r in &spec.rods[..rod_cap] {
+        let half = match r.axis {
+            Axis::X => [0.5 * r.length + 0.6, 0.5 * r.cross_section[0] + 0.4, 0.5],
+            Axis::Y => [0.5 * r.cross_section[0] + 0.4, 0.5 * r.length + 0.6, 0.5],
+            Axis::Z => [0.5, 0.5, 0.5 * r.length + 0.5],
+        };
+        let c = [
+            r.origin[0]
+                + if r.axis == Axis::X {
+                    0.5 * r.length
+                } else {
+                    0.0
+                },
+            r.origin[1]
+                + if r.axis == Axis::Y {
+                    0.5 * r.length
+                } else {
+                    0.0
+                },
+            r.origin[2],
+        ];
+        for ax in 0..3 {
+            min_b[ax] = min_b[ax].min(c[ax] - half[ax]);
+            max_b[ax] = max_b[ax].max(c[ax] + half[ax]);
+        }
+    }
+    if !min_b[0].is_finite() {
+        min_b = [-2.0, -2.0, -0.4];
+        max_b = [2.0, 2.0, 0.8];
+    }
+
+    let frame_w = ((max_b[0] - min_b[0]) + 2.2).clamp(6.0, 42.0);
+    let frame_h = ((max_b[1] - min_b[1]) + 2.2).clamp(6.0, 36.0);
+    let plate_t = 0.36_f32;
+    let rail_w = 0.85_f32;
+    let post_h = ((max_b[2] - min_b[2]) + 1.08).clamp(1.2, 4.2);
+    let gap = 2.6_f32;
+
+    let meta_frame = 3 | (KIND_CAM_BEARING << 4);
+    let meta_silver = 3 | (5 << 4);
+    let meta_rod_base = 3; // kind=0 (Rod), axis=Static
+    let meta_knob = 3 | (1 << 4);
+    let meta_pin = 3 | (4 << 4);
+
+    // --- Zone 1: `plate_frame` (bottom carrier frame + corner standoffs + top cap at x0=0, y0=0) ---
+    let f_x0 = 0.0_f32;
+    let f_y0 = 0.0_f32;
+    let f_cx = f_x0 + 0.5 * frame_w;
+    let f_cy = f_y0 + 0.5 * frame_h;
+    // Bottom perimeter frame.
+    boxes.push(BoxInstance {
+        base_center: [f_cx, f_y0 + 0.5 * rail_w, 0.5 * plate_t],
+        size: [frame_w, rail_w, plate_t],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [f_cx, f_y0 + frame_h - 0.5 * rail_w, 0.5 * plate_t],
+        size: [frame_w, rail_w, plate_t],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    let inner_fh = (frame_h - 2.0 * rail_w).max(0.5);
+    boxes.push(BoxInstance {
+        base_center: [f_x0 + 0.5 * rail_w, f_cy, 0.5 * plate_t],
+        size: [rail_w, inner_fh, plate_t],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [f_x0 + frame_w - 0.5 * rail_w, f_cy, 0.5 * plate_t],
+        size: [rail_w, inner_fh, plate_t],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    // Four corner standoffs + snap-fit alignment dowels.
+    for [cx, cy] in [
+        [f_x0 + 0.45, f_y0 + 0.45],
+        [f_x0 + frame_w - 0.45, f_y0 + 0.45],
+        [f_x0 + 0.45, f_y0 + frame_h - 0.45],
+        [f_x0 + frame_w - 0.45, f_y0 + frame_h - 0.45],
+    ] {
+        cyls.push(BoxInstance {
+            base_center: [cx, cy, 0.5 * post_h],
+            size: [0.68, 0.68, post_h],
+            meta: meta_pin,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+        cyls.push(BoxInstance {
+            base_center: [cx, cy, post_h + 0.21],
+            size: [0.36, 0.36, 0.42],
+            meta: meta_silver,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+    }
+    // Matching top snap-fit cap frame placed beside bottom frame at `y = frame_h + 1.8`.
+    let cap_y0 = f_y0 + frame_h + 1.8;
+    let cap_cy = cap_y0 + 0.5 * frame_h;
+    boxes.push(BoxInstance {
+        base_center: [f_cx, cap_y0 + 0.5 * rail_w, 0.5 * plate_t],
+        size: [frame_w, rail_w, plate_t],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [f_cx, cap_y0 + frame_h - 0.5 * rail_w, 0.5 * plate_t],
+        size: [frame_w, rail_w, plate_t],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [f_x0 + 0.5 * rail_w, cap_cy, 0.5 * plate_t],
+        size: [rail_w, inner_fh, plate_t],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [f_x0 + frame_w - 0.5 * rail_w, cap_cy, 0.5 * plate_t],
+        size: [rail_w, inner_fh, plate_t],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    let frame_zone_w = frame_w;
+    let frame_zone_h = 2.0 * frame_h + 1.8;
+
+    // --- Zone 2: `plate_rods` (2D shelf-packed rods flat on z=0 with +Z brass knobs) ---
+    let rods_x0 = frame_zone_w + gap;
+    let rods_y0 = 0.0_f32;
+    let max_shelf_w = frame_w.clamp(24.0, 56.0);
+    let rod_gap = 0.9_f32;
+    let mut rx = 0.0_f32;
+    let mut ry = 0.0_f32;
+    let mut row_h = 0.0_f32;
+    let mut rods_max_x = 0.0_f32;
+    for (idx, r) in spec.rods.iter().take(rod_cap).enumerate() {
+        let len = r.length.clamp(1.0, 22.0);
+        let rw = r.cross_section[0].clamp(0.24, 0.8);
+        let rh = r.cross_section[1].clamp(0.24, 0.8);
+        if rx > 0.0 && rx + len > max_shelf_w {
+            rx = 0.0;
+            ry += row_h + rod_gap;
+            row_h = 0.0;
+        }
+        let phase_bits = (r.phase as u32) & 15;
+        let role_bits = match r.role {
+            RodRole::Input => 0_u32,
+            RodRole::Logic => 1_u32,
+            RodRole::Output => 2_u32,
+            RodRole::ClockBar => 3_u32,
+        };
+        let rod_meta = meta_rod_base | (role_bits << 8) | (phase_bits << 12);
+        boxes.push(BoxInstance {
+            base_center: [rods_x0 + rx + 0.5 * len, rods_y0 + ry + 0.5 * rw, 0.5 * rh],
+            size: [len, rw, rh],
+            meta: rod_meta,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+        let mut lat = rw.max(0.5);
+        for k in spec.knobs.iter().filter(|k| k.rod == idx).take(8) {
+            let ax = match r.axis {
+                Axis::X => k.local_offset[0],
+                Axis::Y => k.local_offset[1],
+                Axis::Z => k.local_offset[2],
+            }
+            .clamp(0.2, (len - 0.2).max(0.2));
+            let kw = k.size[0].clamp(0.18, 0.8);
+            let kd = k.size[1].clamp(0.18, 0.8);
+            let kh = k.size[2].clamp(0.18, 0.8);
+            boxes.push(BoxInstance {
+                base_center: [rods_x0 + rx + ax, rods_y0 + ry + 0.5 * rw, rh + 0.42 * kh],
+                size: [kw, kd, kh],
+                meta: meta_knob | (phase_bits << 12),
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+            lat = lat.max(kd);
+        }
+        rods_max_x = rods_max_x.max(rx + len);
+        rx += len + rod_gap;
+        row_h = row_h.max(lat);
+    }
+    let rods_zone_w = rods_max_x.max(8.0);
+    let rods_zone_h = (ry + row_h).max(6.0);
+
+    // --- Zone 3: `plate_camshaft` (keyed shaft, hand crank + handle, phase-coded eccentric cams) ---
+    let top_row_h = frame_zone_h.max(rods_zone_h);
+    let cam_x0 = 0.0_f32;
+    let cam_y0 = top_row_h + gap;
+    let num_phases = spec.clock.num_phases().clamp(1, 8);
+    let shaft_r = 0.36_f32;
+    let shaft_len = (frame_h + 2.2).clamp(8.0, 26.0);
+    cyls_y.push(BoxInstance {
+        base_center: [cam_x0 + shaft_r, cam_y0 + 0.5 * shaft_len, shaft_r],
+        size: [2.0 * shaft_r, shaft_len, 2.0 * shaft_r],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    // Ergonomic hand-crank hub + throw arm + upright grip handle.
+    let crank_x = cam_x0 + 2.0 * shaft_r + 1.4;
+    let hub_r = 0.65_f32;
+    let arm_throw = 3.8_f32;
+    let arm_h = 0.50_f32;
+    cyls.push(BoxInstance {
+        base_center: [crank_x + hub_r, cam_y0 + hub_r, 0.5 * (arm_h + 0.45)],
+        size: [2.0 * hub_r, 2.0 * hub_r, arm_h + 0.45],
+        meta: meta_pin,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [
+            crank_x + hub_r,
+            cam_y0 + hub_r + 0.5 * arm_throw,
+            0.5 * arm_h,
+        ],
+        size: [0.85, arm_throw, arm_h],
+        meta: meta_silver,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    cyls.push(BoxInstance {
+        base_center: [crank_x + hub_r, cam_y0 + hub_r + arm_throw, 1.35],
+        size: [1.05, 1.05, 2.7],
+        meta: meta_knob,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    // Phase-offset eccentric cam lobes + follower bars laid flat on `z = 0`.
+    let cam_r = 0.58_f32;
+    let cam_h = 0.48_f32;
+    let mut cx = crank_x + 2.0 * hub_r + 1.4;
+    for p in 0..num_phases {
+        let phase_bits = (p as u32) & 15;
+        let cam_meta = 3 | (KIND_CAM_LOBE << 4) | (phase_bits << 12);
+        cyls.push(BoxInstance {
+            base_center: [cx + cam_r, cam_y0 + cam_r, 0.5 * cam_h],
+            size: [2.0 * cam_r, 2.0 * cam_r, cam_h],
+            meta: cam_meta,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+        // Follower bus bar paired behind each cam lobe.
+        boxes.push(BoxInstance {
+            base_center: [cx + cam_r, cam_y0 + 2.0 * cam_r + 1.5, 0.16],
+            size: [0.36, 1.8, 0.32],
+            meta: meta_silver,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+        cx += 2.0 * cam_r + 0.9;
+    }
+    let cam_zone_w = (cx - cam_x0).max(10.0);
+    let cam_zone_h = shaft_len.max(2.0 * hub_r + arm_throw + 1.5);
+
+    // --- Zone 4: `plate_clearance_coupon` (0.15 / 0.25 / 0.35 mm slotted gauge + test slider) ---
+    let coup_x0 = cam_zone_w + gap;
+    let coup_y0 = cam_y0;
+    // Baseplate + 4 slotted gauge ribs forming 3 calibrated slots (0.15 / 0.25 / 0.35 mm).
+    let coup_w = 14.0_f32;
+    let coup_d = 6.0_f32;
+    boxes.push(BoxInstance {
+        base_center: [coup_x0 + 0.5 * coup_w, coup_y0 + 0.5 * coup_d, 0.22],
+        size: [coup_w, coup_d, 0.44],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    for rib in 0..4 {
+        let rx_rib = coup_x0 + 1.2 + (rib as f32) * 3.8;
+        boxes.push(BoxInstance {
+            base_center: [rx_rib, coup_y0 + 0.5 * coup_d, 0.95],
+            size: [1.3, coup_d - 0.6, 1.15],
+            meta: meta_silver,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+    }
+    // Companion test slider rod with tactile pull tab beside the coupon block.
+    boxes.push(BoxInstance {
+        base_center: [coup_x0 + 0.5 * coup_w, coup_y0 + coup_d + 1.6, 0.28],
+        size: [12.5, 0.9, 0.56],
+        meta: meta_knob,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+    boxes.push(BoxInstance {
+        base_center: [coup_x0 + 1.4, coup_y0 + coup_d + 1.6, 0.72],
+        size: [1.6, 0.9, 0.55],
+        meta: meta_knob,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+
+    let total_w = (rods_x0 + rods_zone_w).max(coup_x0 + coup_w);
+    let total_h = (cam_y0 + cam_zone_h).max(coup_y0 + coup_d + 2.6);
+
+    // Thin dark-anodized build bed plate beneath z = 0 showing the flat print surface.
+    let bed_pad = 2.0_f32;
+    let bed_w = total_w + 2.0 * bed_pad;
+    let bed_h = total_h + 2.0 * bed_pad;
+    let bed_cx = 0.5 * total_w;
+    let bed_cy = 0.5 * total_h;
+    boxes.push(BoxInstance {
+        base_center: [bed_cx, bed_cy, -0.14],
+        size: [bed_w, bed_h, 0.24],
+        meta: meta_frame,
+        rod_id: u32::MAX,
+        extra: 0.0,
+    });
+
+    BuildPlatePreviewAssembly {
+        box_instances: boxes,
+        cyl_instances: cyls,
+        cyl_y_instances: cyls_y,
+        bounds_min: Vec3::new(-bed_pad, -bed_pad, -0.3),
+        bounds_max: Vec3::new(total_w + bed_pad, total_h + bed_pad, post_h.max(3.0)),
+    }
 }
 
 /// Static instanced geometry for the animated 3D power-clock flywheel & eccentric camshaft.
@@ -3487,6 +4045,67 @@ mod tests {
             let (scrub_theta, scrub_dev) = compute_flywheel_kinematics(&kin_world, Some(frame));
             assert!((scrub_theta - (frame.phase_deg as f32).to_radians()).abs() < 1.0e-4);
             assert_eq!(scrub_dev, 0.0);
+        }
+    }
+
+    #[test]
+    fn exploded_assembly_layers_separate_monotonically_and_build_plate_is_grounded() {
+        use steric_eda::{
+            MirrorPnrOptions, Pdk0Rules, build_cuccaro_adder_rev, lower_rev_netlist,
+            place_and_route_mirror,
+        };
+
+        let rev = build_cuccaro_adder_rev(1);
+        let graph = lower_rev_netlist(&rev).expect("lower cuccaro1");
+        let layout = place_and_route_mirror(
+            &graph,
+            Pdk0Rules::for_material(MaterialPreset::PolymerMm),
+            MirrorPnrOptions::retractile_pdk0(1_200.0),
+        );
+
+        // Verify vertical layer explosion strictly separates guides < Tier-0 Lo < Tier-0 Hi < Z-coupler < Tier-1 Lo < Tier-1 Hi.
+        let exploded = ViewSettings {
+            explode_factor: 1.0,
+            ..ViewSettings::default()
+        };
+        let step = explode_step_strokes(exploded);
+        assert!(step > 1.0);
+        let zs: Vec<f32> = (0..=5)
+            .map(|layer| explode_layer_z_offset(layer, step))
+            .collect();
+        for win in zs.windows(2) {
+            assert!(
+                win[1] > win[0],
+                "explode layers must increase monotonically: {zs:?}"
+            );
+        }
+        // Build-plate preview mode disables explosion offset.
+        let plate_settings = ViewSettings {
+            explode_factor: 1.0,
+            build_plate_preview: true,
+            ..ViewSettings::default()
+        };
+        assert_eq!(explode_step_strokes(plate_settings), 0.0);
+
+        // Verify build-plate preview builds all 4 plate zones cleanly grounded on z = 0.
+        let plate = build_plate_preview_assembly(&layout.spec);
+        assert!(plate.box_instances.len() > 20);
+        assert!(plate.cyl_instances.len() >= 8);
+        assert_eq!(plate.cyl_y_instances.len(), 1);
+        for inst in plate
+            .box_instances
+            .iter()
+            .chain(plate.cyl_instances.iter())
+            .chain(plate.cyl_y_instances.iter())
+        {
+            assert_eq!(inst.rod_id, u32::MAX);
+            assert!(inst.base_center.iter().all(|v| v.is_finite()));
+            assert!(inst.size.iter().all(|v| v.is_finite() && *v > 0.0));
+            let z_bottom = inst.base_center[2] - 0.5 * inst.size[2];
+            assert!(
+                z_bottom >= -0.30,
+                "build-plate part fell below bed slab: z_bottom={z_bottom:.3}"
+            );
         }
     }
 

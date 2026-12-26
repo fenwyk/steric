@@ -666,6 +666,169 @@ pub fn export_clearance_coupon_stl(opts: StlExportOptions) -> String {
     out
 }
 
+/// Compact Bill-of-Materials footprint entry for one flat-bed split STL plate.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitPlateSummary {
+    /// Output STL filename (e.g. `"plate_frame.stl"`).
+    pub filename: String,
+    /// Plain-language human-readable label for UI BOM cards.
+    pub label: String,
+    /// Plate X-width in millimeters.
+    pub width_mm: f32,
+    /// Plate Y-depth in millimeters.
+    pub depth_mm: f32,
+    /// Plate Z-height in millimeters.
+    pub height_mm: f32,
+    /// Number of discrete parts placed on this plate.
+    pub part_count: usize,
+    /// True when both `width_mm` and `depth_mm` fit within a standard `220 x 220 mm` FDM bed.
+    pub fits_220mm_bed: bool,
+}
+
+/// Fast analytical Bill-of-Materials footprint summary matching [`export_split_plates_stl`]
+/// without allocating full ASCII STL text (safe to call interactively in `steric-app`).
+#[must_use]
+pub fn compute_split_plate_bom(
+    spec: &CircuitSpec,
+    opts: StlExportOptions,
+) -> Vec<SplitPlateSummary> {
+    let s = opts.mm_per_stroke.max(0.01);
+    let bed_gap_mm = 3.0_f32;
+    let mut out = Vec::with_capacity(5);
+
+    // 1. `plate_frame.stl`
+    let mut min_b = [f32::INFINITY; 3];
+    let mut max_b = [f32::NEG_INFINITY; 3];
+    for r in &spec.rods {
+        let half = match r.axis {
+            Axis::X => [0.5 * r.length + 0.8, 0.5 * r.cross_section[0] + 0.5, 0.6],
+            Axis::Y => [0.5 * r.cross_section[0] + 0.5, 0.5 * r.length + 0.8, 0.6],
+            Axis::Z => [0.6, 0.6, 0.5 * r.length + 0.8],
+        };
+        let c = [
+            r.origin[0]
+                + if r.axis == Axis::X {
+                    0.5 * r.length
+                } else {
+                    0.0
+                },
+            r.origin[1]
+                + if r.axis == Axis::Y {
+                    0.5 * r.length
+                } else {
+                    0.0
+                },
+            r.origin[2],
+        ];
+        for ax in 0..3 {
+            min_b[ax] = min_b[ax].min(c[ax] - half[ax]);
+            max_b[ax] = max_b[ax].max(c[ax] + half[ax]);
+        }
+    }
+    if !min_b[0].is_finite() {
+        min_b = [-2.0, -2.0, -0.5];
+        max_b = [2.0, 2.0, 1.0];
+    }
+    let margin = 1.1_f32;
+    let fw = (max_b[0] - min_b[0]) + 2.0 * margin;
+    let fh = (max_b[1] - min_b[1]) + 2.0 * margin;
+    let plate_t = 0.36_f32;
+    let post_h = (max_b[2] - min_b[2]) + 0.72 + plate_t + 0.42;
+    let (frame_w_mm, frame_d_mm) = if fw > fh {
+        ((fw + 0.9) * s, (2.0 * fh + 2.5) * s)
+    } else {
+        ((2.0 * fw + 2.5 + 0.9) * s, fh * s)
+    };
+    let frame_h_mm = post_h * s;
+    out.push(SplitPlateSummary {
+        filename: "plate_frame.stl".to_owned(),
+        label: "Carrier Frame & Cap".to_owned(),
+        width_mm: frame_w_mm,
+        depth_mm: frame_d_mm,
+        height_mm: frame_h_mm,
+        part_count: 2 + spec.guides.len().max(4),
+        fits_220mm_bed: frame_w_mm <= 220.0 && frame_d_mm <= 220.0,
+    });
+
+    // 2. `plate_rods.stl` (exact 2D shelf packer matching `export_split_plates_stl`)
+    let max_rod_bed_w = 200.0_f32;
+    let mut cur_x_mm = 0.0_f32;
+    let mut cur_y_mm = 0.0_f32;
+    let mut row_h_mm = 0.0_f32;
+    let mut max_x_mm = 0.0_f32;
+    let mut max_z_mm = 0.0_f32;
+    for r in &spec.rods {
+        let len_mm = r.length * s;
+        let w_mm = r.cross_section[0] * s;
+        let h_mm = r.cross_section[1] * s;
+        if cur_x_mm > 0.0 && cur_x_mm + len_mm > max_rod_bed_w {
+            cur_x_mm = 0.0;
+            cur_y_mm += row_h_mm + bed_gap_mm;
+            row_h_mm = 0.0;
+        }
+        max_x_mm = max_x_mm.max(cur_x_mm + len_mm);
+        let rod_lat = w_mm.max(0.5 * s);
+        cur_x_mm += len_mm + bed_gap_mm;
+        row_h_mm = row_h_mm.max(rod_lat);
+        max_z_mm = max_z_mm.max(h_mm + 0.45 * s);
+    }
+    let rods_w_mm = max_x_mm.max(10.0);
+    let rods_d_mm = (cur_y_mm + row_h_mm).max(10.0);
+    out.push(SplitPlateSummary {
+        filename: "plate_rods.stl".to_owned(),
+        label: "Logic Rods & Knobs".to_owned(),
+        width_mm: rods_w_mm,
+        depth_mm: rods_d_mm,
+        height_mm: max_z_mm.max(1.5),
+        part_count: spec.rods.len(),
+        fits_220mm_bed: rods_w_mm <= 220.0 && rods_d_mm <= 220.0,
+    });
+
+    // 3. `plate_camshaft.stl`
+    let num_phases = spec.clock.num_phases().clamp(1, 8);
+    let shaft_r = (0.28 * s).max(1.2);
+    let shaft_len = ((fh + 2.2) * s).max(24.0);
+    let hub_r = (0.60 * s).max(2.6);
+    let arm_throw = (3.4 * s).max(14.0);
+    let grip_h = (2.6 * s).max(11.0);
+    let cam_r = (0.50 * s).max(2.2);
+    let cam_w_mm = 2.0 * shaft_r
+        + bed_gap_mm
+        + 2.0 * hub_r
+        + bed_gap_mm
+        + (num_phases as f32) * (2.0 * cam_r + bed_gap_mm);
+    let cam_d_mm = shaft_len
+        .max(2.0 * hub_r + arm_throw)
+        .max(2.0 * cam_r + bed_gap_mm + 1.7 * s);
+    out.push(SplitPlateSummary {
+        filename: "plate_camshaft.stl".to_owned(),
+        label: "Camshaft & Hand Crank".to_owned(),
+        width_mm: cam_w_mm,
+        depth_mm: cam_d_mm,
+        height_mm: grip_h,
+        part_count: 2 + num_phases * 2,
+        fits_220mm_bed: cam_w_mm <= 220.0 && cam_d_mm <= 220.0,
+    });
+
+    // 4. `plate_clearance_coupon.stl`
+    if opts.include_clearance_coupon {
+        let coupon_w_mm = 62.0_f32;
+        let coupon_d_mm = 30.0_f32;
+        let coupon_h_mm = 6.2_f32;
+        out.push(SplitPlateSummary {
+            filename: "plate_clearance_coupon.stl".to_owned(),
+            label: "Clearance Gauge Coupon".to_owned(),
+            width_mm: coupon_w_mm,
+            depth_mm: coupon_d_mm,
+            height_mm: coupon_h_mm,
+            part_count: 2,
+            fits_220mm_bed: true,
+        });
+    }
+
+    out
+}
+
 /// Exports a [`CircuitSpec`] split into separate ready-to-slice 3D-print build plates laid flat
 /// on `z = 0.0 mm` with elephant-foot bottom chamfers and zero overhanging knobs or fused clearances:
 /// - `plate_frame.stl`: open-window bottom carrier frame, slotted U-channel guides, camshaft journal

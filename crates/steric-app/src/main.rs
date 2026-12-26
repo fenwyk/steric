@@ -44,15 +44,17 @@ use lumina_ui::widgets::{
     split_view, status_bar, text_input, toggle, toolbar, with_control_size,
 };
 use steric_eda::{
-    AutonomousComputerOptions, DrcSeverity, JANUS_TEMPLATES, MirrorLayout, MirrorPnrOptions,
-    PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram, PendulumState, RevSramOptions,
-    SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
+    AutonomousComputerOptions, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES, MirrorLayout,
+    MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram, PendulumState,
+    RevSramOptions, SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
     VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum, compile_janus,
-    compile_verilog_to_circuit, compute_layout_stats, disassemble_pendulum_instr,
-    export_printable_assembly_stl, export_split_plates_stl, run_basic_drc, synthesize_alu_cpu_4bit,
-    synthesize_autonomous_computer, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
-    synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
-    synthesize_rev_alu4, synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
+    compile_verilog_to_circuit, compute_layout_stats, compute_split_plate_bom,
+    disassemble_pendulum_instr, export_pdk2_gdsii, export_pdk2_svg_masks,
+    export_printable_assembly_stl, export_split_plates_stl, parse_and_validate_gdsii,
+    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_autonomous_computer,
+    synthesize_counter_2bit, synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit,
+    synthesize_full_adder, synthesize_pendulum_program_core, synthesize_rev_alu4,
+    synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
@@ -891,6 +893,12 @@ impl WorkbenchState {
     }
 
     fn reset_camera(&mut self) {
+        if self.settings.build_plate_preview {
+            if let Some(r) = self.renderer.as_mut() {
+                r.frame_build_plate();
+            }
+            return;
+        }
         let cam = camera::OrbitCamera::frame_circuit(self.world.spec());
         if let Some(r) = self.renderer.as_mut() {
             r.camera = cam;
@@ -1076,6 +1084,8 @@ struct WorkbenchUi {
     tier_cutaway: Signal<usize>,
     slice_z: Signal<f32>,
     guide_alpha: Signal<f32>,
+    explode_factor: Signal<f32>,
+    build_plate_preview: Signal<bool>,
     show_flywheel_toggle: Signal<bool>,
     show_contacts_toggle: Signal<bool>,
     phases_open: Signal<bool>,
@@ -1152,6 +1162,8 @@ impl WorkbenchUi {
             tier_cutaway: Signal::new(0),
             slice_z: Signal::new(1.0_f32),
             guide_alpha: Signal::new(prefs.guide_alpha),
+            explode_factor: Signal::new(0.0_f32),
+            build_plate_preview: Signal::new(false),
             show_flywheel_toggle: Signal::new(prefs.show_flywheel),
             show_contacts_toggle: Signal::new(prefs.show_contacts),
             phases_open: Signal::new(true),
@@ -1655,6 +1667,82 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
     }
 }
 
+fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (spec, default_name) = {
+        let st = state.borrow();
+        let s = st.world.spec().clone();
+        let base = s.name.replace(' ', "_");
+        (s, format!("{base}_pdk2.gds"))
+    };
+    let opts = GdsiiExportOptions::for_spec(&spec);
+    let gds_bytes = export_pdk2_gdsii(&spec, opts.clone());
+    let summary = match parse_and_validate_gdsii(&gds_bytes, opts.rules) {
+        Ok(audit) => format!(
+            "{} polygons, {:.1} × {:.1} µm",
+            audit.polygon_count,
+            audit.die_width_um(),
+            audit.die_height_um()
+        ),
+        Err(err) => {
+            ui.toasts.error(format!("GDSII self-check failed: {err}"));
+            return;
+        }
+    };
+    match platform_io::save_binary_file(
+        "Export PDK-2 Binary GDSII Mask",
+        &default_name,
+        "GDSII Stream",
+        "gds",
+        "application/octet-stream",
+        &gds_bytes,
+    ) {
+        Ok(Some(name)) => {
+            ui.toasts.success(format!("Exported {name} ({summary})"));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts.error(format!("GDSII export failed: {err}"));
+        }
+    }
+}
+
+fn export_svg_mask_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (spec, default_name) = {
+        let st = state.borrow();
+        let s = st.world.spec().clone();
+        let base = s.name.replace(' ', "_");
+        (s, format!("{base}_pdk2_masks.svg"))
+    };
+    let opts = GdsiiExportOptions::for_spec(&spec);
+    let svg = export_pdk2_svg_masks(&spec, opts);
+    match platform_io::save_text_file(
+        "Export PDK-2 Multi-Layer SVG Mask",
+        &default_name,
+        "SVG Vector Mask",
+        "svg",
+        "image/svg+xml",
+        &svg,
+    ) {
+        Ok(Some(name)) => {
+            ui.toasts.success(format!("Exported {name}"));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts.error(format!("SVG mask export failed: {err}"));
+        }
+    }
+}
+
+fn set_build_plate_preview(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, enabled: bool) {
+    ui.build_plate_preview.set(enabled);
+    {
+        let mut st = state.borrow_mut();
+        st.settings.build_plate_preview = enabled;
+        st.reset_camera();
+    }
+    ui.bump_hud();
+}
+
 fn toggle_play_pause(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     let next_playing = {
         let mut st = state.borrow_mut();
@@ -1878,6 +1966,7 @@ fn build_steric_menu_bar(
     let show_flywheel = ui.show_flywheel_toggle.get();
     let show_contacts = ui.show_contacts_toggle.get();
     let show_guides = ui.guide_alpha.get() > 0.01;
+    let build_plate_preview = ui.build_plate_preview.get();
     let _circuit_rev = ui.circuit_rev.get();
     let _color = ui.color_select.get();
     let _prefs_open = ui.prefs.open.get();
@@ -1901,6 +1990,7 @@ fn build_steric_menu_bar(
         show_flywheel,
         show_contacts,
         show_guides,
+        build_plate_preview,
         has_clearable_state,
     };
 
@@ -1916,6 +2006,12 @@ fn build_steric_menu_bar(
         })),
         export_split_stl: Rc::new(clone!([state, ui], move || {
             export_stl_dialog(&state, &ui, true);
+        })),
+        export_gdsii: Rc::new(clone!([state, ui], move || {
+            export_gdsii_dialog(&state, &ui);
+        })),
+        export_svg_masks: Rc::new(clone!([state, ui], move || {
+            export_svg_mask_dialog(&state, &ui);
         })),
         open_preferences: Rc::new(clone!([state, ui], move || {
             open_preferences_dialog(&state, &ui);
@@ -1953,6 +2049,10 @@ fn build_steric_menu_bar(
         })),
         toggle_guides: Rc::new(clone!([state, ui], move || {
             toggle_guides_overlay(&state, &ui);
+        })),
+        toggle_build_plate_preview: Rc::new(clone!([state, ui], move || {
+            let next = !ui.build_plate_preview.get_untracked();
+            set_build_plate_preview(&state, &ui, next);
         })),
         reset_camera: Rc::new(clone!([state, ui], move || {
             if ui.any_modal_open() {
@@ -2379,6 +2479,16 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                                 export_stl_dialog(&state, &ui, true);
                             }))
                             .into(),
+                        menu_item("Export PDK-2 GDSII Mask…")
+                            .action(clone!([state, ui], move || {
+                                export_gdsii_dialog(&state, &ui);
+                            }))
+                            .into(),
+                        menu_item("Export PDK-2 SVG Mask…")
+                            .action(clone!([state, ui], move || {
+                                export_svg_mask_dialog(&state, &ui);
+                            }))
+                            .into(),
                         menu_separator(),
                         menu_item("Preferences…")
                             .shortcut(Shortcut::new(Modifier::Primary, Key::Comma))
@@ -2394,7 +2504,7 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             if is_open {
                 menu_btn
             } else {
-                Tooltip::new("File: Verilog RTL, open JSON, or export STL")
+                Tooltip::new("File: Verilog RTL, open JSON, or export STL / GDSII / SVG")
                     .key("tb-file-menu-tip")
                     .placement(Alignment::Bottom)
                     .trigger(menu_btn)
@@ -2701,8 +2811,11 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                         let cur_tier = ui.tier_cutaway.get();
                         let cur_z = ui.slice_z.get();
                         let cur_g = ui.guide_alpha.get();
+                        let cur_explode = ui.explode_factor.get();
+                        let cur_plate = ui.build_plate_preview.get();
                         let cur_fw = ui.show_flywheel_toggle.get();
                         let cur_ct = ui.show_contacts_toggle.get();
+                        let _rev = ui.circuit_rev.get();
                         let (eff_z_min, eff_z_max) = match cur_tier {
                             1 => (0.0_f32, 0.48_f32),
                             2 => (0.48_f32, 1.0_f32),
@@ -2713,10 +2826,12 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                             st.settings.slice_z_min = eff_z_min;
                             st.settings.slice_z = eff_z_max;
                             st.settings.guide_alpha = cur_g;
+                            st.settings.explode_factor = cur_explode;
+                            st.settings.build_plate_preview = cur_plate;
                             st.settings.show_flywheel = cur_fw;
                             st.settings.show_contacts = cur_ct;
                         }
-                        vstack([
+                        let mut rows: Vec<View> = vec![
                             hstack([
                                 label("3D Tier Cutaway").caption().secondary().build(),
                                 spacer().into(),
@@ -2726,9 +2841,12 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                                         .icon(icons::RESET)
                                         .build()
                                         .on_click(clone!([state, ui], move || {
+                                            let was_plate = ui.build_plate_preview.get_untracked();
                                             ui.tier_cutaway.set(0);
                                             ui.slice_z.set(1.0);
                                             ui.guide_alpha.set(0.22);
+                                            ui.explode_factor.set(0.0);
+                                            ui.build_plate_preview.set(false);
                                             ui.show_flywheel_toggle.set(true);
                                             ui.show_contacts_toggle.set(true);
                                             {
@@ -2736,8 +2854,13 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                                                 st.settings.slice_z_min = 0.0;
                                                 st.settings.slice_z = 1.0;
                                                 st.settings.guide_alpha = 0.22;
+                                                st.settings.explode_factor = 0.0;
+                                                st.settings.build_plate_preview = false;
                                                 st.settings.show_flywheel = true;
                                                 st.settings.show_contacts = true;
+                                                if was_plate {
+                                                    st.reset_camera();
+                                                }
                                             }
                                             ui.bump_hud();
                                         }))
@@ -2783,6 +2906,27 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                                 .with_style(|s| s.min_height(20.0)),
                             hstack([
                                 Tooltip::new(
+                                    "Separate mechanical tiers, vertical couplers, guide frames, and camshaft for inspection",
+                                )
+                                .trigger(label("Explode Assembly").caption().build())
+                                .build(),
+                                spacer().into(),
+                                label(format!("{:.0}%", cur_explode * 100.0))
+                                    .caption()
+                                    .monospace()
+                                    .tabular_nums()
+                                    .secondary()
+                                    .build(),
+                            ])
+                            .align(AlignItems::Center)
+                            .build(),
+                            slider(&ui.explode_factor)
+                                .key("explode-assembly-slider")
+                                .range(0.0, 1.0)
+                                .build()
+                                .with_style(|s| s.min_height(20.0)),
+                            hstack([
+                                Tooltip::new(
                                     "Adjust translucency of stationary guide rails and housing frames",
                                 )
                                 .trigger(label("Guide X-Ray").caption().build())
@@ -2805,45 +2949,169 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
                             with_control_size(ControlSize::Small, || {
                                 hstack([
                                     Tooltip::new(
-                                        "Show or hide the 3D flywheel rotor and eccentric camshaft drive (G)",
+                                        "Arrange flat-bed printable plates on a Z=0 build bed for 3D-print inspection",
                                     )
-                                    .trigger(label("Flywheel & camshaft").caption().secondary().build())
+                                    .trigger(label("Build-Plate Preview").caption().secondary().build())
                                     .build()
                                     .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                                    toggle(&ui.show_flywheel_toggle, "")
+                                    toggle(&ui.build_plate_preview, "")
                                         .on_change(clone!([state, ui], move |enabled| {
-                                            set_flywheel_overlay(&state, &ui, enabled, false);
+                                            set_build_plate_preview(&state, &ui, enabled);
                                         }))
-                                        .build(),
+                                        .build()
+                                        .key("build-plate-preview-toggle"),
                                 ])
                                 .align(AlignItems::Center)
                                 .gap(Space::Sm)
                                 .build()
                                 .fill_width()
                             }),
-                            with_control_size(ControlSize::Small, || {
+                        ];
+
+                        if cur_plate {
+                            let theme = ThemeContext::current_theme();
+                            let tc = theme.colors();
+                            let (bom_plates, mm_per_stroke, clearance_mm) = {
+                                let st = state.borrow();
+                                let mm = match st.material {
+                                    MaterialPreset::PolymerMm => {
+                                        (st.world.spec().scale.length_m * 1000.0) as f32
+                                    }
+                                    MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm => {
+                                        4.0
+                                    }
+                                };
+                                let opts = StlExportOptions {
+                                    mm_per_stroke: mm,
+                                    ..StlExportOptions::default()
+                                };
+                                (
+                                    compute_split_plate_bom(st.world.spec(), opts),
+                                    opts.mm_per_stroke,
+                                    opts.clearance_mm,
+                                )
+                            };
+                            let all_fit = bom_plates.iter().all(|p| p.fits_220mm_bed);
+                            let mut bom_rows: Vec<View> = vec![
                                 hstack([
-                                    Tooltip::new(
-                                        "Show or hide active 3D steric contact highlight markers",
-                                    )
-                                    .trigger(label("Contact markers").caption().secondary().build())
+                                    label("Build-Plate BOM").caption().build(),
+                                    spacer().into(),
+                                    badge(if all_fit {
+                                        "≤ 220×220 mm"
+                                    } else {
+                                        "Over 220 mm"
+                                    })
+                                    .variant(if all_fit {
+                                        BadgeVariant::Success
+                                    } else {
+                                        BadgeVariant::Warning
+                                    })
                                     .build()
-                                    .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
-                                    toggle(&ui.show_contacts_toggle, "")
-                                        .on_change(clone!([state, ui], move |enabled| {
-                                            set_contacts_overlay(&state, &ui, enabled);
-                                        }))
-                                        .build(),
+                                    .with_style(|s| s.flex_shrink(0.0)),
                                 ])
                                 .align(AlignItems::Center)
-                                .gap(Space::Sm)
+                                .gap(Space::Xs)
                                 .build()
-                                .fill_width()
-                            }),
-                        ])
-                        .gap(Space::Xs)
-                        .build()
-                        .fill_width()
+                                .fill_width(),
+                            ];
+                            for plate in &bom_plates {
+                                bom_rows.push(
+                                    hstack([
+                                        label(&plate.label)
+                                            .caption()
+                                            .secondary()
+                                            .truncate()
+                                            .build()
+                                            .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                        label(format!(
+                                            "{:.0}×{:.0} mm",
+                                            plate.width_mm, plate.depth_mm
+                                        ))
+                                        .caption()
+                                        .monospace()
+                                        .tabular_nums()
+                                        .build()
+                                        .with_style(|s| s.flex_shrink(0.0)),
+                                    ])
+                                    .align(AlignItems::Center)
+                                    .gap(Space::Xs)
+                                    .build()
+                                    .with_style(|s| s.min_height(16.0))
+                                    .fill_width(),
+                                );
+                            }
+                            bom_rows.push(
+                                label(format!(
+                                    "Scale {mm_per_stroke:.1} mm/stroke · Clearance {clearance_mm:.2} mm"
+                                ))
+                                .caption()
+                                .monospace()
+                                .tabular_nums()
+                                .secondary()
+                                .truncate()
+                                .build()
+                                .with_style(|s| s.min_height(16.0))
+                                .fill_width(),
+                            );
+                            rows.push(
+                                vstack(bom_rows)
+                                    .gap(Space::Px(3.0))
+                                    .build()
+                                    .key("build-plate-bom-card")
+                                    .with_style(|s| {
+                                        s.padding_inline(Space::Xs)
+                                            .padding_block(Space::Px(5.0))
+                                            .background(tc.surface_elevated)
+                                            .border(1.0, tc.border)
+                                            .corner_radius(Radius::Sm)
+                                    })
+                                    .fill_width(),
+                            );
+                        }
+
+                        rows.push(with_control_size(ControlSize::Small, || {
+                            hstack([
+                                Tooltip::new(
+                                    "Show or hide the 3D flywheel rotor and eccentric camshaft drive (G)",
+                                )
+                                .trigger(label("Flywheel & camshaft").caption().secondary().build())
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                toggle(&ui.show_flywheel_toggle, "")
+                                    .on_change(clone!([state, ui], move |enabled| {
+                                        set_flywheel_overlay(&state, &ui, enabled, false);
+                                    }))
+                                    .build(),
+                            ])
+                            .align(AlignItems::Center)
+                            .gap(Space::Sm)
+                            .build()
+                            .fill_width()
+                        }));
+                        rows.push(with_control_size(ControlSize::Small, || {
+                            hstack([
+                                Tooltip::new(
+                                    "Show or hide active 3D steric contact highlight markers",
+                                )
+                                .trigger(label("Contact markers").caption().secondary().build())
+                                .build()
+                                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                                toggle(&ui.show_contacts_toggle, "")
+                                    .on_change(clone!([state, ui], move |enabled| {
+                                        set_contacts_overlay(&state, &ui, enabled);
+                                    }))
+                                    .build(),
+                            ])
+                            .align(AlignItems::Center)
+                            .gap(Space::Sm)
+                            .build()
+                            .fill_width()
+                        }));
+
+                        vstack(rows)
+                            .gap(Space::Xs)
+                            .build()
+                            .fill_width()
                     }),
                 ))
         }),
@@ -6356,6 +6624,89 @@ mod tests {
                 res.is_ok(),
                 "coupled mechanisms sidebar layout failed at {w}x{h} (dark={dark}): {res:?}"
             );
+        }
+    }
+
+    #[test]
+    fn workbench_layout_exploded_and_build_plate_preview_bom() {
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            // 1. Exploded Assembly slider active inside expanded 3D Cutaway & Guides.
+            {
+                let state = Rc::new(RefCell::new(
+                    WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+                ));
+                let ui = WorkbenchUi::new(0, Some(0));
+                ui.cutaway_open.set(true);
+                ui.explode_factor.set(0.65);
+                ui.build_plate_preview.set(false);
+                let build = || {
+                    let placeholder = View::new().fill_width().fill_height();
+                    build_workbench_shell(&state, &ui, placeholder)
+                };
+                let root = if dark {
+                    with_dark_theme(build)
+                } else {
+                    with_light_theme(build)
+                };
+                let mut tree = ViewTree::new(root)
+                    .unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+                let res = tree.compute_layout(w, h);
+                assert!(
+                    res.is_ok(),
+                    "exploded assembly layout failed at {w}x{h} (dark={dark}): {res:?}"
+                );
+                let slider_bounds = tree
+                    .find_view_by_key("explode-assembly-slider")
+                    .and_then(|id| tree.get_bounds(id))
+                    .expect("explode-assembly-slider must exist when cutaway is open");
+                assert!(
+                    slider_bounds.width >= 80.0 && slider_bounds.height >= 16.0,
+                    "explode-assembly-slider collapsed at {w}x{h}: {slider_bounds:?}"
+                );
+                assert!(
+                    (state.borrow().settings.explode_factor - 0.65).abs() < 1e-5,
+                    "ViewSettings::explode_factor should sync from UI signal"
+                );
+            }
+
+            // 2. Build-Plate Preview enabled showing the 4-plate BOM card.
+            {
+                let state = Rc::new(RefCell::new(
+                    WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+                ));
+                let ui = WorkbenchUi::new(2, Some(0));
+                ui.cutaway_open.set(true);
+                ui.build_plate_preview.set(true);
+                state.borrow_mut().material = MaterialPreset::PolymerMm;
+                let build = || {
+                    let placeholder = View::new().fill_width().fill_height();
+                    build_workbench_shell(&state, &ui, placeholder)
+                };
+                let root = if dark {
+                    with_dark_theme(build)
+                } else {
+                    with_light_theme(build)
+                };
+                let mut tree = ViewTree::new(root)
+                    .unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+                let res = tree.compute_layout(w, h);
+                assert!(
+                    res.is_ok(),
+                    "build-plate preview BOM layout failed at {w}x{h} (dark={dark}): {res:?}"
+                );
+                let bom_bounds = tree
+                    .find_view_by_key("build-plate-bom-card")
+                    .and_then(|id| tree.get_bounds(id))
+                    .expect("build-plate-bom-card must exist when build_plate_preview is enabled");
+                assert!(
+                    bom_bounds.width >= 100.0 && bom_bounds.height >= 60.0,
+                    "build-plate-bom-card collapsed at {w}x{h}: {bom_bounds:?}"
+                );
+                assert!(
+                    state.borrow().settings.build_plate_preview,
+                    "ViewSettings::build_plate_preview should sync from UI signal"
+                );
+            }
         }
     }
 }

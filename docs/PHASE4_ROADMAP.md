@@ -1,6 +1,6 @@
 # `steric` — Phase 4 Roadmap (Autonomous Mechanical Computing, Atomistic Co-Design & Foundry Tapeout)
 
-> **Status:** Active — **P4-A & P4-B Complete**, ready for **P4-C** (Follow-on to M1–M11, Reversible Milestones R1–R5, Phase 2 P1–P4, and Phase 3 P3-A–P3-D)
+> **Status:** Active — **P4-A, P4-B & P4-D Complete**, remaining: **P4-C** (Follow-on to M1–M11, Reversible Milestones R1–R5, Phase 2 P1–P4, and Phase 3 P3-A–P3-D)
 
 ---
 
@@ -57,8 +57,16 @@ P4-A (Closed-Loop eutactic <-> steric Material Ingestion & Anharmonic Steric Con
 
 ---
 
-## P4-D — Foundry & Desktop Fab Tapeout (`PDK-2` Binary GDSII + SVG Masks & Exploded Assembly Viewer)
+## P4-D — Foundry & Desktop Fab Tapeout (`PDK-2` Binary GDSII + SVG Masks & Exploded Assembly Viewer) ✅ Complete
 
-- Add pure-Rust binary **GDSII (`.gds`)** + multi-layer **SVG** lithographic mask exporter for `PDK-2` Silicon MEMS (SOI device silicon + drawn folded-beam flexures + electrostatic comb-drive fingers, sacrificial oxide vias, upper structural layer, anchor bond pads), verified by a binary GDSII parser round-trip test.
-- Add an **Exploded Assembly** slider and build-plate preview mode (`plate_frame`, `plate_rods`, `plate_camshaft`, `plate_clearance_coupon` + BOM/clearance readout) in `steric-app` for `PolymerMm` kits.
-- **Verification Gate (P4-D):** Exported `PDK-2` `cuccaro1.gds` passes binary GDSII structural/layer validation matching `Pdk2MemsRules` clearances; exploded view & plate preview pass headless layout and WGSL checks.
+**Shipped Results:**
+- **Pure-Rust Binary GDSII v6.0 (`.gds`) + Multi-Layer SVG Mask Exporter (`crates/steric-eda/src/gdsii.rs`):**
+  - Implemented standards-compliant GDSII Stream Format v6.0 binary writer (`HEADER`, `BGNLIB`, `LIBNAME`, `UNITS` with `1 nm` database unit / `1e-3 µm` user unit, `BGNSTR`, `STRNAME`, closed 5-point `BOUNDARY` `i32` polygons, `ENDEL`, `ENDSTR`, `ENDLIB`, big-endian Excess-64 `REAL8` codec), matching color-coded 5-layer SVG lithographic mask exporter (`export_pdk2_svg_masks` with die dimensions, layer legend, and calibrated `µm` scale bar), and round-trip binary parser/validator (`parse_and_validate_gdsii` → `GdsiiAudit`).
+  - Emits the full 5-layer `PDK-2` SOI Silicon MEMS stack (`1/0` SOI Device Silicon, `2/0` Folded-Beam Compliant Flexures, `3/0` Interdigitated Electrostatic Comb-Drive Fingers, `4/0` Sacrificial Oxide Release Windows & Anchor Vias, `5/0` Wire-Bond Pads & Perimeter Die Seal-Ring Frame) honoring `Pdk2MemsRules::soi_2um()` (`min_beam_width >= 0.25 µm`, release gap `>= 0.35 µm`).
+  - Wired `--export-gds FILE.gds` and `--export-svg FILE.svg` into `steric-eda`, added cross-platform binary save (`platform_io::save_binary_file`), and wired **Export PDK-2 GDSII Mask…** & **Export PDK-2 SVG Mask…** into `steric-app`'s File dropdown and native platform File menu.
+- **Exploded Assembly Slider & Z=0 Build-Plate Preview (`crates/steric-app/src/`):**
+  - Extended `ViewSettings` with `explode_factor` (`0.0..=1.0`) and `build_plate_preview`, driving GPU-side vertical Z-layer separation (stationary guides, Tier-0 rods, Z-couplers, Tier-1 mirror rods, and lateral camshaft pull-out) and a flat `Z = 0` 4-plate build-bed preview (`plate_frame`, `plate_rods`, `plate_camshaft`, `plate_clearance_coupon`) in `renderer.rs` + `shaders.wgsl`.
+  - Added **Explode Assembly** (`0%–100%`), **Build-Plate Preview**, and a live 4-plate **Build-Plate BOM** card (`<= 220×220 mm` bed-fit badge, per-plate millimeter footprints, and active scale/clearance via `compute_split_plate_bom`) inside `3D Cutaway & Guides`, plus `View → Build-Plate Preview` in `menu.rs`.
+- **Verified P4-D Gates:**
+  - `gdsii::tests::pdk2_cuccaro1_gdsii_roundtrip_and_svg_masks_pass_all_rules`: exported `PDK-2` `cuccaro1.gds` (`166,178` bytes, `2,594` closed polygons across all 5 layers, `167.96 × 89.28 µm` die, `0.250 µm` min feature width, `0` unclosed/zero-area/min-width violations, `PDK-2 PASS`) and `163,149`-byte multi-layer SVG mask set; `pdk2_shift_register_gdsii_roundtrip_and_svg_masks_pass_all_rules` and `real8_excess64_roundtrip_matches_gdsii_spec_vectors` pass cleanly.
+  - `renderer::tests::exploded_assembly_layers_separate_monotonically_and_build_plate_is_grounded`, `renderer::tests::wgsl_shader_parses_and_validates`, and `tests::workbench_layout_exploded_and_build_plate_preview_bom` (`960×600` & `1360×840`, dark & light) all pass cleanly alongside zero-warning clippy and `wasm32-unknown-unknown` builds.

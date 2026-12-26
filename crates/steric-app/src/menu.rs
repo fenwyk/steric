@@ -31,6 +31,8 @@ pub struct MenuSnapshot {
     pub show_contacts: bool,
     /// Whether guide rails are visible (`guide_alpha > 0.01`).
     pub show_guides: bool,
+    /// Whether the flat Z=0 3D-printer build-plate preview layout is active.
+    pub build_plate_preview: bool,
     /// Whether any rod selection, filter text, or timeline scrub is active.
     pub has_clearable_state: bool,
 }
@@ -45,6 +47,10 @@ pub struct MenuCallbacks {
     pub export_stl: Rc<dyn Fn()>,
     /// Export flat-bed split-plate STL kit.
     pub export_split_stl: Rc<dyn Fn()>,
+    /// Export `PDK-2` binary GDSII v6.0 lithographic mask stream (`.gds`).
+    pub export_gdsii: Rc<dyn Fn()>,
+    /// Export `PDK-2` multi-layer color-coded SVG lithographic mask plot (`.svg`).
+    pub export_svg_masks: Rc<dyn Fn()>,
     /// Open Preferences modal.
     pub open_preferences: Rc<dyn Fn()>,
     /// Clear active selection, rod filter, or timeline scrub.
@@ -61,6 +67,8 @@ pub struct MenuCallbacks {
     pub toggle_contacts: Rc<dyn Fn()>,
     /// Toggle guide-rail X-ray visibility (`0.0` ↔ `0.22`).
     pub toggle_guides: Rc<dyn Fn()>,
+    /// Toggle flat Z=0 3D-printer build-plate preview layout.
+    pub toggle_build_plate_preview: Rc<dyn Fn()>,
     /// Fit / reset 3D camera bounds.
     pub reset_camera: Rc<dyn Fn()>,
     /// Toggle bottom analysis drawer.
@@ -108,6 +116,12 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
                     Key::E,
                 ))
                 .action(move || (cb.export_split_stl)())
+                .into(),
+            menu_item("Export PDK-2 GDSII Mask…")
+                .action(move || (cb.export_gdsii)())
+                .into(),
+            menu_item("Export PDK-2 SVG Mask…")
+                .action(move || (cb.export_svg_masks)())
                 .into(),
             menu_separator(),
             menu_item("Preferences…")
@@ -177,6 +191,10 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
             menu_item("Show Guide Rails")
                 .checked(snap.show_guides)
                 .action(move || (cb.toggle_guides)())
+                .into(),
+            menu_item("Build-Plate Preview")
+                .checked(snap.build_plate_preview)
+                .action(move || (cb.toggle_build_plate_preview)())
                 .into(),
             menu_separator(),
             menu_item("Reset Camera")

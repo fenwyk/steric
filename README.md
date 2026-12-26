@@ -18,7 +18,7 @@ Mechanical computing has always been stuck between two extremes: atomistic molec
 - **Compile Verilog, Yosys, RevLib, Pendulum ASM, or Janus directly to 3D rods** — Synthesize combinational and sequential RTL, automated Bennett reversible circuits, or structured **Janus** reversible programs (`procedure`/`call`/`uncall`, `local`/`delocal`, `if/fi`, `from/until`, SRAM) into DRC-clean 2-Tier 3D Mirror layouts.
 - **Simulate up to `1,000,000` rods on GPU with live flywheel coupling** — Zero-scatter WGSL WebGPU compute drives BAOAB Langevin dynamics, cubic anharmonic steric contacts, and coupled $Q = 10^6$ resonant flywheels directly into the 3D CAD viewport (`71+ fps` live on `100k` rods, `265.8 M rod-steps/s` on `1M` rods).
 - **Run, reverse, and inspect live in 3D** — Flip a single physical `DIR` lever to run an autonomous stored-program CPU forward and backward to its exact initial register + SRAM state, drive input latches with a physically coupled 6-DOF diamondoid Stewart Platform hexapod (`--hexapod`), couple output rods to spinning molecular sorting rotors, linear valves, articulated robotic arms, and data-driven JSON visual rigs (`CircuitSpec::mechanisms`), slice Forward/Mirror tiers, scrub timelines, sweep adiabatic curves, and monitor the live **Landauer Gauge** (`Q_diss / kT ln 2`).
-- **Export print-and-crank hardware or share in the browser** — Pack watertight `<= 220×220 mm` flat-bed STL kits (with elephant-foot chamfers, keyed eccentric camshafts, snap-fit housings, and a rod-clearance coupon) or deploy the zero-install **`2.86 MiB`** gzipped WebGPU showcase ([`web/`](web/)).
+- **Export foundry MEMS masks, print-and-crank hardware, or share in the browser** — Tape out pure-Rust binary **GDSII v6.0** (`.gds`) + multi-layer **SVG** lithographic masks for `PDK-2` SOI silicon MEMS (`1 nm` DB unit, 5-layer stack), preview flat-bed build plates or exploded 3D tiers live in the workbench, pack watertight `<= 220×220 mm` flat-bed STL kits (with elephant-foot chamfers, keyed eccentric camshafts, snap-fit housings, and a rod-clearance coupon), or deploy the zero-install **`2.86 MiB`** gzipped WebGPU showcase ([`web/`](web/)).
 
 > **`steric` + [`eutactic`](https://github.com/fenwyk/eutactic):** `eutactic` is the physical atomistic layer underneath `steric`. Author, verify, and calibrate `10³–4×10⁶`-atom mechanisms in `eutactic` and drop the exported material JSON directly into `steric` (`--material-json`) for closed-loop stiffness, anharmonic PMF, mass, and phonon-drag fidelity.
 
@@ -51,9 +51,9 @@ cargo run --release -p steric-eda --bin steric-eda -- --janus program.janus --ci
 cargo run --release -p steric-eda --bin steric-eda -- --yosys design.json --bennett --circuit design_rev.json
 cargo run --release -p steric-eda --bin steric-eda -- --real circuit.real --circuit circuit_rev.json
 
-# Target PDK-1 Merkle rotary linkages or PDK-2 monolithic SOI silicon MEMS flexures
+# Target PDK-1 Merkle rotary linkages or PDK-2 monolithic SOI silicon MEMS flexures (+ GDSII/SVG tapeout)
 cargo run --release -p steric-eda --bin steric-eda -- --builtin rev_risc4 --pdk pdk1 --circuit rev_risc4_pdk1.json
-cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --pdk pdk2
+cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --pdk pdk2 --export-gds cuccaro1.gds --export-svg cuccaro1_masks.svg
 
 # Ingest calibrated LAMMPS AIREBO or eutactic neural Δ-NN material profiles
 cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material-json data/calibration/eutactic_pdk0_delta_300k.json
@@ -89,14 +89,15 @@ Conventional mechanical logic slams against two physical walls: static bistable 
 | `1,000,000`-rod coupled flywheel fabric (`1M` interlocks) | **`265.8 M rod-steps/s`** | Apple M4 Metal (`98,690` live contacts, zero NaNs) |
 | LAMMPS `AIREBO` H-diamond(100) anharmonic wall fit | **`0.83%` RMSE** (`R² = 0.99911`) | `3.8×` tighter than linear wall (`3.14%` RMSE) |
 | Printable Desktop Fab `--split-plates` (`rev_fredkin`, `cuccaro1`) | **`0` open / non-manifold edges** | Fits `<= 220×220 mm` bed, `z_min = 0.00 mm` |
+| `PDK-2` SOI Silicon MEMS GDSII v6.0 tapeout (`cuccaro1.gds`) | **`2,594` closed polygons, 5 layers** | `167.96 × 89.28 µm` die, `0.250 µm` min width (`PDK-2 PASS`) |
 
 ## Workspace
 
 | Crate / Dir | Role | Highlights |
 | --- | --- | --- |
 | **`steric-sim`** | Headless Mechanical SPICE & WGSL GPU compute | SI/reduced BAOAB Langevin & Velocity-Verlet solver, cubic anharmonic 2D rounded-box steric SDF, 3 clocking topologies, coupled $Q = 10^6$ resonant flywheel, TMR/parity entropy-scrub checkpoints, `DiamondNm` / `SiliconMemsUm` / `PolymerMm` regimes, `wgpu 31` zero-scatter CSR compute (`1M+` rods), and `steric-calibrate` / `steric-bench` CLIs. |
-| **`steric-eda`** | Reversible & RTL mechanical EDA compiler | Built-in Verilog RTL, **Janus** structured reversible compiler, **Pendulum ASM** assembler, Yosys JSON + Bennett synthesis, RevLib `.real` I/O, parameterized mechanical SRAM (`rev_sram`), streaming & autonomous stored-program CPUs, 2-Tier 3D Mirror P&R (`PDK-0` / `PDK-1` / `PDK-2`), swept-AABB + MEMS + uncompute DRC, and watertight `--split-plates` STL export. |
-| **`steric-app`** | Interactive 3D CAD workbench | `lumina-ui` + shared-device `wgpu 31` instanced CAD viewport with toggleable live 3D flywheel rotor & eccentric camshaft (`G`), zero-copy GPU compute (`71+ fps` at `100k` rods), native platform menu bar (`File`/`Edit`/`View`/`Simulation`/`Help`), persisted **Preferences** (`⌘,`) & **Keyboard Shortcuts** directory (`⌘/` / `?`), **Lattice** theme (Dark / Light / High Contrast, shared with `eutactic`), syntax-highlighted Verilog / Pendulum ASM / Janus editors, Tier Cutaway, **Landauer Gauge**, **Flywheel Scope**, and native/browser JSON + `.zip` STL I/O. |
+| **`steric-eda`** | Reversible & RTL mechanical EDA compiler | Built-in Verilog RTL, **Janus** structured reversible compiler, **Pendulum ASM** assembler, Yosys JSON + Bennett synthesis, RevLib `.real` I/O, parameterized mechanical SRAM (`rev_sram`), streaming & autonomous stored-program CPUs, 2-Tier 3D Mirror P&R (`PDK-0` / `PDK-1` / `PDK-2`), swept-AABB + MEMS + uncompute DRC, `PDK-2` binary GDSII v6.0 + multi-layer SVG masks, and watertight `--split-plates` STL export. |
+| **`steric-app`** | Interactive 3D CAD workbench | `lumina-ui` + shared-device `wgpu 31` instanced CAD viewport with toggleable live 3D flywheel rotor & eccentric camshaft (`G`), zero-copy GPU compute (`71+ fps` at `100k` rods), native platform menu bar (`File`/`Edit`/`View`/`Simulation`/`Help`), persisted **Preferences** (`⌘,`) & **Keyboard Shortcuts** directory (`⌘/` / `?`), **Lattice** theme (Dark / Light / High Contrast, shared with `eutactic`), syntax-highlighted Verilog / Pendulum ASM / Janus editors, Tier Cutaway, Exploded Assembly slider & Z=0 Build-Plate Preview + BOM, **Landauer Gauge**, **Flywheel Scope**, and native/browser JSON / `.zip` STL / `.gds` / `.svg` I/O. |
 | **`web/`** | Browser WebGPU showcase | Zero-install `wasm32-unknown-unknown` Trunk bundle (`2.86 MiB` gzipped) with a floating **Guided Tour** (`?tour=pendulum\|streaming\|mems\|gpu100k`). |
 
 ## Documentation
