@@ -297,6 +297,7 @@ impl RetractileBuilder {
             drives: self.drives,
             interlocks: self.interlocks,
             guides: self.guides,
+            steric_wall_law: crate::steric::StericWallLaw::Linear,
         }
     }
 }
@@ -744,6 +745,7 @@ pub fn build_reversible_pipelined_ring(
         drives,
         interlocks,
         guides,
+        steric_wall_law: crate::steric::StericWallLaw::Linear,
     }
 }
 

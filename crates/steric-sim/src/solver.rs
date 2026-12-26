@@ -119,7 +119,7 @@ use crate::checkpoint::{
 };
 use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
 use crate::model::{CircuitSpec, DriveKind, Regime};
-use crate::steric::{StericContact, eval_steric_box};
+use crate::steric::{StericContact, eval_steric_box_with_cubic};
 use crate::units::UnitScale;
 
 /// Validation or runtime errors returned by [`SimWorld`].
@@ -319,6 +319,7 @@ struct CompiledInterlock {
     b_range: [f64; 2],
     bevel_radius: f64,
     stiffness: f64,
+    cubic_stiffness: f64,
     tan_pressure: f64,
     world_anchor: [f32; 3],
 }
@@ -335,6 +336,7 @@ struct CsrInterlockEntry {
     b_range: [f64; 2],
     bevel_radius: f64,
     stiffness: f64,
+    cubic_stiffness: f64,
 }
 
 /// Live reduced-order physical simulation world.
@@ -507,6 +509,8 @@ impl SimWorld {
                     segment: il.seg_b,
                 });
             }
+            let k_red = scale.stiffness_to_reduced(il.stiffness_npm);
+            let k3_red = k_red * spec.steric_wall_law.cubic_ratio();
             interlocks.push(CompiledInterlock {
                 interlock_idx: idx,
                 seg_a: ra.seg_start + il.seg_a,
@@ -514,7 +518,8 @@ impl SimWorld {
                 a_range: il.a_range,
                 b_range: il.b_range,
                 bevel_radius: il.bevel_radius,
-                stiffness: scale.stiffness_to_reduced(il.stiffness_npm),
+                stiffness: k_red,
+                cubic_stiffness: k3_red,
                 tan_pressure: il.pressure_angle_rad.tan().abs(),
                 world_anchor: il.world_anchor,
             });
@@ -540,6 +545,7 @@ impl SimWorld {
                 b_range: [0.0; 2],
                 bevel_radius: 0.0,
                 stiffness: 0.0,
+                cubic_stiffness: 0.0,
             };
             csr_offsets[total_segs]
         ];
@@ -553,6 +559,7 @@ impl SimWorld {
                 b_range: il.b_range,
                 bevel_radius: il.bevel_radius,
                 stiffness: il.stiffness,
+                cubic_stiffness: il.cubic_stiffness,
             };
             csr_cursor[il.seg_a] += 1;
 
@@ -564,6 +571,7 @@ impl SimWorld {
                 b_range: il.b_range,
                 bevel_radius: il.bevel_radius,
                 stiffness: il.stiffness,
+                cubic_stiffness: il.cubic_stiffness,
             };
             csr_cursor[il.seg_b] += 1;
         }
@@ -1604,13 +1612,14 @@ impl SimWorld {
                             {
                                 continue;
                             }
-                            let c = eval_steric_box(
+                            let c = eval_steric_box_with_cubic(
                                 qa,
                                 qb,
                                 entry.a_range,
                                 entry.b_range,
                                 entry.bevel_radius,
                                 entry.stiffness,
+                                entry.cubic_stiffness,
                             );
                             if c.penetration > 0.0 {
                                 u_acc += 0.5 * c.energy;
@@ -1639,13 +1648,14 @@ impl SimWorld {
                         {
                             continue;
                         }
-                        let c = eval_steric_box(
+                        let c = eval_steric_box_with_cubic(
                             qa,
                             qb,
                             entry.a_range,
                             entry.b_range,
                             entry.bevel_radius,
                             entry.stiffness,
+                            entry.cubic_stiffness,
                         );
                         if c.penetration > 0.0 {
                             u_steric += 0.5 * c.energy;
@@ -1673,13 +1683,14 @@ impl SimWorld {
                     {
                         continue;
                     }
-                    let c = eval_steric_box(
+                    let c = eval_steric_box_with_cubic(
                         qa,
                         qb,
                         entry.a_range,
                         entry.b_range,
                         entry.bevel_radius,
                         entry.stiffness,
+                        entry.cubic_stiffness,
                     );
                     if c.penetration > 0.0 {
                         u_steric += 0.5 * c.energy;
@@ -1698,13 +1709,14 @@ impl SimWorld {
                 if qb <= il.b_range[0] || qb >= il.b_range[1] {
                     continue;
                 }
-                let contact: StericContact = eval_steric_box(
+                let contact: StericContact = eval_steric_box_with_cubic(
                     qa,
                     qb,
                     il.a_range,
                     il.b_range,
                     il.bevel_radius,
                     il.stiffness,
+                    il.cubic_stiffness,
                 );
                 if contact.penetration > 0.0 {
                     u_steric += contact.energy;
@@ -1872,6 +1884,7 @@ mod tests {
                 pressure_angle_rad: 0.0,
             }],
             guides: Vec::new(),
+            steric_wall_law: crate::steric::StericWallLaw::Linear,
         };
 
         let mut world = SimWorld::new(spec, 42).unwrap();
@@ -1938,6 +1951,7 @@ mod tests {
             }],
             interlocks: Vec::new(),
             guides: Vec::new(),
+            steric_wall_law: crate::steric::StericWallLaw::Linear,
         };
 
         let mut world = SimWorld::new(spec, 1337).unwrap();

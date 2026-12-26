@@ -19,7 +19,7 @@ use steric_eda::{
     synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4, synthesize_streaming_rev_risc16,
 };
-use steric_sim::MaterialPreset;
+use steric_sim::{CalibratedMaterial, MaterialPreset, StericWallLaw};
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -29,6 +29,7 @@ fn main() {
     let mut builtin_name = String::from("full-adder");
     let mut top_module: Option<String> = None;
     let mut material = MaterialPreset::DiamondNm;
+    let mut material_json_path: Option<PathBuf> = None;
     let mut pdk = SequentialPdk::Pdk0Linear;
     let mut period_reduced = 160.0_f64;
     let mut period_explicit = false;
@@ -81,6 +82,12 @@ fn main() {
                         }
                         _ => MaterialPreset::DiamondNm,
                     };
+                }
+            }
+            "--material-json" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    material_json_path = Some(PathBuf::from(p));
                 }
             }
             "--pdk" => {
@@ -157,7 +164,7 @@ fn main() {
                 println!(
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real |\n\
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16]\n\
-                     \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--period REDUCED_T]\n\
+                     \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--material-json FILE.json] [--period REDUCED_T]\n\
                      \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
@@ -168,6 +175,32 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    let loaded_material = material_json_path.as_ref().map(|path| {
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("Failed to read material JSON {}: {err}", path.display());
+                std::process::exit(1);
+            }
+        };
+        match CalibratedMaterial::from_json(&raw) {
+            Ok(mat) => mat,
+            Err(err) => {
+                eprintln!("Invalid CalibratedMaterial JSON {}: {err}", path.display());
+                std::process::exit(1);
+            }
+        }
+    });
+    if let Some(mat) = &loaded_material {
+        material = if mat.scale.length_m < 1.0e-7 {
+            MaterialPreset::DiamondNm
+        } else if mat.scale.length_m < 1.0e-4 {
+            MaterialPreset::SiliconMemsUm
+        } else {
+            MaterialPreset::PolymerMm
+        };
     }
 
     let rules = Pdk0Rules::for_material(material);
@@ -216,7 +249,7 @@ fn main() {
             | "streaming-rev-risc4-tmr"
     );
 
-    let (spec, drc, seq_summary) = if yosys_path.is_none()
+    let (mut spec, drc, seq_summary) = if yosys_path.is_none()
         && real_path.is_none()
         && is_streaming_computer_builtin
     {
@@ -494,6 +527,10 @@ fn main() {
         (spec, drc, seq_summary)
     };
 
+    if let Some(mat) = &loaded_material {
+        mat.apply_to_circuit(&mut spec);
+    }
+
     let drc = if material == MaterialPreset::SiliconMemsUm {
         let mut combined = drc;
         let mems_extra = run_pdk2_mems_drc(&spec, Pdk2MemsRules::soi_2um());
@@ -523,6 +560,19 @@ fn main() {
 
     println!("=== steric-eda synthesis report ===");
     println!("Circuit:    {} ({})", spec.name, material.label());
+    if let Some(mat) = &loaded_material {
+        let (k1, wall) = mat.effective_wall();
+        let wall_str = match wall {
+            StericWallLaw::Linear => format!("Linear (k1 = {k1:.2} N/m)"),
+            StericWallLaw::AnharmonicCubic {
+                cubic_ratio_per_stroke2,
+            } => format!(
+                "AnharmonicCubic (k1 = {k1:.2} N/m, beta = {cubic_ratio_per_stroke2:.2}/stroke^2)"
+            ),
+        };
+        println!("Material:   {} | Wall: {}", mat.name, wall_str);
+        println!("Provenance: {}", mat.source);
+    }
     if let Some(summary) = seq_summary {
         println!("{summary}");
     }

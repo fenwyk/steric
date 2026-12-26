@@ -358,6 +358,7 @@ pub fn place_and_route(
         drives,
         interlocks,
         guides,
+        steric_wall_law: steric_sim::StericWallLaw::Linear,
     };
 
     SynthesizedLayout {

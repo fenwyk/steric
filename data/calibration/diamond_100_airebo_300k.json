@@ -14,6 +14,7 @@
   },
   "steric_stiffness_npm": 80.33812803002803,
   "steric_onset_stroke": 0.21918660639145315,
+  "steric_cubic_stiffness_npm3": 1.1264646842896286e+22,
   "pmf_fit": {
     "onset_m": 8.767464255658127e-11,
     "onset_stroke": 0.21918660639145315,
@@ -22,11 +23,22 @@
     "r_squared": 0.9875880041463813,
     "active_samples": 10
   },
+  "anharmonic_pmf_fit": {
+    "onset_m": 7.94148880526786e-11,
+    "onset_stroke": 0.1985372201316965,
+    "stiffness_npm": 41.20751450581204,
+    "cubic_stiffness_npm3": 1.1264646842896286e+22,
+    "cubic_ratio_per_stroke2": 43.738223876841616,
+    "rmse_n": 3.44305913549768e-11,
+    "r_squared": 0.9991141134120582,
+    "active_samples": 12
+  },
   "drag_fit": {
     "drag_kgps": 5.927955002848327e-13,
     "damping_time_s": 5.904228352472788e-11,
     "rmse_n": 1.1386755505718e-18,
     "r_squared": 0.9999999999999998
   },
-  "macro_fit": null
+  "macro_fit": null,
+  "incline_fit": null
 }

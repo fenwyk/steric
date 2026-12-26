@@ -29,6 +29,10 @@ cargo run --release -p steric-eda --bin steric-eda -- --builtin rev_risc4 --pdk 
 cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --pdk pdk2
 cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material polymer --split-plates ./plates_cuccaro1
 
+# Or ingest any drop-in CalibratedMaterial JSON from steric-calibrate or eutactic calibrate-steric
+cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material-json data/calibration/eutactic_pdk0_delta_300k.json
+cargo run --release -p steric-app -- --material-json data/calibration/diamond_100_airebo_300k.json
+
 # Or compile any Yosys JSON combinational block via Automated Bennett Reversible synthesis, or ingest RevLib .real files
 cargo run --release -p steric-eda --bin steric-eda -- --yosys design.json --bennett --circuit design_rev.json
 cargo run --release -p steric-eda --bin steric-eda -- --real circuit.real --circuit circuit_rev.json
@@ -48,7 +52,8 @@ cargo check --target wasm32-unknown-unknown --workspace
 - [Mechanical PDKs & EDA Pipeline](docs/PDK_AND_EDA.md) — `PDK-0` vs. `PDK-1` 4-bar rotary linkages, dual-rail `$_DFF_P_` sequential synthesis, 4-row `S`-serpentine floorplanning, swept-AABB DRC, and `--split-plates` 3D printing.
 - [Large-Scale Reversible Computing Plan](docs/REVERSIBLE_COMPUTING_PLAN.md) — Implemented roadmap (R1–R5) for constant-phase SCRL pipelined clocks, 2-tier 3D mirror uncompute P&R, Pendulum bijective RISC CPUs, and coupled high-$Q$ resonant flywheels.
 - [Phase 2 Roadmap](docs/PHASE2_ROADMAP.md) — Shipped frontiers (P1–P4): browser WebGPU (`wasm32`) demo + interactive Pendulum assembly runner, autonomous 8-phase streaming reversible CPU + entropy-scrub checkpoints, 3D visual flywheel & LAMMPS AIREBO MD calibration, and WGSL GPU compute scaling (`100k+` rods) + mechanical SRAM & `rev_risc16`.
-- [Phase 3 Roadmap](docs/PHASE3_ROADMAP.md) — Active frontiers (P3-A–P3-D): GPU-native coupled resonant flywheel + parallel reductions + `1M`-rod scaling, unified 8-phase streaming programmable computer + live `rev_sram` memory bus, printable hand-crank Desktop Fab kit, and `PDK-2` silicon MEMS flexures.
+- [Phase 3 Roadmap](docs/PHASE3_ROADMAP.md) — Shipped frontiers (P3-A–P3-D): GPU-native coupled resonant flywheel + parallel reductions + `1M`-rod scaling, unified 8-phase streaming programmable computer + live `rev_sram` memory bus, printable hand-crank Desktop Fab kit, and `PDK-2` silicon MEMS flexures + WebGPU Guided Tour showcase.
+- [Phase 4 Roadmap](docs/PHASE4_ROADMAP.md) — Active frontiers (P4-A–P4-D): closed-loop `eutactic` ↔ `steric` material ingestion + anharmonic cubic steric wall (`P4-A` shipped), autonomous stored-program Janus computer, GPU-native TMR entropy-scrub multi-core wafer, and `PDK-2` binary GDSII tapeout.
 - [M1 Architecture Specification](docs/M1_SPEC.md) — Original design specification and acceptance gates.
 - [Verilog RTL Examples](examples/verilog/) — Combinational & sequential Verilog modules + Yosys synthesis script.
 

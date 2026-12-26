@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::clock::{ClockChannel, ClockSchedule};
+use crate::steric::StericWallLaw;
 use crate::units::UnitScale;
 
 /// Primary sliding axis of a rectilinear rod in 3D stroke-grid coordinates.
@@ -414,6 +415,9 @@ pub struct CircuitSpec {
     pub interlocks: Vec<InterlockSpec>,
     /// Static housing / guide rails for visual context.
     pub guides: Vec<GuideSpec>,
+    /// Repulsive steric contact wall law (`Linear` default, or `AnharmonicCubic` from MD/MLIP PMF).
+    #[serde(default)]
+    pub steric_wall_law: StericWallLaw,
 }
 
 impl CircuitSpec {

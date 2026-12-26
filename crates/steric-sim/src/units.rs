@@ -133,6 +133,12 @@ impl UnitScale {
         n_per_m / self.stiffness_npm()
     }
 
+    /// Converts an SI cubic anharmonic stiffness (`N/m^3`) into reduced `F0 / L0^3` units.
+    #[must_use]
+    pub fn cubic_stiffness_to_reduced(self, n_per_m3: f64) -> f64 {
+        n_per_m3 * self.length_m * self.length_m / self.stiffness_npm()
+    }
+
     /// Converts an SI viscous drag (`kg/s`) into reduced units.
     #[must_use]
     pub fn damping_to_reduced(self, kg_per_s: f64) -> f64 {

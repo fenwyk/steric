@@ -245,8 +245,10 @@ struct GpuSegState {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 struct GpuCsrInterlock {
-    other_seg: u32,
-    is_rod_a: u32,
+    /// Bits `0..31`: `other_seg` index; bit `31`: `is_rod_a` flag (`1 << 31`).
+    other_seg_flag: u32,
+    /// Dimensionless reduced cubic anharmonic wall stiffness `k3_red = k1_red * beta` (`0.0` = linear).
+    cubic_stiffness: f32,
     bevel_radius: f32,
     stiffness: f32,
     a_lo: f32,
@@ -564,16 +566,19 @@ impl GpuSimWorld {
         let csr_len = csr_offsets[total_segs];
         let mut csr_vec = vec![GpuCsrInterlock::default(); csr_len.max(1)];
         let mut csr_cursor = csr_offsets[..total_segs].to_vec();
+        let cubic_ratio = spec.steric_wall_law.cubic_ratio();
         for il in &spec.interlocks {
             let sa = seg_start_per_rod[il.rod_a] + il.seg_a;
             let sb = seg_start_per_rod[il.rod_b] + il.seg_b;
-            let k_red = scale.stiffness_to_reduced(il.stiffness_npm) as f32;
+            let k_red = scale.stiffness_to_reduced(il.stiffness_npm);
+            let k3_red = (k_red * cubic_ratio) as f32;
+            let k_red_f32 = k_red as f32;
             let pa = csr_cursor[sa];
             csr_vec[pa] = GpuCsrInterlock {
-                other_seg: sb as u32,
-                is_rod_a: 1,
+                other_seg_flag: (sb as u32) | (1_u32 << 31),
+                cubic_stiffness: k3_red,
                 bevel_radius: il.bevel_radius as f32,
-                stiffness: k_red,
+                stiffness: k_red_f32,
                 a_lo: il.a_range[0] as f32,
                 a_hi: il.a_range[1] as f32,
                 b_lo: il.b_range[0] as f32,
@@ -583,10 +588,10 @@ impl GpuSimWorld {
 
             let pb = csr_cursor[sb];
             csr_vec[pb] = GpuCsrInterlock {
-                other_seg: sa as u32,
-                is_rod_a: 0,
+                other_seg_flag: sa as u32,
+                cubic_stiffness: k3_red,
                 bevel_radius: il.bevel_radius as f32,
-                stiffness: k_red,
+                stiffness: k_red_f32,
                 a_lo: il.a_range[0] as f32,
                 a_hi: il.a_range[1] as f32,
                 b_lo: il.b_range[0] as f32,
@@ -1524,6 +1529,64 @@ mod tests {
             (1_000_000.0 * 250.0) / elapsed.as_secs_f64() / 1.0e6,
             ws.active_contacts,
             ws.fw_omega
+        );
+    }
+
+    #[test]
+    fn p4a_gate_anharmonic_cubic_wall_gpu_matches_cpu_f64_oracle() {
+        use crate::calibrate::CalibratedMaterial;
+        use crate::pdk0::build_adiabatic_inverter;
+
+        let airebo = CalibratedMaterial::diamond_100_airebo_300k().unwrap();
+        let mut spec = build_adiabatic_inverter(MaterialPreset::DiamondNm, true, 60.0);
+        airebo.apply_to_circuit(&mut spec);
+        // Zero thermal noise so GPU f32 and CPU f64 trajectories compare deterministically.
+        if let Regime::Nanoscale { temp_k, .. } = &mut spec.regime {
+            *temp_k = 0.0;
+        }
+        assert!(matches!(
+            spec.steric_wall_law,
+            crate::steric::StericWallLaw::AnharmonicCubic { .. }
+        ));
+
+        let mut cpu = SimWorld::new(spec.clone(), 2026).unwrap();
+        cpu.set_trace_recording(0, 1);
+
+        let mut gpu = match GpuSimWorld::new_headless(spec, 2026) {
+            Ok(w) => w,
+            Err(GpuSimError::NoAdapter) => return,
+            Err(err) => panic!("unexpected GPU init error: {err}"),
+        };
+
+        // Run to mid-cycle peak steric contact (u = 0.50 -> 10,000 steps at dt=0.003).
+        let steps = (30.0 / cpu.dt_reduced()).round() as u64;
+        cpu.step_n(steps);
+        gpu.step_n(steps as u32);
+
+        let gpu_states = gpu.readback_rod_states().unwrap();
+        let gpu_ws = gpu.readback_world_state().unwrap();
+        let mut max_dq = 0.0_f64;
+        for (i, gs) in gpu_states.iter().enumerate() {
+            let cq = cpu.rod_snapshot(i).unwrap().q;
+            max_dq = max_dq.max((f64::from(gs.q) - cq).abs());
+        }
+        let cpu_u_steric = cpu.energy().u_steric;
+        let gpu_u_steric = f64::from(gpu_ws.u_steric);
+        assert!(
+            cpu_u_steric > 1.0e-3,
+            "expected active anharmonic steric contact at u=0.50, got u_steric={cpu_u_steric}"
+        );
+        assert!(
+            max_dq < 5.0e-3,
+            "AnharmonicCubic GPU vs CPU oracle max_dq={max_dq:.4e} >= 5e-3"
+        );
+        let rel_u = (gpu_u_steric - cpu_u_steric).abs() / cpu_u_steric.max(1.0e-6);
+        assert!(
+            rel_u < 5.0e-3,
+            "AnharmonicCubic GPU vs CPU u_steric mismatch: gpu={gpu_u_steric:.5} cpu={cpu_u_steric:.5}"
+        );
+        eprintln!(
+            "P4-A AnharmonicCubic GPU vs CPU oracle: max_dq={max_dq:.3e} stroke, gpu_u_steric={gpu_u_steric:.5}, cpu_u_steric={cpu_u_steric:.5} (rel={rel_u:.3e})"
         );
     }
 }

@@ -20,14 +20,15 @@ pub mod units;
 
 pub use calibrate::{
     ARCHIVED_AIREBO_DRAG_CSV, ARCHIVED_AIREBO_PMF_CSV, ARCHIVED_AIREBO_RINGDOWN_CSV,
-    ARCHIVED_POLYMER_INCLINE_CSV, CalibratedMaterial, CalibrationError,
-    DIAMOND_100_AIREBO_DRAG_KGPS, DIAMOND_100_AIREBO_ONSET_STROKE, DIAMOND_100_AIREBO_PROVENANCE,
+    ARCHIVED_EUTACTIC_PDK0_DELTA_JSON, ARCHIVED_POLYMER_INCLINE_CSV, AnharmonicPmfFit,
+    CalibratedMaterial, CalibrationError, DIAMOND_100_AIREBO_DRAG_KGPS,
+    DIAMOND_100_AIREBO_ONSET_STROKE, DIAMOND_100_AIREBO_PROVENANCE,
     DIAMOND_100_AIREBO_STIFFNESS_NPM, InclineFrictionFit, InclineSample, LammpsDeck,
     MacroFrictionFit, POLYMER_PLA_KINETIC_MU, POLYMER_PLA_PROVENANCE, POLYMER_PLA_SLEEVE_PRELOAD_N,
     POLYMER_PLA_STATIC_MU, PhononDragFit, STANDARD_GRAVITY_MPS2, StericPmfFit,
     calibrate_diamond_profile, calibrate_polymer_incline_profile, export_lammps_diamond_deck,
-    fit_incline_friction, fit_macro_friction, fit_phonon_drag, fit_steric_pmf, parse_incline_csv,
-    parse_two_col_csv, synthetic_diamond_lj_pmf,
+    fit_incline_friction, fit_macro_friction, fit_phonon_drag, fit_steric_pmf,
+    fit_steric_pmf_anharmonic, parse_incline_csv, parse_two_col_csv, synthetic_diamond_lj_pmf,
 };
 pub use checkpoint::{
     EntropyScrubConfig, EntropyScrubTracker, ScrubGroup, ScrubReport, syndrome_landauer_kt,
@@ -46,6 +47,7 @@ pub use reversible::{
     build_reversible_pipelined_ring,
 };
 pub use solver::{ActiveContact, EnergyTelemetry, RodSnapshot, SimError, SimWorld, TraceFrame};
+pub use steric::{StericContact, StericWallLaw, eval_steric_box, eval_steric_box_with_cubic};
 pub use sweep::{
     AdiabaticPoint, ThermalPoint, adiabatic_sweep_to_csv, run_adiabatic_sweep, run_thermal_sweep,
     thermal_sweep_to_csv,

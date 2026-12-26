@@ -1,0 +1,32 @@
+{
+  "name": "eutactic-pdk0-interlock-300k",
+  "source": "eutactic UFF + Two-Scale Δ-NN 'eutactic-twoscale-airebo-ch-d56-h48-v1' (LAMMPS AIREBO (CH.airebo, Stuart et al. 2000) minus eutactic UFF; 2215 atoms, 25 samples, 20 FIRE steps/pose, 300 K; drag scaled from LAMMPS AIREBO C(100):2H ringdown)",
+  "scale": {
+    "length_m": 4e-10,
+    "mass_kg": 1.5216315861792034e-23,
+    "time_s": 1e-12
+  },
+  "regime": {
+    "Nanoscale": {
+      "temp_k": 300.0,
+      "drag_kgps": 3.402012006038232e-13
+    }
+  },
+  "steric_stiffness_npm": 153.05779905881784,
+  "steric_onset_stroke": 0.3748063869435276,
+  "pmf_fit": {
+    "onset_m": 1.4992255477741104e-10,
+    "onset_stroke": 0.3748063869435276,
+    "stiffness_npm": 153.05779905881784,
+    "rmse_n": 4.272699005382516e-9,
+    "r_squared": 0.9045177573246174,
+    "active_samples": 16
+  },
+  "drag_fit": {
+    "drag_kgps": 3.402012006038232e-13,
+    "damping_time_s": 4.4727402004415597e-11,
+    "rmse_n": 0.0,
+    "r_squared": 1.0
+  },
+  "macro_fit": null
+}

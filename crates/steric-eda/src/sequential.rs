@@ -1214,6 +1214,7 @@ pub fn place_and_route_sequential_with_pdk(
         drives,
         interlocks,
         guides,
+        steric_wall_law: steric_sim::StericWallLaw::Linear,
     };
 
     SequentialLayout {

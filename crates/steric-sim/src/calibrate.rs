@@ -18,7 +18,9 @@ use std::fmt::Write;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::model::Regime;
+use crate::clock::ClockDriveMode;
+use crate::model::{CircuitSpec, DriveKind, Regime};
+use crate::steric::StericWallLaw;
 use crate::units::UnitScale;
 
 /// Errors returned by calibration parsers and curve fitters.
@@ -60,6 +62,45 @@ pub struct StericPmfFit {
     pub r_squared: f64,
     /// Number of active contact samples (`F > 0`) used in the stiffness slope fit.
     pub active_samples: usize,
+}
+
+/// Fitted conservative cubic anharmonic steric wall `F(p) = k1 * p + k3 * p^3` (`p = max(0, q - q0)`).
+///
+/// Captures upward Pauli/Lennard-Jones repulsive curvature from atomistic MD (`LAMMPS AIREBO`) or
+/// neural MLIP (`eutactic` Two-Scale Δ-NN) PMF sweeps while remaining $C^2$-smooth and exact-energy
+/// conservative (`U(p) = 0.5 * k1 * p^2 + 0.25 * k3 * p^4`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AnharmonicPmfFit {
+    /// Contact onset displacement in SI meters.
+    pub onset_m: f64,
+    /// Contact onset in stroke units (`onset_m / L0`).
+    pub onset_stroke: f64,
+    /// Linear wall stiffness `k1` in SI `N/m` (`>= 0`).
+    pub stiffness_npm: f64,
+    /// Cubic anharmonic wall stiffness `k3` in SI `N/m^3` (`>= 0`).
+    pub cubic_stiffness_npm3: f64,
+    /// Dimensionless cubic stiffness ratio `beta = (k3 * L0^2) / k1` (per `stroke^2`).
+    pub cubic_ratio_per_stroke2: f64,
+    /// Root-mean-square force residual across fitted samples in SI newtons.
+    pub rmse_n: f64,
+    /// Coefficient of determination `R^2` (`1.0` = exact fit).
+    pub r_squared: f64,
+    /// Number of active contact samples (`q > onset_m`).
+    pub active_samples: usize,
+}
+
+impl AnharmonicPmfFit {
+    /// Converts this fit into a [`StericWallLaw`] ready for [`CircuitSpec::steric_wall_law`].
+    #[must_use]
+    pub fn to_wall_law(self) -> StericWallLaw {
+        if self.cubic_ratio_per_stroke2 > 1.0e-9 && self.cubic_ratio_per_stroke2.is_finite() {
+            StericWallLaw::AnharmonicCubic {
+                cubic_ratio_per_stroke2: self.cubic_ratio_per_stroke2,
+            }
+        } else {
+            StericWallLaw::Linear
+        }
+    }
 }
 
 /// Fitted nanoscale phonon drag parameters calibrated from MD constant-velocity pull runs.
@@ -167,6 +208,11 @@ pub const ARCHIVED_AIREBO_DRAG_CSV: &str =
 pub const ARCHIVED_AIREBO_RINGDOWN_CSV: &str =
     include_str!("../../../data/calibration/airebo_diamond100_ringdown.csv");
 
+/// Archived drop-in `CalibratedMaterial` JSON exported by `eutactic calibrate-steric` on its
+/// 2,215-atom `pdk0-interlock` cell relaxed with the Two-Scale Conservative Neural Δ-Solver.
+pub const ARCHIVED_EUTACTIC_PDK0_DELTA_JSON: &str =
+    include_str!("../../../data/calibration/eutactic_pdk0_delta_300k.json");
+
 /// Fitted H-diamond(100) steric interlock wall stiffness (`N/m`) from archived LAMMPS AIREBO PMF.
 pub const DIAMOND_100_AIREBO_STIFFNESS_NPM: f64 = 80.34;
 
@@ -194,8 +240,14 @@ pub struct CalibratedMaterial {
     pub steric_stiffness_npm: f64,
     /// Calibrated steric onset in stroke units.
     pub steric_onset_stroke: f64,
-    /// Optional PMF fit quality metrics.
+    /// Optional cubic anharmonic contact stiffness `k3` in SI `N/m^3` (`0.0` = linear wall).
+    #[serde(default)]
+    pub steric_cubic_stiffness_npm3: f64,
+    /// Optional linear PMF fit quality metrics.
     pub pmf_fit: Option<StericPmfFit>,
+    /// Optional cubic anharmonic PMF fit quality metrics (`F(p) = k1*p + k3*p^3`).
+    #[serde(default)]
+    pub anharmonic_pmf_fit: Option<AnharmonicPmfFit>,
     /// Optional phonon-drag fit quality metrics.
     pub drag_fit: Option<PhononDragFit>,
     /// Optional macro-friction fit quality metrics.
@@ -206,6 +258,117 @@ pub struct CalibratedMaterial {
 }
 
 impl CalibratedMaterial {
+    /// Parses a [`CalibratedMaterial`] from JSON (accepts output from `steric-calibrate` and
+    /// drop-in JSON emitted by `eutactic calibrate-steric`).
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if the JSON is malformed or missing required fields.
+    pub fn from_json(json: &str) -> Result<Self, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    /// Serializes this calibrated material profile to pretty-printed JSON.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` if serialization fails.
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    /// Returns the effective linear stiffness `k1` (`N/m`) and [`StericWallLaw`] for this profile.
+    #[must_use]
+    pub fn effective_wall(&self) -> (f64, StericWallLaw) {
+        if let Some(anh) = self.anharmonic_pmf_fit
+            && anh.stiffness_npm > 0.0
+            && anh.cubic_ratio_per_stroke2 > 1.0e-9
+        {
+            return (anh.stiffness_npm, anh.to_wall_law());
+        }
+        let law = StericWallLaw::from_si_stiffness(
+            self.steric_stiffness_npm,
+            self.steric_cubic_stiffness_npm3,
+            self.scale,
+        );
+        (self.steric_stiffness_npm, law)
+    }
+
+    /// Applies this calibrated material profile (`scale`, `regime`, steric wall stiffness &
+    /// anharmonic law) onto an existing [`CircuitSpec`], preserving dimensionless mechanical stability
+    /// across scales and ensuring clock drive stiffness stays safely below the calibrated steric wall.
+    pub fn apply_to_circuit(&self, spec: &mut CircuitSpec) {
+        let old_scale = spec.scale;
+        let new_scale = self.scale;
+        let mass_ratio = new_scale.mass_kg / old_scale.mass_kg.max(1.0e-30);
+        let k0_ratio = new_scale.stiffness_npm() / old_scale.stiffness_npm().max(1.0e-30);
+        let e0_ratio = new_scale.energy_j() / old_scale.energy_j().max(1.0e-30);
+        let old_i0 = old_scale.mass_kg * old_scale.length_m * old_scale.length_m;
+        let new_i0 = new_scale.mass_kg * new_scale.length_m * new_scale.length_m;
+        let inertia_ratio = new_i0 / old_i0.max(1.0e-60);
+
+        spec.scale = new_scale;
+        spec.regime = self.regime;
+
+        for r in &mut spec.rods {
+            r.mass_kg *= mass_ratio;
+            r.axial_stiffness_npm *= k0_ratio;
+            r.stop_stiffness_npm *= k0_ratio;
+            r.detent_barrier_j *= e0_ratio;
+        }
+        for d in &mut spec.drives {
+            d.stiffness_npm *= k0_ratio;
+        }
+        if let ClockDriveMode::ResonantFlywheel {
+            ref mut inertia_kg_m2,
+            ..
+        } = spec.clock.drive_mode
+        {
+            *inertia_kg_m2 *= inertia_ratio;
+        }
+
+        let (eff_k1_npm, wall_law) = self.effective_wall();
+        spec.steric_wall_law = wall_law;
+
+        if eff_k1_npm > 0.0 && eff_k1_npm.is_finite() {
+            // Find the baseline (minimum positive) rescaled interlock stiffness so circuits with
+            // uniform walls receive exact `eff_k1_npm` while preserving any intentional ratio.
+            let min_il_k = spec
+                .interlocks
+                .iter()
+                .map(|il| il.stiffness_npm * k0_ratio)
+                .filter(|&k| k > 0.0 && k.is_finite())
+                .fold(f64::INFINITY, f64::min);
+
+            for il in &mut spec.interlocks {
+                let scaled = il.stiffness_npm * k0_ratio;
+                if min_il_k.is_finite() && min_il_k > 0.0 && scaled > 0.0 {
+                    il.stiffness_npm = eff_k1_npm * (scaled / min_il_k);
+                } else {
+                    il.stiffness_npm = eff_k1_npm;
+                }
+            }
+
+            // Physical force-balance cap: at max logic-0 wall penetration `p_max = 0.075` strokes,
+            // calibrated wall force `k1 * (p_max + beta * p_max^3)` must balance full clock drive
+            // force `0.84 * k_drive` so blocked rods stay strictly inside the `< 0.25` logic-0 band.
+            let p_max = 0.075_f64;
+            let beta = wall_law.cubic_ratio();
+            let safe_drive_cap = eff_k1_npm * (p_max + beta * p_max * p_max * p_max) / 0.84;
+            if safe_drive_cap > 0.0 {
+                for d in &mut spec.drives {
+                    if !matches!(d.kind, DriveKind::ConstantTarget)
+                        && d.stiffness_npm > safe_drive_cap
+                    {
+                        d.stiffness_npm = safe_drive_cap;
+                    }
+                }
+            }
+        }
+
+        if matches!(self.regime, Regime::MemsFlexure { .. }) {
+            spec.guides.clear();
+        }
+    }
+
     /// Returns the archived LAMMPS AIREBO 300 K H-diamond(100) calibrated material profile.
     ///
     /// Fits directly against [`ARCHIVED_AIREBO_PMF_CSV`] and [`ARCHIVED_AIREBO_DRAG_CSV`]
@@ -223,6 +386,36 @@ impl CalibratedMaterial {
             &drag,
             300.0,
         )
+    }
+
+    /// Returns the archived `eutactic` 2,215-atom `pdk0-interlock` Two-Scale Δ-NN material profile.
+    ///
+    /// Parsed directly from [`ARCHIVED_EUTACTIC_PDK0_DELTA_JSON`] to guarantee continuous wire
+    /// compatibility with `eutactic calibrate-steric`.
+    ///
+    /// # Errors
+    /// Returns a `serde_json::Error` only if the embedded JSON fixture is malformed.
+    pub fn eutactic_pdk0_delta_300k() -> Result<Self, serde_json::Error> {
+        Self::from_json(ARCHIVED_EUTACTIC_PDK0_DELTA_JSON)
+    }
+
+    /// Returns the `PDK-2` monolithic `<110>` SOI silicon MEMS flexure material profile.
+    #[must_use]
+    pub fn silicon_mems_soi() -> Self {
+        Self {
+            name: "silicon-mems-soi-2um".to_owned(),
+            source: crate::pdk0::SILICON_MEMS_PROVENANCE.to_owned(),
+            scale: UnitScale::silicon_mems_um(),
+            regime: Regime::silicon_mems(),
+            steric_stiffness_npm: 60.0,
+            steric_onset_stroke: 0.02,
+            steric_cubic_stiffness_npm3: 0.0,
+            pmf_fit: None,
+            anharmonic_pmf_fit: None,
+            drag_fit: None,
+            macro_fit: None,
+            incline_fit: None,
+        }
     }
 
     /// Returns the archived FDM PLA-on-PLA 0.25 mm coupon incline-plane calibrated material profile.
@@ -379,6 +572,191 @@ pub fn fit_steric_pmf(
         onset_m: best_q0,
         onset_stroke: scale.length_to_reduced(best_q0),
         stiffness_npm: best_k,
+        rmse_n: (best_sse / n).sqrt(),
+        r_squared,
+        active_samples: best_active,
+    })
+}
+
+/// Fits a conservative cubic anharmonic steric wall `F(p) = k1 * p + k3 * p^3` (`k1 >= 0, k3 >= 0`)
+/// to raw `(q_m, force_n)` MD/MLIP PMF samples using exact 2-variable NNLS inside a coarse-to-fine
+/// golden-section search over contact onset `q0`.
+///
+/// # Errors
+/// Returns [`CalibrationError`] if fewer than 4 samples are provided or forces are non-positive.
+pub fn fit_steric_pmf_anharmonic(
+    samples: &[(f64, f64)],
+    scale: UnitScale,
+) -> Result<AnharmonicPmfFit, CalibrationError> {
+    if samples.len() < 4 {
+        return Err(CalibrationError::InsufficientSamples {
+            got: samples.len(),
+            min: 4,
+        });
+    }
+
+    let mut q_min = f64::INFINITY;
+    let mut q_max = f64::NEG_INFINITY;
+    let mut f_max = 0.0_f64;
+    for &(q, f) in samples {
+        q_min = q_min.min(q);
+        q_max = q_max.max(q);
+        f_max = f_max.max(f);
+    }
+    if f_max <= 0.0 || (q_max - q_min).abs() < 1.0e-15 {
+        return Err(CalibrationError::Degenerate(
+            "anharmonic PMF samples must span nonzero displacement and positive repulsive force",
+        ));
+    }
+
+    let l0 = scale.length_m.max(1.0e-15);
+
+    // Exact 2-variable NNLS (`k1_hat >= 0`, `k3_hat >= 0`) in normalized stroke units `x = (q - q0) / L0`.
+    let eval_onset = |q0: f64| -> (f64, f64, f64, usize) {
+        let mut a11 = 0.0;
+        let mut a13 = 0.0;
+        let mut a33 = 0.0;
+        let mut b1 = 0.0;
+        let mut b3 = 0.0;
+        let mut active = 0usize;
+        for &(q, f) in samples {
+            let x = ((q - q0) / l0).max(0.0);
+            if x > 0.0 {
+                let x2 = x * x;
+                let x3 = x2 * x;
+                let y = f.max(0.0) / f_max;
+                a11 += x2;
+                a13 += x2 * x2;
+                a33 += x3 * x3;
+                b1 += x * y;
+                b3 += x3 * y;
+                active += 1;
+            }
+        }
+        if active < 2 || a11 <= 0.0 {
+            return (0.0, 0.0, f64::INFINITY, active);
+        }
+
+        let eval_sse = |k1_h: f64, k3_h: f64| -> f64 {
+            let mut sse = 0.0;
+            for &(q, f) in samples {
+                let x = ((q - q0) / l0).max(0.0);
+                let pred = (k1_h * x + k3_h * x * x * x) * f_max;
+                let err = pred - f.max(0.0);
+                sse += err * err;
+            }
+            sse
+        };
+
+        let mut best_k1 = (b1 / a11).max(0.0);
+        let mut best_k3 = 0.0_f64;
+        let mut best_sse = eval_sse(best_k1, best_k3);
+
+        // Pure cubic boundary candidate (`k1 = 0`).
+        if a33 > 0.0 {
+            let k3_only = (b3 / a33).max(0.0);
+            let sse_c = eval_sse(0.0, k3_only);
+            if sse_c < best_sse {
+                best_sse = sse_c;
+                best_k1 = 0.0;
+                best_k3 = k3_only;
+            }
+        }
+
+        // Unconstrained interior solution (feasible iff `k1 >= 0` and `k3 >= 0`).
+        let det = a11 * a33 - a13 * a13;
+        if det > 1.0e-18 * (a11 * a33).max(1.0e-30) {
+            let k1_int = (a33 * b1 - a13 * b3) / det;
+            let k3_int = (a11 * b3 - a13 * b1) / det;
+            if k1_int >= 0.0 && k3_int >= 0.0 {
+                let sse_int = eval_sse(k1_int, k3_int);
+                if sse_int < best_sse {
+                    best_sse = sse_int;
+                    best_k1 = k1_int;
+                    best_k3 = k3_int;
+                }
+            }
+        }
+
+        (best_k1 * f_max, best_k3 * f_max, best_sse, active)
+    };
+
+    let mut best_q0 = q_min;
+    let mut best_k1_stroke = 0.0;
+    let mut best_k3_stroke = 0.0;
+    let mut best_sse = f64::INFINITY;
+    let mut best_active = 0usize;
+
+    let grid_n = 160usize;
+    let span = q_max - q_min;
+    for i in 0..grid_n {
+        let q0 = q_min + span * (i as f64) / (grid_n as f64);
+        let (k1_s, k3_s, sse, active) = eval_onset(q0);
+        if active >= 3 && sse < best_sse {
+            best_sse = sse;
+            best_q0 = q0;
+            best_k1_stroke = k1_s;
+            best_k3_stroke = k3_s;
+            best_active = active;
+        }
+    }
+
+    let step = span / (grid_n as f64);
+    let mut lo = (best_q0 - step).max(q_min);
+    let mut hi = (best_q0 + step).min(q_max);
+    let phi = 0.618_033_988_749_894_9_f64;
+    for _ in 0..44 {
+        let m1 = hi - phi * (hi - lo);
+        let m2 = lo + phi * (hi - lo);
+        let (_, _, sse1, a1) = eval_onset(m1);
+        let (_, _, sse2, a2) = eval_onset(m2);
+        let c1 = if a1 >= 3 { sse1 } else { f64::INFINITY };
+        let c2 = if a2 >= 3 { sse2 } else { f64::INFINITY };
+        if c1 < c2 {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    let refined_q0 = 0.5 * (lo + hi);
+    let (rk1, rk3, rsse, ractive) = eval_onset(refined_q0);
+    if ractive >= 3 && rsse <= best_sse {
+        best_q0 = refined_q0;
+        best_k1_stroke = rk1;
+        best_k3_stroke = rk3;
+        best_sse = rsse;
+        best_active = ractive;
+    }
+
+    let n = samples.len() as f64;
+    let f_mean = samples.iter().map(|&(_, f)| f.max(0.0)).sum::<f64>() / n;
+    let ss_tot: f64 = samples
+        .iter()
+        .map(|&(_, f)| {
+            let d = f.max(0.0) - f_mean;
+            d * d
+        })
+        .sum();
+    let r_squared = if ss_tot > 0.0 {
+        1.0 - best_sse / ss_tot
+    } else {
+        1.0
+    };
+
+    let stiffness_npm = best_k1_stroke / l0;
+    let cubic_stiffness_npm3 = best_k3_stroke / (l0 * l0 * l0);
+    let cubic_ratio_per_stroke2 = if stiffness_npm > 1.0e-12 {
+        best_k3_stroke / best_k1_stroke
+    } else {
+        0.0
+    };
+
+    Ok(AnharmonicPmfFit {
+        onset_m: best_q0,
+        onset_stroke: scale.length_to_reduced(best_q0),
+        stiffness_npm,
+        cubic_stiffness_npm3,
+        cubic_ratio_per_stroke2,
         rmse_n: (best_sse / n).sqrt(),
         r_squared,
         active_samples: best_active,
@@ -717,7 +1095,9 @@ pub fn calibrate_polymer_incline_profile(
         },
         steric_stiffness_npm: 3_500.0,
         steric_onset_stroke: 0.015,
+        steric_cubic_stiffness_npm3: 0.0,
         pmf_fit: None,
+        anharmonic_pmf_fit: None,
         drag_fit: None,
         macro_fit: Some(inc.to_macro_friction_fit()),
         incline_fit: Some(inc),
@@ -804,6 +1184,7 @@ pub fn calibrate_diamond_profile(
 ) -> Result<CalibratedMaterial, CalibrationError> {
     let scale = UnitScale::diamond_nm();
     let pmf = fit_steric_pmf(pmf_samples_m_n, scale)?;
+    let anh = fit_steric_pmf_anharmonic(pmf_samples_m_n, scale).ok();
     let drag = fit_phonon_drag(drag_samples_mps_n, scale)?;
 
     Ok(CalibratedMaterial {
@@ -816,7 +1197,9 @@ pub fn calibrate_diamond_profile(
         },
         steric_stiffness_npm: pmf.stiffness_npm,
         steric_onset_stroke: pmf.onset_stroke,
+        steric_cubic_stiffness_npm3: anh.map_or(0.0, |a| a.cubic_stiffness_npm3),
         pmf_fit: Some(pmf),
+        anharmonic_pmf_fit: anh,
         drag_fit: Some(drag),
         macro_fit: None,
         incline_fit: None,
@@ -1175,5 +1558,122 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert!((rows[0].mass_kg - 0.005).abs() < 1.0e-9);
         assert!((rows[0].slide_accel_mps2 - 0.2).abs() < 1.0e-9);
+    }
+
+    /// Phase 4 P4-A Gate:
+    /// 1. Anharmonic cubic steric wall (`F = k1*p + k3*p^3`) drops real 320-atom LAMMPS AIREBO PMF
+    ///    relative RMSE from `3.14%` (linear) to `< 1.0%` (`R^2 > 0.999`).
+    /// 2. Live drop-in `eutactic` Two-Scale Δ-NN `CalibratedMaterial` JSON (`2,215` atoms) parses
+    ///    verbatim via `CalibratedMaterial::from_json`.
+    /// 3. Applying both calibrated profiles via `apply_to_circuit` onto `AdiabaticInverter`,
+    ///    `NorGate` (4/4 truth table), and `FredkinGate` executes accurately with exact First-Law
+    ///    energy closure (`< 1e-4` relative residual) under `StericWallLaw::AnharmonicCubic`.
+    #[test]
+    fn p4a_gate_anharmonic_airebo_below_1pct_and_closed_loop_eutactic_ingestion() {
+        use crate::pdk0::{MaterialPreset, build_adiabatic_inverter, build_nor_gate};
+        use crate::reversible::build_reversible_fredkin_gate;
+        use crate::solver::SimWorld;
+
+        // 1. Anharmonic AIREBO PMF achieves < 1% relative RMSE and R^2 > 0.999!
+        let airebo = CalibratedMaterial::diamond_100_airebo_300k().unwrap();
+        let pmf_rows = parse_two_col_csv(ARCHIVED_AIREBO_PMF_CSV).unwrap();
+        let f_peak = pmf_rows.iter().map(|&(_, f)| f).fold(0.0_f64, f64::max);
+        let anh = airebo
+            .anharmonic_pmf_fit
+            .expect("anharmonic PMF fit present on AIREBO profile");
+        let rel_rmse = anh.rmse_n / f_peak;
+        assert!(
+            rel_rmse < 0.01,
+            "Anharmonic AIREBO PMF relative RMSE {:.4}% >= 1.0% gate",
+            rel_rmse * 100.0
+        );
+        assert!(
+            anh.r_squared > 0.999,
+            "Anharmonic R^2 = {:.5}",
+            anh.r_squared
+        );
+        let (_, wall_law) = airebo.effective_wall();
+        assert!(matches!(wall_law, StericWallLaw::AnharmonicCubic { .. }));
+
+        // 2. Real eutactic Two-Scale Δ-NN CalibratedMaterial JSON parses cleanly!
+        let eutactic = CalibratedMaterial::eutactic_pdk0_delta_300k().unwrap();
+        assert_eq!(eutactic.name, "eutactic-pdk0-interlock-300k");
+        assert!(eutactic.steric_stiffness_npm > 100.0);
+        assert!(eutactic.source.contains("Two-Scale"));
+
+        // 3. Closed-loop First-Law closure under AnharmonicCubic on conservative AdiabaticInverter.
+        let mut inv = build_adiabatic_inverter(MaterialPreset::DiamondNm, true, 60.0);
+        airebo.apply_to_circuit(&mut inv);
+        assert!(matches!(
+            inv.steric_wall_law,
+            StericWallLaw::AnharmonicCubic { .. }
+        ));
+        inv.regime = Regime::conservative();
+        let mut world = SimWorld::new(inv, 7).unwrap();
+        world.set_trace_recording(0, 1);
+        let steps = (60.0 / world.dt_reduced()).round() as u64;
+        world.step_n(steps);
+        let e = world.energy();
+        let rel_res = e.first_law_residual().abs() / e.cumulative_clock_work.abs().max(1.0);
+        assert!(
+            rel_res < 1.0e-4,
+            "AnharmonicCubic First-Law residual {rel_res:.3e} >= 1e-4"
+        );
+
+        // 4. Both AIREBO (anharmonic) and eutactic Δ-NN profiles verify 4/4 NOR truth table!
+        for profile in [&airebo, &eutactic] {
+            for (a, b) in [(false, false), (false, true), (true, false), (true, true)] {
+                let mut nor = build_nor_gate(MaterialPreset::DiamondNm, a, b, 120.0);
+                profile.apply_to_circuit(&mut nor);
+                let mut w = SimWorld::new(nor, 2026).unwrap();
+                w.set_trace_recording(0, 1);
+                let hold_steps = (0.50 * 120.0 / w.dt_reduced()).round() as u64;
+                w.step_n(hold_steps);
+                let got = w.rod_snapshot(2).unwrap().logic_level;
+                assert_eq!(
+                    got,
+                    Some(!(a || b)),
+                    "profile '{}' NOR({a}, {b}) mismatch (q={:.3})",
+                    profile.name,
+                    w.rod_snapshot(2).unwrap().q
+                );
+            }
+
+            // And verify conservative Fredkin swap under both calibrated profiles!
+            let mut fred = build_reversible_fredkin_gate(
+                MaterialPreset::DiamondNm,
+                [true, true, false],
+                400.0,
+            );
+            profile.apply_to_circuit(&mut fred);
+            let mut fw = SimWorld::new(fred, 2026).unwrap();
+            fw.set_trace_recording(0, 1);
+            let hold_steps = (0.50 * 400.0 / fw.dt_reduced()).round() as u64;
+            fw.step_n(hold_steps);
+            let out_p = fw
+                .spec()
+                .rods
+                .iter()
+                .position(|r| r.name == "out_p")
+                .unwrap();
+            let out_q = fw
+                .spec()
+                .rods
+                .iter()
+                .position(|r| r.name == "out_q")
+                .unwrap();
+            assert_eq!(
+                fw.rod_snapshot(out_p).unwrap().logic_level,
+                Some(false),
+                "profile '{}' Fredkin out_p",
+                profile.name
+            );
+            assert_eq!(
+                fw.rod_snapshot(out_q).unwrap().logic_level,
+                Some(true),
+                "profile '{}' Fredkin out_q",
+                profile.name
+            );
+        }
     }
 }

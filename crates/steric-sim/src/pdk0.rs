@@ -250,6 +250,7 @@ pub fn build_adiabatic_inverter(
         drives,
         interlocks,
         guides,
+        steric_wall_law: crate::steric::StericWallLaw::Linear,
     }
 }
 
@@ -436,6 +437,7 @@ pub fn build_nor_gate(
         drives,
         interlocks,
         guides,
+        steric_wall_law: crate::steric::StericWallLaw::Linear,
     }
 }
 
@@ -697,6 +699,7 @@ pub fn build_shift_register_4bit(
         drives,
         interlocks,
         guides,
+        steric_wall_law: crate::steric::StericWallLaw::Linear,
     }
 }
 

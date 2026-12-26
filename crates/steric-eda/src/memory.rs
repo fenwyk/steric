@@ -1090,6 +1090,7 @@ pub fn synthesize_rev_sram(
         drives,
         interlocks,
         guides,
+        steric_wall_law: steric_sim::StericWallLaw::Linear,
     };
 
     let audit = RevCircuitAudit {

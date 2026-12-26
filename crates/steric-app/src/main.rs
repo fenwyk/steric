@@ -50,12 +50,12 @@ use steric_eda::{
     synthesize_streaming_computer, synthesize_streaming_rev_risc4,
 };
 use steric_sim::{
-    AdiabaticPoint, Axis, CircuitSpec, ClockChannel, ClockDriveMode, GpuWorldState,
-    LANDAUER_LIMIT_KT, MaterialPreset, PresetCircuit, RodRole, RodSnapshot, SimWorld, ThermalPoint,
-    TraceFrame, adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
-    build_reversible_fredkin_gate, build_reversible_pipelined_ring, format_energy_si,
-    format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep,
-    thermal_sweep_to_csv,
+    AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
+    GpuWorldState, LANDAUER_LIMIT_KT, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
+    SimWorld, StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
+    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
+    build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
+    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
 };
 
 use crate::drawer::{
@@ -412,8 +412,10 @@ struct WorkbenchState {
     playing: bool,
     /// Target visual clock cycles per real wall-clock second.
     cycles_per_sec: f64,
+    // Custom circuit & calibrated material state.
     custom_circuit_label: Option<String>,
     custom_circuit_spec: Option<CircuitSpec>,
+    active_calibrated_material: Option<CalibratedMaterial>,
     pendulum: Option<PendulumSession>,
 
     renderer: Option<StericRenderer>,
@@ -526,19 +528,43 @@ fn take_web_pending_tour() -> Option<(WorkbenchCircuit, MaterialPreset, Option<u
 
 impl WorkbenchState {
     #[cfg(not(target_arch = "wasm32"))]
-    fn new(initial_json: Option<PathBuf>) -> Result<Self, steric_sim::SimError> {
+    fn new(
+        initial_json: Option<PathBuf>,
+        initial_material_json: Option<PathBuf>,
+    ) -> Result<Self, steric_sim::SimError> {
         let preset = WorkbenchCircuit::ShiftRegister4Bit;
         let mut material = MaterialPreset::DiamondNm;
         let mut custom_circuit_label = None;
         let mut custom_circuit_spec = None;
 
-        let spec = if let Some(path) = initial_json {
+        let active_calibrated_material = initial_material_json.and_then(|path| {
+            match fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|raw| CalibratedMaterial::from_json(&raw).map_err(|e| e.to_string()))
+            {
+                Ok(mat) => {
+                    material = material_from_scale(mat.scale);
+                    Some(mat)
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Failed to load material JSON {}: {err}; using default preset material",
+                        path.display()
+                    );
+                    None
+                }
+            }
+        });
+
+        let mut spec = if let Some(path) = initial_json {
             match fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|raw| CircuitSpec::from_json(&raw).map_err(|e| e.to_string()))
             {
                 Ok(loaded) => {
-                    material = material_from_scale(loaded.scale);
+                    if active_calibrated_material.is_none() {
+                        material = material_from_scale(loaded.scale);
+                    }
                     let title = path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -558,12 +584,16 @@ impl WorkbenchState {
         } else {
             preset.build_spec(material)
         };
+        if let Some(mat) = &active_calibrated_material {
+            mat.apply_to_circuit(&mut spec);
+        }
         Self::from_initial_parts(
             preset,
             material,
             spec,
             custom_circuit_label,
             custom_circuit_spec,
+            active_calibrated_material,
         )
     }
 
@@ -576,7 +606,7 @@ impl WorkbenchState {
             None,
         ));
         let spec = preset.build_spec(material);
-        Self::from_initial_parts(preset, material, spec, None, None)
+        Self::from_initial_parts(preset, material, spec, None, None, None)
     }
 
     fn from_initial_parts(
@@ -585,6 +615,7 @@ impl WorkbenchState {
         spec: CircuitSpec,
         custom_circuit_label: Option<String>,
         custom_circuit_spec: Option<CircuitSpec>,
+        active_calibrated_material: Option<CalibratedMaterial>,
     ) -> Result<Self, steric_sim::SimError> {
         let drc = run_basic_drc(&spec);
         let drc_errors = drc
@@ -614,6 +645,7 @@ impl WorkbenchState {
             cycles_per_sec: 0.45,
             custom_circuit_label,
             custom_circuit_spec,
+            active_calibrated_material,
             pendulum: None,
             renderer: None,
             settings: ViewSettings::default(),
@@ -745,12 +777,23 @@ impl WorkbenchState {
         self.pendulum = Some(session);
     }
 
-    fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
-        if let Some(custom) = self.custom_circuit_spec.clone() {
-            self.load_spec_into_world(custom, reset_camera, keep_inputs);
-            return;
+    fn apply_calibrated_material(&mut self, mat: Option<CalibratedMaterial>) {
+        if let Some(ref m) = mat {
+            self.material = material_from_scale(m.scale);
         }
-        let spec = self.preset.build_spec(self.material);
+        self.active_calibrated_material = mat;
+        self.reload_circuit(false, true);
+    }
+
+    fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
+        let mut spec = if let Some(custom) = self.custom_circuit_spec.clone() {
+            custom
+        } else {
+            self.preset.build_spec(self.material)
+        };
+        if let Some(mat) = &self.active_calibrated_material {
+            mat.apply_to_circuit(&mut spec);
+        }
         self.load_spec_into_world(spec, reset_camera, keep_inputs);
     }
 
@@ -928,6 +971,8 @@ struct WorkbenchUi {
     file_menu_open: Signal<bool>,
     circuit_select: Signal<Option<usize>>,
     material_select: Signal<Option<usize>>,
+    calibration_select: Signal<Option<usize>>,
+    calibration_open: Signal<bool>,
     speed_select: Signal<Option<usize>>,
     color_select: Signal<Option<usize>>,
     alu_op_sig: Signal<usize>,
@@ -982,6 +1027,8 @@ impl WorkbenchUi {
             file_menu_open: Signal::new(false),
             circuit_select: Signal::new(initial_circuit_idx),
             material_select: Signal::new(Some(initial_mat_idx)),
+            calibration_select: Signal::new(Some(0)),
+            calibration_open: Signal::new(false),
             speed_select: Signal::new(Some(1)),
             color_select: Signal::new(Some(0)),
             alu_op_sig: Signal::new(0),
@@ -1283,10 +1330,12 @@ fn open_circuit_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
         }) {
             Ok((fname, spec)) => {
                 let title = format!("{} ({fname})", spec.name);
-                let mat_i = usize::from(spec.scale.length_m >= 1.0e-6);
+                let mat_i = material_to_select_index(material_from_scale(spec.scale));
+                state_cb.borrow_mut().active_calibrated_material = None;
                 state_cb.borrow_mut().load_custom_spec(spec, title.clone());
                 ui_cb.circuit_select.set(None);
                 ui_cb.material_select.set(Some(mat_i));
+                ui_cb.calibration_select.set(Some(0));
                 ui_cb.scrub_frac.set(1.0);
                 ui_cb.rod_filter.set("");
                 ui_cb.toasts.success(format!("Loaded {title}"));
@@ -1297,6 +1346,63 @@ fn open_circuit_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
             }
         }
     });
+}
+
+fn open_material_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::open_json_file(move |result| {
+        match result.and_then(|(fname, raw)| {
+            CalibratedMaterial::from_json(&raw)
+                .map(|mat| (fname, mat))
+                .map_err(|e| e.to_string())
+        }) {
+            Ok((fname, mat)) => {
+                let label_name = format!("{} ({fname})", mat.name);
+                let mat_i = material_to_select_index(material_from_scale(mat.scale));
+                state_cb.borrow_mut().apply_calibrated_material(Some(mat));
+                ui_cb.material_select.set(Some(mat_i));
+                ui_cb.calibration_select.set(None);
+                ui_cb.scrub_frac.set(1.0);
+                ui_cb
+                    .toasts
+                    .success(format!("Applied calibrated material {label_name}"));
+                ui_cb.bump_circuit();
+            }
+            Err(err) => {
+                ui_cb
+                    .toasts
+                    .error(format!("Could not load calibrated material JSON: {err}"));
+            }
+        }
+    });
+}
+
+fn apply_builtin_calibration_profile(
+    idx: usize,
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) {
+    let loaded: Option<CalibratedMaterial> = match idx {
+        1 => CalibratedMaterial::diamond_100_airebo_300k().ok(),
+        2 => CalibratedMaterial::eutactic_pdk0_delta_300k().ok(),
+        3 => Some(CalibratedMaterial::silicon_mems_soi()),
+        4 => CalibratedMaterial::polymer_pla_incline().ok(),
+        _ => None,
+    };
+    let toast_msg = loaded.as_ref().map_or_else(
+        || "Restored preset default material".to_owned(),
+        |m| format!("Applied {}", m.name),
+    );
+    let mat_idx = {
+        let mut st = state.borrow_mut();
+        st.apply_calibrated_material(loaded);
+        material_to_select_index(st.material)
+    };
+    ui.material_select.set(Some(mat_idx));
+    ui.scrub_frac.set(1.0);
+    ui.toasts.info(toast_msg);
+    ui.bump_circuit();
 }
 
 fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, split_plates: bool) {
@@ -1397,6 +1503,7 @@ fn main() {
     let initial = {
         let cli_args: Vec<String> = env::args().skip(1).collect();
         let mut load_json_path: Option<PathBuf> = None;
+        let mut load_material_path: Option<PathBuf> = None;
         let mut i = 0;
         while i < cli_args.len() {
             match cli_args[i].as_str() {
@@ -1406,6 +1513,12 @@ fn main() {
                         load_json_path = Some(PathBuf::from(p));
                     }
                 }
+                "--material-json" => {
+                    i += 1;
+                    if let Some(p) = cli_args.get(i) {
+                        load_material_path = Some(PathBuf::from(p));
+                    }
+                }
                 arg if !arg.starts_with('-') && load_json_path.is_none() => {
                     load_json_path = Some(PathBuf::from(arg));
                 }
@@ -1413,7 +1526,7 @@ fn main() {
             }
             i += 1;
         }
-        WorkbenchState::new(load_json_path)
+        WorkbenchState::new(load_json_path, load_material_path)
     };
     #[cfg(target_arch = "wasm32")]
     let initial = WorkbenchState::new_web();
@@ -1718,6 +1831,11 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                                 open_circuit_dialog(&state, &ui);
                             }))
                             .into(),
+                        menu_item("Load Calibrated Material…")
+                            .action(clone!([state, ui], move || {
+                                open_material_dialog(&state, &ui);
+                            }))
+                            .into(),
                         menu_separator(),
                         menu_item("Export Printable STL…")
                             .action(clone!([state, ui], move || {
@@ -1872,13 +1990,15 @@ fn build_top_toolbar(
             let target_mat = material_from_select_index(idx);
             {
                 let mut st = state.borrow_mut();
-                if st.material != target_mat {
+                if st.material != target_mat || st.active_calibrated_material.is_some() {
                     st.material = target_mat;
+                    st.active_calibrated_material = None;
                     st.custom_circuit_label = None;
                     st.custom_circuit_spec = None;
                     st.reload_circuit(false, true);
                 }
             }
+            ui.calibration_select.set(Some(0));
             ui.scrub_frac.set(1.0);
             ui.bump_circuit();
         }))
@@ -3642,6 +3762,69 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
     }
 
     items.push(divider().build());
+    let (cal_name, cal_wall, cal_prov) = {
+        let st = state.borrow();
+        let wall_str = match st.world.spec().steric_wall_law {
+            StericWallLaw::Linear => "Linear Hookean".to_owned(),
+            StericWallLaw::AnharmonicCubic {
+                cubic_ratio_per_stroke2,
+            } => format!("Anharmonic Cubic (β={cubic_ratio_per_stroke2:.1})"),
+        };
+        if let Some(mat) = &st.active_calibrated_material {
+            let (k1, _) = mat.effective_wall();
+            (
+                mat.name.clone(),
+                format!("{wall_str} · {k1:.1} N/m"),
+                mat.source.clone(),
+            )
+        } else {
+            (
+                st.material.label().to_owned(),
+                format!("{wall_str} · {:.1} N/m", st.material.steric_stiffness_npm()),
+                st.material.calibration_provenance().to_owned(),
+            )
+        }
+    };
+    items.push(
+        label("Calibration & Contact Wall")
+            .caption()
+            .secondary()
+            .build(),
+    );
+    let cal_options = [
+        "Preset Default",
+        "AIREBO Anharmonic (Diamond)",
+        "eutactic Δ-NN (2,215 atoms)",
+        "SOI Silicon MEMS (2 µm)",
+        "FDM PLA Incline (0.25 mm)",
+    ];
+    items.push(
+        select(&cal_options, &ui.calibration_select, &ui.calibration_open)
+            .placeholder("Custom JSON Material")
+            .on_change(clone!([state, ui], move |idx, _| {
+                apply_builtin_calibration_profile(idx, &state, &ui);
+            }))
+            .build()
+            .fill_width(),
+    );
+    items.push(
+        Tooltip::new(&cal_prov)
+            .trigger(metric_row("Active profile", &cal_name, tc.text))
+            .build(),
+    );
+    items.push(metric_row("Contact law", &cal_wall, tc.text_secondary));
+    items.push(
+        button("Load Material JSON…")
+            .variant(ButtonVariant::Secondary)
+            .size(ControlSize::Small)
+            .build()
+            .on_click(clone!([state, ui], move || {
+                open_material_dialog(&state, &ui);
+            }))
+            .fill_width(),
+    );
+
+    items.push(divider().build());
     items.push(metric_row_with_detail(
         "Footprint",
         &footprint_dims,
@@ -4301,7 +4484,7 @@ mod tests {
 
     fn assert_workbench_layout(width: f32, height: f32, dark: bool, drawer_tab: Option<usize>) {
         let state = Rc::new(RefCell::new(
-            WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
         ));
         let ui = WorkbenchUi::new(0, Some(0));
         ui.dark_mode.set(dark);
@@ -4371,7 +4554,8 @@ mod tests {
     fn workbench_layout_reversible_cpu_flywheel_scope_and_tier_cutaway() {
         for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
             let state = Rc::new(RefCell::new(
-                WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+                WorkbenchState::new(None, None)
+                    .unwrap_or_else(|e| unreachable!("init failed: {e}")),
             ));
             {
                 let mut st = state.borrow_mut();
@@ -4409,7 +4593,7 @@ mod tests {
     #[test]
     fn pendulum_asm_workbench_assembles_steps_forward_and_reverses_to_exact_reset() {
         let state = Rc::new(RefCell::new(
-            WorkbenchState::new(None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init failed: {e}")),
         ));
         let ui = WorkbenchUi::new(0, Some(0));
         // Load Conditional Branch (BNEZ / COMEFROM) template into editor and assemble.
@@ -4539,5 +4723,32 @@ mod tests {
             material_from_scale(spec.scale),
             MaterialPreset::SiliconMemsUm
         );
+    }
+
+    #[test]
+    fn p4a_calibrated_material_ingestion_and_anharmonic_wall_in_workbench() {
+        let mut st = WorkbenchState::new(None, None).expect("init failed");
+        let airebo = CalibratedMaterial::diamond_100_airebo_300k().expect("airebo profile");
+        st.apply_calibrated_material(Some(airebo));
+        assert!(matches!(
+            st.world.spec().steric_wall_law,
+            StericWallLaw::AnharmonicCubic { .. }
+        ));
+        assert_eq!(
+            st.active_calibrated_material
+                .as_ref()
+                .map(|m| m.name.as_str()),
+            Some("diamond-100-airebo-300k")
+        );
+
+        let eutactic = CalibratedMaterial::eutactic_pdk0_delta_300k().expect("eutactic profile");
+        st.apply_calibrated_material(Some(eutactic));
+        assert_eq!(
+            st.active_calibrated_material
+                .as_ref()
+                .map(|m| m.name.as_str()),
+            Some("eutactic-pdk0-interlock-300k")
+        );
+        assert_eq!(st.material, MaterialPreset::DiamondNm);
     }
 }

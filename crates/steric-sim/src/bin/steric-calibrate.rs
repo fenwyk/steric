@@ -215,12 +215,22 @@ fn main() {
     println!("Source:  {}", profile.source);
     if let Some(pmf) = profile.pmf_fit {
         println!(
-            "Steric PMF:  k_steric = {:.2} N/m | onset = {:.3} nm ({:.3} stroke) | RMSE = {:.3} nN | R^2 = {:.4}",
+            "Steric PMF (linear):     k1 = {:.2} N/m | onset = {:.3} nm ({:.3} stroke) | RMSE = {:.3} nN | R^2 = {:.4}",
             pmf.stiffness_npm,
             pmf.onset_m * 1e9,
             pmf.onset_stroke,
             pmf.rmse_n * 1e9,
             pmf.r_squared
+        );
+    }
+    if let Some(anh) = profile.anharmonic_pmf_fit {
+        println!(
+            "Steric PMF (anharmonic): k1 = {:.2} N/m | k3 = {:.2e} N/m^3 (beta = {:.2}/stroke^2) | RMSE = {:.3} nN | R^2 = {:.5}",
+            anh.stiffness_npm,
+            anh.cubic_stiffness_npm3,
+            anh.cubic_ratio_per_stroke2,
+            anh.rmse_n * 1e9,
+            anh.r_squared
         );
     }
     if let Some(drag) = profile.drag_fit {

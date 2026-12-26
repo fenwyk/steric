@@ -622,6 +622,7 @@ impl MirrorGridBuilder {
             drives: split_drives,
             interlocks: self.interlocks,
             guides,
+            steric_wall_law: steric_sim::StericWallLaw::Linear,
         };
         let audit = RevCircuitAudit {
             ancillas_verified_clean: true,

@@ -105,10 +105,11 @@ struct SegState {
     batch_clk_work: f32,
 }
 
-// 32 bytes per CSR interlock entry (zero-scatter per-segment adjacency).
+// 32 bytes per CSR interlock entry (zero-scatter per-segment adjacency + cubic anharmonic wall).
 struct CsrInterlock {
-    other_seg: u32,
-    is_rod_a: u32,
+    // Bits 0..31 = other_seg index; bit 31 = is_rod_a flag.
+    other_seg_flag: u32,
+    cubic_stiffness: f32,
     bevel_radius: f32,
     stiffness: f32,
     a_lo: f32,
@@ -329,7 +330,7 @@ fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec3<f32> {
     let c_b = 0.5 * (il.b_lo + il.b_hi);
     let h_a = 0.5 * abs(il.a_hi - il.a_lo);
     let h_b = 0.5 * abs(il.b_hi - il.b_lo);
-    if h_a <= 0.0 || h_b <= 0.0 || il.stiffness <= 0.0 {
+    if h_a <= 0.0 || h_b <= 0.0 || (il.stiffness <= 0.0 && il.cubic_stiffness <= 0.0) {
         return vec3<f32>(0.0, 0.0, 0.0);
     }
 
@@ -372,9 +373,13 @@ fn eval_steric_force(q_a: f32, q_b: f32, il: CsrInterlock) -> vec3<f32> {
     }
 
     let pen = -sdf;
-    let f_mag = il.stiffness * pen;
-    let energy = 0.5 * il.stiffness * pen * pen;
-    let f_self = select(f_mag * ny, f_mag * nx, il.is_rod_a != 0u);
+    let pen2 = pen * pen;
+    let k1 = max(il.stiffness, 0.0);
+    let k3 = max(il.cubic_stiffness, 0.0);
+    let f_mag = k1 * pen + k3 * pen2 * pen;
+    let energy = 0.5 * k1 * pen2 + 0.25 * k3 * pen2 * pen2;
+    let is_rod_a = (il.other_seg_flag & 0x80000000u) != 0u;
+    let f_self = select(f_mag * ny, f_mag * nx, is_rod_a);
     return vec3<f32>(f_self, f_mag, energy);
 }
 
@@ -683,16 +688,18 @@ fn step_baoab_part2(
         let c_end = p.csr_offset + p.csr_count;
         for (var c_i = p.csr_offset; c_i < c_end; c_i = c_i + 1u) {
             let il = csr_interlocks[c_i];
-            let q_other = seg_states[il.other_seg].q;
-            let q_a = select(q_other, qi, il.is_rod_a != 0u);
-            let q_b = select(qi, q_other, il.is_rod_a != 0u);
+            let other_seg = il.other_seg_flag & 0x7fffffffu;
+            let is_rod_a = (il.other_seg_flag & 0x80000000u) != 0u;
+            let q_other = seg_states[other_seg].q;
+            let q_a = select(q_other, qi, is_rod_a);
+            let q_b = select(qi, q_other, is_rod_a);
             let res = eval_steric_force(q_a, q_b, il);
             f_total += res.x;
             max_steric = max(max_steric, res.y);
             // Each interlock appears twice in CSR (rod_a and rod_b): count 0.5 energy per side
             // and 1 active contact only on the `is_rod_a` side.
             u_steric += 0.5 * res.z;
-            if il.is_rod_a != 0u && res.y > 0.0 {
+            if is_rod_a && res.y > 0.0 {
                 contacts_f += 1.0;
             }
         }
@@ -937,9 +944,11 @@ fn step_baoab_part2_fast(@builtin(global_invocation_id) gid: vec3<u32>) {
     let c_end = p.csr_offset + p.csr_count;
     for (var c_i = p.csr_offset; c_i < c_end; c_i = c_i + 1u) {
         let il = csr_interlocks[c_i];
-        let q_other = seg_states[il.other_seg].q;
-        let q_a = select(q_other, qi, il.is_rod_a != 0u);
-        let q_b = select(qi, q_other, il.is_rod_a != 0u);
+        let other_seg = il.other_seg_flag & 0x7fffffffu;
+        let is_rod_a = (il.other_seg_flag & 0x80000000u) != 0u;
+        let q_other = seg_states[other_seg].q;
+        let q_a = select(q_other, qi, is_rod_a);
+        let q_b = select(qi, q_other, is_rod_a);
         let res = eval_steric_force(q_a, q_b, il);
         f_total += res.x;
         max_steric = max(max_steric, res.y);
