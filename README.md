@@ -6,6 +6,8 @@
 
 Pure Rust (`edition = "2024"`, `unsafe_code = "forbid"`), compiling cleanly to native desktop, headless CLI/CI, and browser WebGPU (`wasm32-unknown-unknown`).
 
+**[Try the Live WebGPU Workbench →](https://fenwyk.github.io/steric/)** *(zero-install Chrome / Edge / Safari 26+ WebGPU — includes Guided Tour stops: [Pendulum 2-Tier CPU](https://fenwyk.github.io/steric/?tour=pendulum) · [8-Phase Streaming Computer](https://fenwyk.github.io/steric/?tour=streaming) · [PDK-2 Silicon MEMS Adder](https://fenwyk.github.io/steric/?tour=mems) · [100k-Rod GPU Fabric](https://fenwyk.github.io/steric/?tour=gpu100k))*
+
 ![steric Lattice Dark workbench showing the 8-Phase Streaming Reversible CPU with Resonant Flywheel and live Timeline Scrubber](docs/assets/workbench.png)
 
 ## Why `steric`?
