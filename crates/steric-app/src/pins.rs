@@ -125,28 +125,6 @@ impl PinBus {
         }
         Some(val)
     }
-
-    /// Formats a clean readout string like `"q[3:0] = 5 (0b0101)"` or `"out_y = 1"`.
-    pub fn format_readout(
-        &self,
-        snap_at: &impl Fn(usize) -> Option<RodSnapshot>,
-    ) -> (String, bool) {
-        if let Some(val) = self.decode_u64(snap_at) {
-            let w = self.bits.len();
-            if w > 1 {
-                (
-                    format!("{} = {val} (0b{val:0w$b})", self.display_name()),
-                    true,
-                )
-            } else {
-                (format!("{} = {val}", self.name), true)
-            }
-        } else if self.bits.len() > 1 {
-            (format!("{} shifting…", self.display_name()), false)
-        } else {
-            (format!("{} = X", self.name), false)
-        }
-    }
 }
 
 /// Complete discovered input and output bus map for the active [`CircuitSpec`].
@@ -195,6 +173,25 @@ impl CircuitPinMap {
                     bit.set_live(world, value);
                 }
             }
+        }
+    }
+
+    /// Sets all bits of a multi-bit input bus atomically from an unsigned integer value and
+    /// drives every underlying rod live in `world`.
+    pub fn set_bus_value_live(&mut self, world: &mut SimWorld, bus_name: &str, value: u64) {
+        let mut updates: Vec<(String, bool)> = Vec::new();
+        for bus in &self.inputs {
+            if bus.name != bus_name {
+                continue;
+            }
+            for bit in &bus.bits {
+                let on = bit.bit_index < 64 && ((value >> bit.bit_index) & 1) != 0;
+                bit.set_live(world, on);
+                updates.push((bit.name.clone(), on));
+            }
+        }
+        for (name, on) in updates {
+            self.input_values.insert(name, on);
         }
     }
 
@@ -291,7 +288,7 @@ fn discover_outputs(spec: &CircuitSpec) -> Vec<PinBus> {
     }
 
     for (idx, rod) in spec.rods.iter().enumerate() {
-        if rod.role != RodRole::Output {
+        if rod.role != RodRole::Output || rod.name.starts_with("zbridge_") {
             continue;
         }
         let (base, is_neg, _) = strip_rail_suffix(&rod.name);
@@ -321,8 +318,9 @@ fn discover_outputs(spec: &CircuitSpec) -> Vec<PinBus> {
         if rod.role != RodRole::Logic || rod.phase != 0 {
             continue;
         }
-        // Skip internal delay/gate/fan-out helper rods (`d1_...`, `t_...`, `*_fo*`, `m_*`, `g_*`).
+        // Skip internal delay/gate/fan-out/2-tier Z-bridge helper rods.
         if rod.name.contains("_fo")
+            || rod.name.starts_with("zbridge_")
             || rod.name.starts_with("d1_")
             || rod.name.starts_with("d2_")
             || rod.name.starts_with("d3_")

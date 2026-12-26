@@ -251,6 +251,7 @@ pub fn build_adiabatic_inverter(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
+        io_metadata: Vec::new(),
     }
 }
 
@@ -438,6 +439,7 @@ pub fn build_nor_gate(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
+        io_metadata: Vec::new(),
     }
 }
 
@@ -700,6 +702,7 @@ pub fn build_shift_register_4bit(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
+        io_metadata: Vec::new(),
     }
 }
 

@@ -1885,6 +1885,7 @@ mod tests {
             }],
             guides: Vec::new(),
             steric_wall_law: crate::steric::StericWallLaw::Linear,
+            io_metadata: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 42).unwrap();
@@ -1952,6 +1953,7 @@ mod tests {
             interlocks: Vec::new(),
             guides: Vec::new(),
             steric_wall_law: crate::steric::StericWallLaw::Linear,
+            io_metadata: Vec::new(),
         };
 
         let mut world = SimWorld::new(spec, 1337).unwrap();

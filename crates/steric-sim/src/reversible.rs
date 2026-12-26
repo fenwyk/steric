@@ -298,6 +298,7 @@ impl RetractileBuilder {
             interlocks: self.interlocks,
             guides: self.guides,
             steric_wall_law: crate::steric::StericWallLaw::Linear,
+            io_metadata: Vec::new(),
         }
     }
 }
@@ -746,6 +747,7 @@ pub fn build_reversible_pipelined_ring(
         interlocks,
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
+        io_metadata: Vec::new(),
     }
 }
 

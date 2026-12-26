@@ -53,8 +53,8 @@ use steric_eda::{
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
-    GpuWorldState, LANDAUER_LIMIT_KT, MaterialPreset, PresetCircuit, RodRole, RodSnapshot,
-    SimWorld, StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
+    GpuWorldState, LANDAUER_LIMIT_KT, MaterialPreset, PortMetadata, PresetCircuit, Regime, RodRole,
+    RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
     build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
     build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
     format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
@@ -2204,12 +2204,18 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     let tc = theme.colors();
     let (circuit_title, material_sub) = {
         let st = state.borrow();
-        let sub = match st.material {
-            MaterialPreset::DiamondNm => "Diamondoid nanoscale · 300 K",
-            MaterialPreset::SiliconMemsUm => "Silicon MEMS (µm) · SOI flexures",
-            MaterialPreset::PolymerMm => "3D-printed PLA · macro scale",
+        let sub = match (st.material, st.world.spec().regime) {
+            (MaterialPreset::DiamondNm, Regime::Nanoscale { temp_k, .. }) => {
+                format!("Diamondoid nanoscale · {:.0} K", temp_k)
+            }
+            (MaterialPreset::DiamondNm, _) => "Diamondoid nanoscale · 300 K".to_owned(),
+            (MaterialPreset::SiliconMemsUm, Regime::MemsFlexure { temp_k, .. }) => {
+                format!("Silicon MEMS (µm) · {:.0} K", temp_k)
+            }
+            (MaterialPreset::SiliconMemsUm, _) => "Silicon MEMS (µm) · SOI flexures".to_owned(),
+            (MaterialPreset::PolymerMm, _) => "3D-printed PLA · macro scale".to_owned(),
         };
-        (st.circuit_title(), sub.to_owned())
+        (st.circuit_title(), sub)
     };
 
     let header = vstack([
@@ -2517,7 +2523,16 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         .fill_width();
     }
 
-    // Snapshot discovered output readouts and input buses without holding borrow while building views.
+    struct OutputBusSnapshot {
+        port_name: String,
+        display_label: String,
+        description: Option<String>,
+        decoded: Option<u64>,
+        width: usize,
+    }
+
+    // Snapshot discovered output readouts, input buses, and optional human-readable port metadata
+    // without holding a RefCell borrow while building UI views.
     let (
         is_builtin_alu,
         is_rev_alu,
@@ -2526,24 +2541,39 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         scalar_outputs,
         input_buses,
         input_vals,
+        io_meta_map,
     ) = {
         let st = state.borrow();
         let snap_fn = |idx: usize| st.snap_for_rod(idx);
-        let mut multi_out: Vec<(String, bool)> = Vec::new();
+        let meta_map: std::collections::HashMap<String, PortMetadata> = st
+            .world
+            .spec()
+            .io_metadata
+            .iter()
+            .map(|m| (m.port.clone(), m.clone()))
+            .collect();
+
+        let mut multi_out: Vec<OutputBusSnapshot> = Vec::new();
         let mut single_out: Vec<(String, Option<bool>)> = Vec::new();
 
         for bus in &st.pins.outputs {
             if bus.width() > 1 {
                 if multi_out.len() < 8 {
-                    multi_out.push(bus.format_readout(&snap_fn));
+                    let meta = meta_map.get(&bus.name);
+                    let display_label = meta
+                        .map(|m| m.label.clone())
+                        .unwrap_or_else(|| bus.display_name());
+                    let description = meta.and_then(|m| m.description.clone());
+                    multi_out.push(OutputBusSnapshot {
+                        port_name: bus.name.clone(),
+                        display_label,
+                        description,
+                        decoded: bus.decode_u64(&snap_fn),
+                        width: bus.width(),
+                    });
                 }
-            } else if single_out.len() < 6
-                && let Some(bit) = bus.bits.first()
-            {
+            } else if let Some(bit) = bus.bits.first() {
                 single_out.push((bus.name.clone(), bit.decode(&snap_fn)));
-            }
-            if multi_out.len() >= 8 && single_out.len() >= 6 {
-                break;
             }
         }
 
@@ -2562,6 +2592,7 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             single_out,
             st.pins.inputs.clone(),
             in_vals,
+            meta_map,
         )
     };
 
@@ -2569,43 +2600,132 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         return View::new();
     }
 
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
     let mut sections: Vec<View> = Vec::new();
 
-    // 1. Live Output Bus Readouts (multi-bit alerts + scalar badges).
-    for (readout, settled) in output_buses {
+    // 1. Live Outputs section (read-only indicators, never clipped or silently dropped).
+    if !output_buses.is_empty() || !scalar_outputs.is_empty() {
         sections.push(
-            alert(readout)
-                .variant(if settled {
-                    AlertVariant::Success
-                } else {
-                    AlertVariant::Warning
-                })
-                .compact()
-                .build(),
+            label("Live Outputs")
+                .caption()
+                .tertiary()
+                .build()
+                .with_style(|s| s.flex_shrink(0.0)),
         );
-    }
-    if !scalar_outputs.is_empty() {
-        let mut out_badges = Vec::with_capacity(scalar_outputs.len());
-        for (name, val) in scalar_outputs.into_iter().take(6) {
-            let (txt, variant) = match val {
-                Some(true) => (format!("{name} = 1"), BadgeVariant::Success),
-                Some(false) => (format!("{name} = 0"), BadgeVariant::Default),
-                None => (format!("{name} = X"), BadgeVariant::Warning),
+
+        for out in output_buses {
+            let OutputBusSnapshot {
+                port_name,
+                display_label,
+                description: desc,
+                decoded,
+                width,
+            } = out;
+            let meta = io_meta_map.get(&port_name);
+            let (readout, settled) = if let Some(val) = decoded {
+                let state_txt = meta
+                    .and_then(|m| m.value_labels.get(val as usize))
+                    .map(|s| format!("{display_label}: {s} ({val})"))
+                    .unwrap_or_else(|| format!("{display_label} = {val} (0b{val:0width$b})"));
+                (state_txt, true)
+            } else {
+                (format!("{display_label}: Updating…"), false)
             };
-            out_badges.push(badge(txt).variant(variant).build());
+            let tip = match desc {
+                Some(d) => format!("{d} ({port_name}[{}:0])", width.saturating_sub(1)),
+                None => format!("Live output bus {port_name}[{}:0]", width.saturating_sub(1)),
+            };
+            sections.push(
+                Tooltip::new(tip)
+                    .trigger(
+                        alert(readout)
+                            .variant(if settled {
+                                AlertVariant::Success
+                            } else {
+                                AlertVariant::Warning
+                            })
+                            .compact()
+                            .build(),
+                    )
+                    .build(),
+            );
         }
-        sections.push(
-            hstack(out_badges)
+
+        if !scalar_outputs.is_empty() {
+            let mut out_rows: Vec<View> = Vec::with_capacity(scalar_outputs.len());
+            for (port_name, val) in scalar_outputs {
+                let meta = io_meta_map.get(&port_name);
+                let display = meta
+                    .map(|m| m.label.clone())
+                    .unwrap_or_else(|| port_name.clone());
+                let (state_txt, variant) = match val {
+                    Some(true) => (
+                        meta.and_then(|m| m.value_labels.get(1))
+                            .cloned()
+                            .unwrap_or_else(|| "ON".to_owned()),
+                        BadgeVariant::Success,
+                    ),
+                    Some(false) => (
+                        meta.and_then(|m| m.value_labels.first())
+                            .cloned()
+                            .unwrap_or_else(|| "OFF".to_owned()),
+                        BadgeVariant::Default,
+                    ),
+                    None => ("…".to_owned(), BadgeVariant::Warning),
+                };
+                let tip = match meta.and_then(|m| m.description.as_deref()) {
+                    Some(d) => format!("{d} ({port_name})"),
+                    None => format!("Live output signal {port_name}"),
+                };
+                let row = hstack([
+                    label(display)
+                        .caption()
+                        .secondary()
+                        .truncate()
+                        .build()
+                        .with_style(|s| s.flex(1.0).min_width(0.0)),
+                    badge(state_txt)
+                        .variant(variant)
+                        .build()
+                        .with_style(|s| s.flex_shrink(0.0)),
+                ])
                 .align(AlignItems::Center)
                 .gap(Space::Xs)
-                .build(),
+                .build()
+                .with_style(|s| {
+                    s.padding_inline(Space::Xs)
+                        .padding_block(Space::Px(2.0))
+                        .background(tc.surface_elevated)
+                        .border(1.0, tc.border)
+                        .corner_radius(Radius::Sm)
+                })
+                .fill_width();
+                out_rows.push(Tooltip::new(tip).trigger(row).build());
+            }
+            sections.push(vstack(out_rows).gap(Space::Px(3.0)).build().fill_width());
+        }
+    }
+
+    // 2. Interactive Inputs section (clear controls with explicit section divider).
+    if !input_buses.is_empty() {
+        if !sections.is_empty() {
+            sections.push(divider().into());
+        }
+        sections.push(
+            label("Interactive Inputs")
+                .caption()
+                .tertiary()
+                .build()
+                .with_style(|s| s.flex_shrink(0.0)),
         );
     }
 
-    // 2. Interactive Input Controls (auto-generated for every loaded CircuitSpec).
-    let mut scalar_input_chips: Vec<View> = Vec::new();
+    let mut scalar_input_rows: Vec<View> = Vec::new();
 
     for bus in &input_buses {
+        let meta = io_meta_map.get(&bus.name);
+
         // Bijective Pendulum CPU execution direction control (`Forward (+1) | Reverse (-1)`).
         if bus.name == "dir" && bus.width() == 1 {
             sections.push(
@@ -2652,105 +2772,318 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 }
             }
             let w = bus.width();
-            let mut chips = Vec::with_capacity(w);
-            for bit in bus.bits.iter().rev() {
-                let on = input_vals.get(&bit.name).copied().unwrap_or(false);
-                let pin_name = bit.name.clone();
-                let weight = 1u64.checked_shl(bit.bit_index as u32);
-                let chip_lbl = if w <= 4 {
-                    format!("{}", weight.unwrap_or(0))
-                } else {
-                    format!("b{}", bit.bit_index)
-                };
-                let tip = if let Some(wt) = weight
-                    && w <= 4
-                {
-                    format!("Toggle {}[{}] (+{wt})", bus.name, bit.bit_index)
-                } else {
-                    format!("Toggle {}[{}]", bus.name, bit.bit_index)
-                };
-                chips.push(
-                    Tooltip::new(tip)
-                        .trigger(
-                            chip(chip_lbl)
-                                .size(ControlSize::Small)
-                                .selected(on)
-                                .on_click(clone!([state, ui, pin_name], move || {
-                                    {
-                                        let mut st = state.borrow_mut();
-                                        let st_ref = &mut *st;
-                                        st_ref.pins.toggle_input_live(&mut st_ref.world, &pin_name);
-                                    }
-                                    ui.bump_hud();
-                                }))
-                                .build(),
-                        )
-                        .build(),
-                );
-            }
+            let max_val = (1u64 << w.min(16)) - 1;
+            let bus_name = bus.name.clone();
+            let display = meta
+                .map(|m| m.label.clone())
+                .unwrap_or_else(|| bus.display_name());
+            let bus_tip = match meta.and_then(|m| m.description.as_deref()) {
+                Some(d) => format!("{d} ({})", bus.display_name()),
+                None => format!("Interactive {w}-bit input bus {}", bus.display_name()),
+            };
 
-            sections.push(
-                vstack([
+            let value_caption = meta
+                .and_then(|m| m.value_labels.get(val as usize))
+                .map(|s| format!("{s} ({val})"))
+                .unwrap_or_else(|| format!("{val} (0b{val:0w$b})"));
+
+            let header = Tooltip::new(bus_tip)
+                .trigger(
                     hstack([
-                        label(bus.display_name())
+                        label(display)
                             .caption()
                             .secondary()
+                            .truncate()
                             .build()
-                            .with_style(|s| s.flex_shrink(0.0)),
-                        spacer().into(),
-                        label(format!("{val} (0b{val:0w$b})"))
+                            .with_style(|s| s.flex(1.0).min_width(0.0)),
+                        label(value_caption)
                             .caption()
                             .monospace()
                             .tabular_nums()
                             .secondary()
-                            .build(),
+                            .build()
+                            .with_style(|s| s.flex_shrink(0.0)),
                     ])
                     .align(AlignItems::Center)
+                    .gap(Space::Xs)
                     .build()
                     .fill_width(),
-                    hstack(chips)
-                        .align(AlignItems::Center)
+                )
+                .build();
+
+            // If metadata provides named discrete states for a 2-bit bus (4 choices), render
+            // a clean 2x2 grid of full-label option buttons so labels never clip.
+            if let Some(m) = meta
+                && w == 2
+                && m.value_labels.len() == 4
+            {
+                let make_opt = |opt_val: u64, opt_lbl: &str| {
+                    let selected = val == opt_val;
+                    let bn = bus_name.clone();
+                    button(opt_lbl)
+                        .variant(if selected {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .build()
+                        .with_style(|s| s.flex(1.0).min_width(0.0))
+                        .on_click(clone!([state, ui, bn], move || {
+                            {
+                                let mut st = state.borrow_mut();
+                                let st_ref = &mut *st;
+                                st_ref
+                                    .pins
+                                    .set_bus_value_live(&mut st_ref.world, &bn, opt_val);
+                            }
+                            ui.bump_hud();
+                        }))
+                };
+                let grid = with_control_size(ControlSize::Small, || {
+                    vstack([
+                        hstack([
+                            make_opt(0, &m.value_labels[0]),
+                            make_opt(1, &m.value_labels[1]),
+                        ])
                         .gap(Space::Xs)
-                        .build(),
-                ])
-                .gap(Space::Xs)
-                .build()
-                .fill_width(),
-            );
-        } else if let Some(bit) = bus.bits.first() {
-            let on = input_vals.get(&bit.name).copied().unwrap_or(false);
-            let pin_name = bit.name.clone();
-            let short_name = bus.name.strip_prefix("in_").unwrap_or(&bus.name).to_owned();
-            scalar_input_chips.push(
-                Tooltip::new(format!("Toggle input {}", bus.name))
-                    .trigger(
-                        chip(format!("{short_name} = {}", usize::from(on)))
-                            .size(ControlSize::Small)
-                            .selected(on)
-                            .on_click(clone!([state, ui, pin_name], move || {
+                        .build()
+                        .fill_width(),
+                        hstack([
+                            make_opt(2, &m.value_labels[2]),
+                            make_opt(3, &m.value_labels[3]),
+                        ])
+                        .gap(Space::Xs)
+                        .build()
+                        .fill_width(),
+                    ])
+                    .gap(Space::Xs)
+                    .build()
+                    .fill_width()
+                });
+                sections.push(vstack([header, grid]).gap(Space::Xs).build().fill_width());
+            } else {
+                // Generic multi-bit bus: explicit −/+ decimal stepper alongside clearly labeled
+                // `bN` bit switches (never ambiguous bare weight integers).
+                let bn_dec = bus_name.clone();
+                let bn_inc = bus_name.clone();
+                let prev_val = if val == 0 { max_val } else { val - 1 };
+                let next_val = if val >= max_val { 0 } else { val + 1 };
+
+                let dec_btn = Tooltip::new(format!("Decrease {} by 1", bus.name))
+                    .trigger(with_control_size(ControlSize::Small, || {
+                        button("−")
+                            .variant(ButtonVariant::Secondary)
+                            .build()
+                            .on_click(clone!([state, ui, bn_dec], move || {
                                 {
                                     let mut st = state.borrow_mut();
                                     let st_ref = &mut *st;
-                                    st_ref.pins.toggle_input_live(&mut st_ref.world, &pin_name);
+                                    st_ref.pins.set_bus_value_live(
+                                        &mut st_ref.world,
+                                        &bn_dec,
+                                        prev_val,
+                                    );
                                 }
                                 ui.bump_hud();
                             }))
+                    }))
+                    .build();
+
+                let inc_btn = Tooltip::new(format!("Increase {} by 1", bus.name))
+                    .trigger(with_control_size(ControlSize::Small, || {
+                        button("+")
+                            .variant(ButtonVariant::Secondary)
+                            .build()
+                            .on_click(clone!([state, ui, bn_inc], move || {
+                                {
+                                    let mut st = state.borrow_mut();
+                                    let st_ref = &mut *st;
+                                    st_ref.pins.set_bus_value_live(
+                                        &mut st_ref.world,
+                                        &bn_inc,
+                                        next_val,
+                                    );
+                                }
+                                ui.bump_hud();
+                            }))
+                    }))
+                    .build();
+
+                let mut controls: Vec<View> = Vec::with_capacity(w + 3);
+                controls.push(dec_btn);
+                controls.push(inc_btn);
+                controls.push(spacer().into());
+
+                for bit in bus.bits.iter().rev() {
+                    let on = input_vals.get(&bit.name).copied().unwrap_or(false);
+                    let pin_name = bit.name.clone();
+                    let weight = 1u64.checked_shl(bit.bit_index as u32);
+                    let chip_lbl = format!("b{}", bit.bit_index);
+                    let tip = if let Some(wt) = weight {
+                        format!(
+                            "Toggle bit {} of {} (weight +{wt})",
+                            bit.bit_index, bus.name
+                        )
+                    } else {
+                        format!("Toggle bit {} of {}", bit.bit_index, bus.name)
+                    };
+                    controls.push(
+                        Tooltip::new(tip)
+                            .trigger(
+                                chip(chip_lbl)
+                                    .size(ControlSize::Small)
+                                    .selected(on)
+                                    .on_click(clone!([state, ui, pin_name], move || {
+                                        {
+                                            let mut st = state.borrow_mut();
+                                            let st_ref = &mut *st;
+                                            st_ref
+                                                .pins
+                                                .toggle_input_live(&mut st_ref.world, &pin_name);
+                                        }
+                                        ui.bump_hud();
+                                    }))
+                                    .build(),
+                            )
                             .build(),
-                    )
-                    .build(),
-            );
+                    );
+                }
+
+                sections.push(
+                    vstack([
+                        header,
+                        hstack(controls)
+                            .align(AlignItems::Center)
+                            .gap(Space::Xs)
+                            .build()
+                            .fill_width(),
+                    ])
+                    .gap(Space::Xs)
+                    .build()
+                    .fill_width(),
+                );
+            }
+        } else if let Some(bit) = bus.bits.first() {
+            let on = input_vals.get(&bit.name).copied().unwrap_or(false);
+            let pin_name = bit.name.clone();
+            let display = meta
+                .map(|m| m.label.clone())
+                .unwrap_or_else(|| bus.name.strip_prefix("in_").unwrap_or(&bus.name).to_owned());
+            let state_word = if on {
+                meta.and_then(|m| m.value_labels.get(1))
+                    .cloned()
+                    .unwrap_or_else(|| "ON".to_owned())
+            } else {
+                meta.and_then(|m| m.value_labels.first())
+                    .cloned()
+                    .unwrap_or_else(|| "OFF".to_owned())
+            };
+            let tip = match meta.and_then(|m| m.description.as_deref()) {
+                Some(d) => format!("{d} — click to toggle ({})", bus.name),
+                None => format!("Click to toggle input {}", bus.name),
+            };
+
+            // Machined toggle switch pill (`28x16 px`) with knob aligned right (ON) or left (OFF).
+            let thumb_color = if on {
+                accessible_ink(tc.text, tc.primary, 4.5)
+            } else {
+                tc.text_secondary
+            };
+            let thumb = View::new().with_style(|s| {
+                s.width(12.0)
+                    .height(12.0)
+                    .corner_radius(Radius::Full)
+                    .background(thumb_color)
+                    .flex_shrink(0.0)
+            });
+            let switch_track = View::new()
+                .with_style(|s| {
+                    s.row()
+                        .align(AlignItems::Center)
+                        .justify(if on {
+                            JustifyContent::End
+                        } else {
+                            JustifyContent::Start
+                        })
+                        .width(28.0)
+                        .height(16.0)
+                        .padding_inline(Space::Px(2.0))
+                        .corner_radius(Radius::Full)
+                        .background(if on { tc.primary } else { tc.surface_elevated })
+                        .border(1.0, if on { tc.primary } else { tc.border })
+                        .flex_shrink(0.0)
+                })
+                .child(thumb);
+
+            let row_content = hstack([
+                label(display.clone())
+                    .caption()
+                    .truncate()
+                    .build()
+                    .with_style(|s| {
+                        s.flex(1.0).min_width(0.0).text_color(if on {
+                            tc.text
+                        } else {
+                            tc.text_secondary
+                        })
+                    }),
+                label(state_word)
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build()
+                    .with_style(|s| {
+                        s.flex_shrink(0.0).text_color(if on {
+                            tc.primary
+                        } else {
+                            tc.text_tertiary
+                        })
+                    }),
+                switch_track,
+            ])
+            .align(AlignItems::Center)
+            .gap(Space::Xs)
+            .build()
+            .with_style(|s| {
+                s.padding_inline(Space::Xs)
+                    .padding_block(Space::Px(4.0))
+                    .corner_radius(Radius::Sm)
+                    .background(if on {
+                        tinted_surface(tc.primary, tc.surface, 0.14, 0.30).background
+                    } else {
+                        tc.surface_elevated
+                    })
+                    .border(1.0, if on { tc.primary } else { tc.border })
+            })
+            .fill_width();
+
+            let toggle_row = interactive_surface(row_content)
+                .role(Role::Switch)
+                .label(display)
+                .selected(on)
+                .corner_radius(Radius::Sm)
+                .on_click(clone!([state, ui, pin_name], move || {
+                    {
+                        let mut st = state.borrow_mut();
+                        let st_ref = &mut *st;
+                        st_ref.pins.toggle_input_live(&mut st_ref.world, &pin_name);
+                    }
+                    ui.bump_hud();
+                }))
+                .build()
+                .fill_width();
+
+            scalar_input_rows.push(Tooltip::new(tip).trigger(toggle_row).build());
         }
     }
 
-    if !scalar_input_chips.is_empty() {
-        let mut iter = scalar_input_chips.into_iter();
-        loop {
-            let row: Vec<View> = iter.by_ref().take(3).collect();
-            if row.is_empty() {
-                break;
-            }
-            sections.push(hstack(row).align(AlignItems::Center).gap(Space::Xs).build());
-        }
+    if !scalar_input_rows.is_empty() {
+        sections.push(
+            vstack(scalar_input_rows)
+                .gap(Space::Px(4.0))
+                .build()
+                .fill_width(),
+        );
     }
 
     if is_builtin_fredkin {
@@ -4945,5 +5278,52 @@ mod tests {
             st_ref.world.spec().clock.drive_mode,
             ClockDriveMode::ResonantFlywheel { .. }
         ));
+    }
+
+    #[test]
+    fn workbench_layout_custom_io_metadata_outputs_and_toggles() {
+        let mut spec =
+            synthesize_alu_cpu_4bit(MaterialPreset::DiamondNm, 200.0, SequentialPdk::Pdk1Rotary)
+                .expect("alu4 pdk1")
+                .spec;
+        if let Regime::Nanoscale { ref mut temp_k, .. } = spec.regime {
+            *temp_k = 310.15;
+        }
+        spec.io_metadata = vec![
+            PortMetadata::new("op", "ALU Operation")
+                .with_description("Selects the 2-bit ALU opcode")
+                .with_value_labels(["Add", "Subtract", "Bitwise NOR", "Bitwise XOR"]),
+            PortMetadata::new("imm", "Immediate Operand")
+                .with_description("4-bit operand added to or combined with the accumulator"),
+            PortMetadata::new("acc", "Accumulator Register")
+                .with_description("4-bit clocked output register"),
+        ];
+
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            let state = Rc::new(RefCell::new(
+                WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+            ));
+            let ui = WorkbenchUi::new(0, None);
+            {
+                let mut st = state.borrow_mut();
+                st.load_custom_spec(spec.clone(), "respirocyte_io_test".to_owned());
+            }
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+            let res = tree.compute_layout(w, h);
+            assert!(
+                res.is_ok(),
+                "annotated I/O panel layout failed at {w}x{h} (dark={dark}): {res:?}"
+            );
+        }
     }
 }

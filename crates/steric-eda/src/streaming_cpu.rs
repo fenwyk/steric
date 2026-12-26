@@ -962,6 +962,7 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
         interlocks,
         guides,
         steric_wall_law: steric_sim::StericWallLaw::Linear,
+        io_metadata: Vec::new(),
     };
 
     let audit = RevCircuitAudit {

@@ -390,6 +390,58 @@ pub struct GuideSpec {
     pub size: [f32; 3],
 }
 
+/// Optional human-readable metadata for a logical input or output bus in [`CircuitSpec`].
+///
+/// Allows domain circuits (medical nanorobot controllers, ALUs, sensor buses) to attach
+/// plain-language port titles, tooltips, and named discrete states (`0..2^W`) so `steric-app`
+/// renders self-explanatory controls and readouts with zero hardcoded preset wiring.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PortMetadata {
+    /// Logical bus or scalar pin name matching `steric-app`'s discovered port name
+    /// (e.g. `"o2_env"`, `"cmd"`, `"mode"`, `"fault_in"`).
+    pub port: String,
+    /// Human-readable display label shown in the workbench (e.g. `"Ambient Blood O₂"`).
+    pub label: String,
+    /// Optional short engineering description shown in tooltips.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional human-readable labels for each discrete integer value `0, 1, 2, …`
+    /// (e.g. `["Normal", "Boost", "Purge", "Safe"]` for a 2-bit bus, or `["Off", "On"]` for 1-bit).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub value_labels: Vec<String>,
+}
+
+impl PortMetadata {
+    /// Creates a [`PortMetadata`] entry for `port` with a human-readable `label`.
+    #[must_use]
+    pub fn new(port: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            port: port.into(),
+            label: label.into(),
+            description: None,
+            value_labels: Vec::new(),
+        }
+    }
+
+    /// Attaches a tooltip description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Attaches human-readable discrete value labels (`0, 1, 2, …`).
+    #[must_use]
+    pub fn with_value_labels<I, S>(mut self, labels: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.value_labels = labels.into_iter().map(Into::into).collect();
+        self
+    }
+}
+
 /// Complete self-contained mechanical circuit specification ready for simulation and rendering.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CircuitSpec {
@@ -418,9 +470,25 @@ pub struct CircuitSpec {
     /// Repulsive steric contact wall law (`Linear` default, or `AnharmonicCubic` from MD/MLIP PMF).
     #[serde(default)]
     pub steric_wall_law: StericWallLaw,
+    /// Optional human-readable port labels, tooltips, and discrete state names for UI rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub io_metadata: Vec<PortMetadata>,
 }
 
 impl CircuitSpec {
+    /// Attaches human-readable [`PortMetadata`] entries to this circuit specification.
+    #[must_use]
+    pub fn with_io_metadata(mut self, io_metadata: Vec<PortMetadata>) -> Self {
+        self.io_metadata = io_metadata;
+        self
+    }
+
+    /// Looks up optional [`PortMetadata`] for a logical bus or scalar port name.
+    #[must_use]
+    pub fn port_metadata(&self, port: &str) -> Option<&PortMetadata> {
+        self.io_metadata.iter().find(|m| m.port == port)
+    }
+
     /// Serializes this circuit specification to pretty-printed JSON.
     ///
     /// # Errors

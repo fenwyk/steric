@@ -38,7 +38,7 @@ pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, GpuWorldState, PHYSICS_WGSL};
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
-    Regime, RodRole, RodSpec,
+    PortMetadata, Regime, RodRole, RodSpec,
 };
 pub use pdk0::{MaterialPreset, PresetCircuit, SILICON_MEMS_PROVENANCE, build_preset_circuit};
 pub use pdk1::build_merkle_rotary_shift_register;

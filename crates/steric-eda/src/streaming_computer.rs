@@ -623,6 +623,7 @@ impl MirrorGridBuilder {
             interlocks: self.interlocks,
             guides,
             steric_wall_law: steric_sim::StericWallLaw::Linear,
+            io_metadata: Vec::new(),
         };
         let audit = RevCircuitAudit {
             ancillas_verified_clean: true,
