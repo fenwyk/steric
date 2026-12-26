@@ -779,6 +779,7 @@ pub fn place_and_route_mirror(
         guides,
         steric_wall_law: steric_sim::StericWallLaw::Linear,
         io_metadata: Vec::new(),
+        hexapod_actuator: None,
     };
 
     MirrorLayout {

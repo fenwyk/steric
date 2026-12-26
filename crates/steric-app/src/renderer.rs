@@ -8,10 +8,10 @@
 use std::sync::Arc;
 
 use bytemuck::{Pod, Zeroable};
-use glam::Vec3;
+use glam::{EulerRot, Mat4, Quat, Vec3};
 use steric_sim::{
-    Axis, CircuitSpec, ClockDriveMode, GpuRodRenderState, GpuSimWorld, GpuWorldState, MotionKind,
-    RodRole, SimWorld, TraceFrame,
+    Axis, CircuitSpec, ClockDriveMode, GpuRodRenderState, GpuSimWorld, GpuWorldState,
+    HexapodSnapshot, MotionKind, RodRole, SimWorld, TraceFrame, rod_actuator_lug_base,
 };
 
 use crate::camera::{OrbitCamera, circuit_bounds};
@@ -32,6 +32,18 @@ const KIND_FLYWHEEL_NOTCH: u32 = 9;
 const KIND_CAM_LOBE: u32 = 10;
 /// Instance `kind_bits` for static camshaft bearing pillow blocks and journal collars.
 const KIND_CAM_BEARING: u32 = 11;
+/// Instance `kind_bits` for anodized titanium gantry rails, carriage, and Stewart rings.
+const KIND_HEXAPOD_FRAME: u32 = 12;
+/// Instance `kind_bits` for outer `(10,10)` telescoping CNT Stewart strut sleeves.
+const KIND_HEXAPOD_STRUT_OUTER: u32 = 13;
+/// Instance `kind_bits` for inner `(5,5)` telescoping CNT pistons and joint collars.
+const KIND_HEXAPOD_STRUT_INNER: u32 = 14;
+/// Instance `kind_bits` for the diamondoid pusher stylus and contact tip.
+const KIND_HEXAPOD_STYLUS: u32 = 15;
+/// Maximum number of rigid-body transforms uploaded per frame for articulated mechanisms.
+const MAX_RIGID_TRANSFORMS: usize = 32;
+/// Maximum per-frame hexapod instance buffer capacity per mesh type.
+const HEXAPOD_INST_CAP: usize = 64;
 
 /// Number of radial spokes on the resonant flywheel rotor.
 const FLYWHEEL_SPOKE_COUNT: usize = 6;
@@ -201,6 +213,8 @@ pub struct StericRenderer {
     uniform_buf: wgpu::Buffer,
     rod_state_buf: wgpu::Buffer,
     rod_state_cap: usize,
+    rigid_transform_buf: wgpu::Buffer,
+    using_gpu_rod_binding: bool,
 
     box_mesh: GpuMesh,
     simple_box_mesh: GpuMesh,
@@ -226,6 +240,19 @@ pub struct StericRenderer {
     flywheel_rim_count: u32,
     flywheel_shaft_center: Vec3,
     flywheel_is_resonant: bool,
+    hexapod_box_instances: wgpu::Buffer,
+    hexapod_box_count: u32,
+    hexapod_cyl_instances: wgpu::Buffer,
+    hexapod_cyl_count: u32,
+    hexapod_rim_instances: wgpu::Buffer,
+    hexapod_rim_count: u32,
+    hexapod_octa_instances: wgpu::Buffer,
+    hexapod_octa_count: u32,
+    hexapod_xforms_scratch: Vec<[[f32; 4]; 4]>,
+    hexapod_box_scratch: Vec<BoxInstance>,
+    hexapod_cyl_scratch: Vec<BoxInstance>,
+    hexapod_rim_scratch: Vec<BoxInstance>,
+    hexapod_octa_scratch: Vec<BoxInstance>,
     guide_instances: wgpu::Buffer,
     guide_count: u32,
     contact_instances: wgpu::Buffer,
@@ -288,6 +315,16 @@ impl StericRenderer {
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
                     visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Storage { read_only: true },
@@ -491,8 +528,22 @@ impl StericRenderer {
 
         let rod_state_cap = spec.rods.len().max(64);
         let rod_state_buf = create_rod_state_buf(&device, rod_state_cap);
-        let bind_group =
-            create_bind_group(&device, &bind_group_layout, &uniform_buf, &rod_state_buf);
+        let rigid_transform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_rigid_transforms"),
+            size: (MAX_RIGID_TRANSFORMS * std::mem::size_of::<[[f32; 4]; 4]>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let ident_xforms = vec![Mat4::IDENTITY.to_cols_array_2d(); MAX_RIGID_TRANSFORMS];
+        queue.write_buffer(&rigid_transform_buf, 0, bytemuck::cast_slice(&ident_xforms));
+
+        let bind_group = create_bind_group(
+            &device,
+            &bind_group_layout,
+            &uniform_buf,
+            &rod_state_buf,
+            &rigid_transform_buf,
+        );
 
         let box_mesh =
             GpuMesh::upload(&device, &queue, "chamfered_box", &build_chamfered_box(0.08));
@@ -552,6 +603,31 @@ impl StericRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let hexapod_inst_bytes = (HEXAPOD_INST_CAP * std::mem::size_of::<BoxInstance>()) as u64;
+        let hexapod_box_instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_hexapod_boxes"),
+            size: hexapod_inst_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hexapod_cyl_instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_hexapod_cyls"),
+            size: hexapod_inst_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hexapod_rim_instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_hexapod_rims"),
+            size: hexapod_inst_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let hexapod_octa_instances = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_hexapod_octas"),
+            size: hexapod_inst_bytes,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         let mut renderer = Self {
             device,
@@ -579,6 +655,8 @@ impl StericRenderer {
             uniform_buf,
             rod_state_buf,
             rod_state_cap,
+            rigid_transform_buf,
+            using_gpu_rod_binding: false,
             box_mesh,
             simple_box_mesh,
             cyl_mesh,
@@ -602,6 +680,19 @@ impl StericRenderer {
             flywheel_rim_count: 0,
             flywheel_shaft_center: Vec3::ZERO,
             flywheel_is_resonant: false,
+            hexapod_box_instances,
+            hexapod_box_count: 0,
+            hexapod_cyl_instances,
+            hexapod_cyl_count: 0,
+            hexapod_rim_instances,
+            hexapod_rim_count: 0,
+            hexapod_octa_instances,
+            hexapod_octa_count: 0,
+            hexapod_xforms_scratch: Vec::with_capacity(MAX_RIGID_TRANSFORMS),
+            hexapod_box_scratch: Vec::with_capacity(HEXAPOD_INST_CAP),
+            hexapod_cyl_scratch: Vec::with_capacity(HEXAPOD_INST_CAP),
+            hexapod_rim_scratch: Vec::with_capacity(8),
+            hexapod_octa_scratch: Vec::with_capacity(4),
             guide_instances: dummy_guide,
             guide_count: 0,
             contact_instances,
@@ -799,7 +890,9 @@ impl StericRenderer {
                 &self.bind_group_layout,
                 &self.uniform_buf,
                 gpu.rod_render_buffer(),
+                &self.rigid_transform_buf,
             );
+            self.using_gpu_rod_binding = true;
         } else {
             if spec.rods.len() > self.rod_state_cap {
                 self.rod_state_cap = spec.rods.len().next_power_of_two().max(64);
@@ -810,7 +903,9 @@ impl StericRenderer {
                 &self.bind_group_layout,
                 &self.uniform_buf,
                 &self.rod_state_buf,
+                &self.rigid_transform_buf,
             );
+            self.using_gpu_rod_binding = false;
         }
 
         let high_density = spec.rods.len() > 16_000;
@@ -914,6 +1009,34 @@ impl StericRenderer {
                     size: knob.size,
                     meta,
                     rod_id: knob.rod as u32,
+                    extra: 0.0,
+                });
+            }
+
+            // Emit precision top-mounted brass actuator engagement lugs on every input rod so
+            // the overhead Stewart Platform hexapod's stylus visibly contacts each physical switch.
+            for (rod_idx, rod) in spec.rods.iter().enumerate() {
+                if rod.role != RodRole::Input {
+                    continue;
+                }
+                let axis_bits = match rod.axis {
+                    Axis::X => 0_u32,
+                    Axis::Y => 1_u32,
+                    Axis::Z => 2_u32,
+                };
+                let motion_bits = match rod.motion {
+                    MotionKind::Linear(_) => 0_u32,
+                    MotionKind::Rotary { .. } => 1_u32,
+                    MotionKind::ParallelCrank { .. } => 2_u32,
+                };
+                let phase_bits = (rod.phase as u32) & 15;
+                let lug_base = rod_actuator_lug_base(rod);
+                let meta = axis_bits | (1 << 4) | (phase_bits << 12) | (motion_bits << 16);
+                opaque.push(BoxInstance {
+                    base_center: [lug_base[0] as f32, lug_base[1] as f32, lug_base[2] as f32],
+                    size: [0.28, 0.28, 0.54],
+                    meta,
+                    rod_id: rod_idx as u32,
                     extra: 0.0,
                 });
             }
@@ -1028,6 +1151,318 @@ impl StericRenderer {
         );
     }
 
+    fn upload_hexapod_geometry(&mut self, hex_snap: Option<&HexapodSnapshot>) {
+        let Some(snap) = hex_snap else {
+            self.hexapod_box_count = 0;
+            self.hexapod_cyl_count = 0;
+            self.hexapod_rim_count = 0;
+            self.hexapod_octa_count = 0;
+            return;
+        };
+
+        self.hexapod_xforms_scratch.clear();
+        self.hexapod_box_scratch.clear();
+        self.hexapod_cyl_scratch.clear();
+        self.hexapod_rim_scratch.clear();
+        self.hexapod_octa_scratch.clear();
+
+        let meta_frame = 3 | (KIND_HEXAPOD_FRAME << 4);
+        let meta_outer = 3 | (KIND_HEXAPOD_STRUT_OUTER << 4);
+        let meta_inner = 3 | (KIND_HEXAPOD_STRUT_INNER << 4);
+        let meta_stylus = 3 | (KIND_HEXAPOD_STYLUS << 4);
+
+        let r_base = snap.base_radius.max(2.0);
+        let r_plat = snap.platform_radius.max(1.4);
+        let ring_thick = (r_base * 0.14).clamp(0.32, 2.2);
+        let rail_w = (r_base * 0.16).clamp(0.35, 2.4);
+        let rail_h = (r_base * 0.18).clamp(0.38, 2.6);
+
+        let [rx_min, rx_max, ry_min, ry_max] = snap.rail_bounds_xy;
+        let rx_mid = 0.5 * (rx_min + rx_max);
+        let ry_mid = 0.5 * (ry_min + ry_max);
+        let rx_len = (rx_max - rx_min).max(2.0) + rail_w * 2.0;
+        let ry_len = (ry_max - ry_min).max(2.0) + rail_w * 1.4;
+
+        let z_rail = snap.base_z + ring_thick * 0.5 + rail_h * 1.55;
+        let z_bridge = z_rail - rail_h * 0.55;
+        let z_floor = self.bounds_min.z - 0.6;
+        let col_h = (z_rail - z_floor).max(1.0);
+        let col_z_mid = 0.5 * (z_floor + z_rail);
+
+        // Transform 0: Static overhead gantry rails + 4 corner stanchion columns.
+        let xf_static = 0u32;
+        self.hexapod_xforms_scratch
+            .push(Mat4::IDENTITY.to_cols_array_2d());
+
+        for &y_rail in &[ry_min, ry_max] {
+            self.hexapod_box_scratch.push(BoxInstance {
+                base_center: [rx_mid, y_rail, z_rail],
+                size: [rx_len, rail_w, rail_h],
+                meta: meta_frame,
+                rod_id: xf_static,
+                extra: 0.0,
+            });
+        }
+        for &x_col in &[rx_min, rx_max] {
+            for &y_col in &[ry_min, ry_max] {
+                self.hexapod_box_scratch.push(BoxInstance {
+                    base_center: [x_col, y_col, col_z_mid],
+                    size: [rail_w, rail_w, col_h],
+                    meta: meta_frame,
+                    rod_id: xf_static,
+                    extra: 0.0,
+                });
+                self.hexapod_box_scratch.push(BoxInstance {
+                    base_center: [x_col, y_col, z_floor + rail_w * 0.25],
+                    size: [rail_w * 2.2, rail_w * 2.2, rail_w * 0.5],
+                    meta: meta_frame,
+                    rod_id: xf_static,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        // Transform 1: Moving Y-axis overhead bridge beam sliding along X.
+        let xf_bridge = self.hexapod_xforms_scratch.len() as u32;
+        self.hexapod_xforms_scratch.push(
+            Mat4::from_translation(Vec3::new(snap.gantry_xy[0], 0.0, 0.0)).to_cols_array_2d(),
+        );
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, ry_mid, z_bridge],
+            size: [rail_w * 1.25, ry_len, rail_h * 0.95],
+            meta: meta_frame,
+            rod_id: xf_bridge,
+            extra: 0.0,
+        });
+        for &y_end in &[ry_min, ry_max] {
+            self.hexapod_box_scratch.push(BoxInstance {
+                base_center: [0.0, y_end, z_rail],
+                size: [rail_w * 2.2, rail_w * 1.6, rail_h * 1.35],
+                meta: meta_frame,
+                rod_id: xf_bridge,
+                extra: 0.0,
+            });
+        }
+
+        // Transform 2: Sliding XY carriage saddle + upper Stewart base ring structure.
+        let xf_carriage = self.hexapod_xforms_scratch.len() as u32;
+        let m_carriage =
+            Mat4::from_translation(Vec3::new(snap.gantry_xy[0], snap.gantry_xy[1], snap.base_z));
+        self.hexapod_xforms_scratch
+            .push(m_carriage.to_cols_array_2d());
+        let z_saddle = (z_bridge - snap.base_z).max(0.4);
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, z_saddle],
+            size: [rail_w * 2.1, rail_w * 2.4, rail_h * 1.35],
+            meta: meta_frame,
+            rod_id: xf_carriage,
+            extra: 0.0,
+        });
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.5 * z_saddle],
+            size: [r_base * 0.42, r_base * 0.42, z_saddle],
+            meta: meta_frame,
+            rod_id: xf_carriage,
+            extra: 0.0,
+        });
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [r_base * 1.88, ring_thick * 0.65, ring_thick * 0.62],
+            meta: meta_frame,
+            rod_id: xf_carriage,
+            extra: 0.0,
+        });
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [ring_thick * 0.65, r_base * 1.88, ring_thick * 0.62],
+            meta: meta_frame,
+            rod_id: xf_carriage,
+            extra: 0.0,
+        });
+
+        // Transform 3: Hollow upper base ring (flywheel_rim_mesh rotated +90 deg X to lie in XY).
+        let xf_base_ring = self.hexapod_xforms_scratch.len() as u32;
+        let m_ring_rot = Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        self.hexapod_xforms_scratch
+            .push((m_carriage * m_ring_rot).to_cols_array_2d());
+        self.hexapod_rim_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [2.0 * r_base * 1.06, ring_thick, 2.0 * r_base * 1.06],
+            meta: meta_frame,
+            rod_id: xf_base_ring,
+            extra: 0.0,
+        });
+
+        // Transform 4: Lower 6-DOF moving Stewart platform + diamondoid pusher stylus.
+        let xf_plat = self.hexapod_xforms_scratch.len() as u32;
+        let plat_center = Vec3::from_array(snap.platform_center);
+        let plat_rot = Mat4::from_euler(
+            EulerRot::XYZ,
+            snap.platform_tilt_rad[0],
+            snap.platform_tilt_rad[1],
+            0.0,
+        );
+        let m_plat = Mat4::from_translation(plat_center) * plat_rot;
+        self.hexapod_xforms_scratch.push(m_plat.to_cols_array_2d());
+
+        // Crossed truss ribs + central collet hub.
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [r_plat * 1.86, ring_thick * 0.56, ring_thick * 0.52],
+            meta: meta_frame,
+            rod_id: xf_plat,
+            extra: 0.0,
+        });
+        self.hexapod_box_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [ring_thick * 0.56, r_plat * 1.86, ring_thick * 0.52],
+            meta: meta_frame,
+            rod_id: xf_plat,
+            extra: 0.0,
+        });
+        self.hexapod_cyl_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [r_plat * 0.34, r_plat * 0.34, ring_thick * 1.35],
+            meta: meta_inner,
+            rod_id: xf_plat,
+            extra: 0.0,
+        });
+
+        // Diamondoid pusher stylus shaft + faceted contact tip (glows amber/coral under contact load).
+        let contact_f = snap.contact_force_reduced;
+        let stylus_len = snap.stylus_length.max(1.0);
+        let shaft_d = (r_base * 0.085).clamp(0.28, 1.45);
+        let tip_w = (r_base * 0.145).clamp(0.46, 2.25);
+        let tip_h = (r_base * 0.22).clamp(0.62, 3.10);
+        let shaft_len = (stylus_len - 0.32 * tip_h).max(0.5);
+        self.hexapod_cyl_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, -0.5 * shaft_len],
+            size: [shaft_d, shaft_d, shaft_len],
+            meta: meta_stylus,
+            rod_id: xf_plat,
+            extra: contact_f,
+        });
+        self.hexapod_octa_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, -stylus_len],
+            size: [tip_w, tip_w, tip_h],
+            meta: meta_stylus,
+            rod_id: xf_plat,
+            extra: contact_f,
+        });
+
+        // Transform 5: Lower hollow platform ring.
+        let xf_plat_ring = self.hexapod_xforms_scratch.len() as u32;
+        self.hexapod_xforms_scratch
+            .push((m_plat * m_ring_rot).to_cols_array_2d());
+        self.hexapod_rim_scratch.push(BoxInstance {
+            base_center: [0.0, 0.0, 0.0],
+            size: [2.0 * r_plat * 1.06, ring_thick * 0.86, 2.0 * r_plat * 1.06],
+            meta: meta_frame,
+            rod_id: xf_plat_ring,
+            extra: 0.0,
+        });
+
+        // Transforms 6..12: Six exact 6-DOF telescoping CNT Stewart struts + spherical joint collars.
+        let r_out = (r_base * 0.052).clamp(0.16, 1.02);
+        let r_in = r_out * 0.64;
+        for strut in &snap.struts {
+            let b = Vec3::from_array(strut.base_anchor);
+            let p = Vec3::from_array(strut.platform_anchor);
+            let delta = p - b;
+            let len = delta.length().max(0.05);
+            let dir = delta / len;
+            let q_rot = if dir.z < -0.9999 {
+                Quat::from_rotation_x(std::f32::consts::PI)
+            } else {
+                Quat::from_rotation_arc(Vec3::Z, dir)
+            };
+            let xf_strut = self.hexapod_xforms_scratch.len() as u32;
+            self.hexapod_xforms_scratch
+                .push(Mat4::from_rotation_translation(q_rot, b).to_cols_array_2d());
+
+            let sleeve_len = len * 0.56;
+            let piston_len = len * 0.66;
+            self.hexapod_cyl_scratch.push(BoxInstance {
+                base_center: [0.0, 0.0, 0.5 * sleeve_len],
+                size: [2.0 * r_out, 2.0 * r_out, sleeve_len],
+                meta: meta_outer,
+                rod_id: xf_strut,
+                extra: 0.0,
+            });
+            self.hexapod_cyl_scratch.push(BoxInstance {
+                base_center: [0.0, 0.0, len - 0.5 * piston_len],
+                size: [2.0 * r_in, 2.0 * r_in, piston_len],
+                meta: meta_inner,
+                rod_id: xf_strut,
+                extra: 0.0,
+            });
+            // Upper & lower joint clevis collars.
+            self.hexapod_cyl_scratch.push(BoxInstance {
+                base_center: [0.0, 0.0, 0.0],
+                size: [2.3 * r_out, 2.3 * r_out, 1.45 * r_out],
+                meta: meta_inner,
+                rod_id: xf_strut,
+                extra: 0.0,
+            });
+            self.hexapod_cyl_scratch.push(BoxInstance {
+                base_center: [0.0, 0.0, len],
+                size: [2.3 * r_out, 2.3 * r_out, 1.45 * r_out],
+                meta: meta_inner,
+                rod_id: xf_strut,
+                extra: 0.0,
+            });
+        }
+
+        if !self.hexapod_xforms_scratch.is_empty() {
+            let count = self.hexapod_xforms_scratch.len().min(MAX_RIGID_TRANSFORMS);
+            self.queue.write_buffer(
+                &self.rigid_transform_buf,
+                0,
+                bytemuck::cast_slice(&self.hexapod_xforms_scratch[..count]),
+            );
+        }
+
+        let box_n = self.hexapod_box_scratch.len().min(HEXAPOD_INST_CAP);
+        self.hexapod_box_count = box_n as u32;
+        if box_n > 0 {
+            self.queue.write_buffer(
+                &self.hexapod_box_instances,
+                0,
+                bytemuck::cast_slice(&self.hexapod_box_scratch[..box_n]),
+            );
+        }
+
+        let cyl_n = self.hexapod_cyl_scratch.len().min(HEXAPOD_INST_CAP);
+        self.hexapod_cyl_count = cyl_n as u32;
+        if cyl_n > 0 {
+            self.queue.write_buffer(
+                &self.hexapod_cyl_instances,
+                0,
+                bytemuck::cast_slice(&self.hexapod_cyl_scratch[..cyl_n]),
+            );
+        }
+
+        let rim_n = self.hexapod_rim_scratch.len().min(HEXAPOD_INST_CAP);
+        self.hexapod_rim_count = rim_n as u32;
+        if rim_n > 0 {
+            self.queue.write_buffer(
+                &self.hexapod_rim_instances,
+                0,
+                bytemuck::cast_slice(&self.hexapod_rim_scratch[..rim_n]),
+            );
+        }
+
+        let octa_n = self.hexapod_octa_scratch.len().min(HEXAPOD_INST_CAP);
+        self.hexapod_octa_count = octa_n as u32;
+        if octa_n > 0 {
+            self.queue.write_buffer(
+                &self.hexapod_octa_instances,
+                0,
+                bytemuck::cast_slice(&self.hexapod_octa_scratch[..octa_n]),
+            );
+        }
+    }
+
     fn upload_dynamic_state(
         &mut self,
         world: &SimWorld,
@@ -1035,6 +1470,28 @@ impl StericRenderer {
         settings: ViewSettings,
     ) {
         let rod_count = world.spec().rods.len();
+        if rod_count > self.rod_state_cap {
+            self.rod_state_cap = rod_count.next_power_of_two().max(64);
+            self.rod_state_buf = create_rod_state_buf(&self.device, self.rod_state_cap);
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.rod_state_buf,
+                &self.rigid_transform_buf,
+            );
+            self.using_gpu_rod_binding = false;
+        } else if self.using_gpu_rod_binding {
+            self.bind_group = create_bind_group(
+                &self.device,
+                &self.bind_group_layout,
+                &self.uniform_buf,
+                &self.rod_state_buf,
+                &self.rigid_transform_buf,
+            );
+            self.using_gpu_rod_binding = false;
+        }
+
         self.rod_states_scratch.clear();
         self.rod_states_scratch.reserve(rod_count);
         for (i, rod) in world.spec().rods.iter().enumerate() {
@@ -1127,6 +1584,13 @@ impl StericRenderer {
         // Compute world clip bounds from normalized [0, 1] slice sliders (tight Z bounds when
         // isolating 2-Tier 3D Mirror decks, generous padding when showing the full stack).
         let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
+
+        // Update animated 3D overhead XY gantry & 6-DOF Stewart Platform hexapod (live or scrubbed).
+        let hex_snap = scrub_frame
+            .and_then(|tf| tf.hexapod.as_ref())
+            .cloned()
+            .or_else(|| world.hexapod_snapshot());
+        self.upload_hexapod_geometry(hex_snap.as_ref());
 
         // Update animated 3D flywheel & camshaft rotation angle and normalized speed deviation
         // directly in uniforms (zero per-frame instance buffer reallocations).
@@ -1234,13 +1698,30 @@ impl StericRenderer {
                 label: Some("steric_cad_encoder"),
             });
 
-        let use_gpu_zero_copy = self.gpu_sim.is_some() && scrub_frame.is_none();
+        let use_gpu_zero_copy =
+            self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_hexapod_actuator();
         if use_gpu_zero_copy {
+            if !self.using_gpu_rod_binding
+                && let Some(gpu) = &self.gpu_sim
+            {
+                self.bind_group = create_bind_group(
+                    &self.device,
+                    &self.bind_group_layout,
+                    &self.uniform_buf,
+                    gpu.rod_render_buffer(),
+                    &self.rigid_transform_buf,
+                );
+                self.using_gpu_rod_binding = true;
+            }
             if gpu_substeps > 0 {
                 self.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
             self.upload_gpu_mode_uniforms(world, settings);
             self.contact_count = 0;
+            self.hexapod_box_count = 0;
+            self.hexapod_cyl_count = 0;
+            self.hexapod_rim_count = 0;
+            self.hexapod_octa_count = 0;
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings);
         }
@@ -1328,6 +1809,45 @@ impl StericRenderer {
                 pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
             }
 
+            if self.hexapod_box_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.hexapod_box_instances.slice(..));
+                pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.hexapod_box_count);
+            }
+
+            if self.hexapod_rim_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.hexapod_rim_instances.slice(..));
+                pass.set_index_buffer(
+                    self.flywheel_rim_mesh.ib.slice(..),
+                    wgpu::IndexFormat::Uint16,
+                );
+                pass.draw_indexed(
+                    0..self.flywheel_rim_mesh.index_count,
+                    0,
+                    0..self.hexapod_rim_count,
+                );
+            }
+
+            if self.hexapod_cyl_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.hexapod_cyl_instances.slice(..));
+                pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.hexapod_cyl_count);
+            }
+
+            if self.hexapod_octa_count > 0 {
+                pass.set_pipeline(&self.cad_pipeline);
+                pass.set_vertex_buffer(0, self.octa_mesh.vb.slice(..));
+                pass.set_vertex_buffer(1, self.hexapod_octa_instances.slice(..));
+                pass.set_index_buffer(self.octa_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                pass.draw_indexed(0..self.octa_mesh.index_count, 0, 0..self.hexapod_octa_count);
+            }
+
             if self.guide_count > 0 && settings.guide_alpha > 0.01 {
                 pass.set_pipeline(&self.guide_pipeline);
                 pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
@@ -1368,7 +1888,7 @@ impl StericRenderer {
         let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
         let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
 
-        if self.gpu_sim.is_some() && scrub_frame.is_none() {
+        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_hexapod_actuator() {
             self.upload_gpu_mode_uniforms(world, settings);
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings);
@@ -1795,6 +2315,7 @@ fn create_bind_group(
     layout: &wgpu::BindGroupLayout,
     uniform_buf: &wgpu::Buffer,
     rod_state_buf: &wgpu::Buffer,
+    rigid_transform_buf: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("steric_bg"),
@@ -1807,6 +2328,10 @@ fn create_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: rod_state_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: rigid_transform_buf.as_entire_binding(),
             },
         ],
     })

@@ -53,13 +53,16 @@ impl LogicalBit {
     }
 
     /// Drives this logical input bit live in a running [`SimWorld`].
+    ///
+    /// When the coupled 6-DOF hexapod actuator is enabled on `world`, queues physical steric push
+    /// toggles for each rail rod; otherwise updates direct `ConstantTarget` springs immediately.
     pub fn set_live(&self, world: &mut SimWorld, value: bool) {
         let q_pos = if value { 1.0 } else { 0.0 };
         for &pi in &self.pos_rods {
-            world.set_constant_input(pi, q_pos);
+            world.queue_hexapod_rod_toggle(pi, q_pos);
         }
         for &ni in &self.neg_rods {
-            world.set_constant_input(ni, 1.0 - q_pos);
+            world.queue_hexapod_rod_toggle(ni, 1.0 - q_pos);
         }
     }
 

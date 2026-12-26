@@ -9,6 +9,7 @@ pub mod checkpoint;
 pub mod clock;
 #[cfg(feature = "gpu")]
 pub mod gpu;
+pub mod hexapod;
 pub mod model;
 pub mod pdk0;
 pub mod pdk1;
@@ -36,6 +37,10 @@ pub use checkpoint::{
 pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, GpuWorldState, PHYSICS_WGSL};
+pub use hexapod::{
+    HexapodPhase, HexapodSnapshot, HexapodSpec, HexapodStrutPose, rod_actuator_lug_base,
+    rod_actuator_lug_pos_and_tangent,
+};
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
     PortMetadata, Regime, RodRole, RodSpec,

@@ -34,6 +34,9 @@ var<uniform> u: Uniforms;
 @group(0) @binding(1)
 var<storage, read> rod_states: array<RodGpuState>;
 
+@group(0) @binding(2)
+var<storage, read> rigid_transforms: array<mat4x4<f32>>;
+
 struct VertexIn {
     @location(0) pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -44,7 +47,8 @@ struct InstanceIn {
     @location(3) size: vec3<f32>,
     // bits 0..2: axis (0=X, 1=Y, 2=Z, 3=Static)
     // bits 4..7: kind (0=Rod, 1=Knob, 2=Guide, 3=Contact, 4=PivotPin, 5=CrankArm, 6=WristPin,
-    //                  7=FlywheelRim, 8=FlywheelSpoke/Hub/Axle, 9=FlywheelNotch, 10=CamLobe, 11=CamBearing)
+    //                  7=FlywheelRim, 8=FlywheelSpoke/Hub/Axle, 9=FlywheelNotch, 10=CamLobe, 11=CamBearing,
+    //                  12=HexapodFrame, 13=HexapodStrutOuter, 14=HexapodStrutInner, 15=HexapodStylus)
     // bits 8..11: role (0=Input, 1=Logic, 2=Output, 3=ClockBar)
     // bits 12..15: phase (0..15)
     // bits 16..17: motion_mode (0=Linear, 1=Rotary, 2=ParallelCrank)
@@ -89,8 +93,19 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
 
     var world_pos = p0;
     var world_normal = n0;
+    var out_rod_id = inst.rod_id;
 
-    if inst.rod_id != 0xffffffffu {
+    if kind_bits >= 12u {
+        // Coupled 6-DOF Stewart Platform hexapod & overhead XY gantry links transformed by
+        // `rigid_transforms[inst.rod_id]`. Clear `out_rod_id` so picking/selection ignore it.
+        if inst.rod_id != 0xffffffffu {
+            let xform = rigid_transforms[inst.rod_id];
+            world_pos = (xform * vec4<f32>(p0, 1.0)).xyz;
+            let rot = mat3x3<f32>(xform[0].xyz, xform[1].xyz, xform[2].xyz);
+            world_normal = normalize(rot * n0);
+        }
+        out_rod_id = 0xffffffffu;
+    } else if inst.rod_id != 0xffffffffu {
         let st = rod_states[inst.rod_id];
         q = st.q;
         stress = st.steric_force;
@@ -166,7 +181,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     out.world_pos = world_pos;
     out.world_normal = world_normal;
     out.flags = inst.flags;
-    out.rod_id = inst.rod_id;
+    out.rod_id = out_rod_id;
     out.q = q;
     out.stress = stress;
     out.heat = heat;
@@ -219,6 +234,31 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     let role_bits = (flags >> 8u) & 15u;
     let phase_bits = (flags >> 12u) & 15u;
     let mode = i32(round(u.params.x));
+
+    // Coupled overhead XY gantry + 6-DOF diamondoid Stewart Platform hexapod hardware.
+    if kind_bits >= 12u {
+        if kind_bits == 12u {
+            // Anodized slate-titanium gantry rails, stanchions, XY carriage, and Stewart rings.
+            return vec3<f32>(0.32, 0.37, 0.45);
+        }
+        if kind_bits == 13u {
+            // Outer (10,10) telescoping carbon-nanotube sleeves.
+            return vec3<f32>(0.18, 0.27, 0.38);
+        }
+        if kind_bits == 14u {
+            // Inner (5,5) telescoping CNT pistons and machined joint collars.
+            return vec3<f32>(0.54, 0.76, 0.86);
+        }
+        // kind_bits == 15u: diamondoid pusher stylus (crystalline cyan -> warm amber/coral under load).
+        let load = clamp(stress * 0.42, 0.0, 1.0);
+        let idle_diamond = vec3<f32>(0.62, 0.90, 0.98);
+        let warm_load = vec3<f32>(1.00, 0.58, 0.16);
+        let high_load = vec3<f32>(1.00, 0.24, 0.16);
+        if load < 0.5 {
+            return mix(idle_diamond, warm_load, load * 2.0);
+        }
+        return mix(warm_load, high_load, (load - 0.5) * 2.0);
+    }
 
     // Power-clock flywheel & eccentric camshaft hardware keeps realistic metallic shading
     // across all diagnostic view modes while highlighting speed deviation and cam phases.
@@ -326,8 +366,9 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let ambient = mix(vec3<f32>(0.16, 0.18, 0.23), vec3<f32>(0.34, 0.37, 0.42), hemi);
 
     let h_key = normalize(l_key + v);
-    let spec_pow = select(48.0, 64.0, kind_bits >= 7u && kind_bits <= 10u);
-    let spec_mult = select(1.0, 1.35, kind_bits >= 7u && kind_bits <= 10u);
+    let is_machined_metal = (kind_bits >= 7u && kind_bits <= 10u) || kind_bits >= 12u;
+    let spec_pow = select(48.0, 64.0, is_machined_metal);
+    let spec_mult = select(1.0, 1.35, is_machined_metal);
     let spec_key = pow(max(dot(n, h_key), 0.0), spec_pow) * spec_mult;
     let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim) * 0.5 + 0.5, 0.0);
 
@@ -338,6 +379,9 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     if kind_bits == 9u {
         let dev_mag = abs(flywheel_dev_signal());
         col += albedo * (0.14 + 0.24 * dev_mag);
+    } else if kind_bits == 15u {
+        let load = clamp(frag.stress * 0.42, 0.0, 1.0);
+        col += albedo * (0.10 + 0.55 * load);
     }
 
     let sel_id = i32(round(u.params.y)) - 1;

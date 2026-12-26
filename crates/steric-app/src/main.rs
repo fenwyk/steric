@@ -53,11 +53,12 @@ use steric_eda::{
 };
 use steric_sim::{
     AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
-    GpuWorldState, LANDAUER_LIMIT_KT, MaterialPreset, PortMetadata, PresetCircuit, Regime, RodRole,
-    RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
-    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
-    build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
-    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
+    GpuWorldState, HexapodPhase, HexapodSnapshot, LANDAUER_LIMIT_KT, MaterialPreset, PortMetadata,
+    PresetCircuit, Regime, RodRole, RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame,
+    adiabatic_sweep_to_csv, build_merkle_rotary_shift_register, build_preset_circuit,
+    build_reversible_fredkin_gate, build_reversible_pipelined_ring, format_energy_si,
+    format_force_si, format_freq_si, format_length_si, run_adiabatic_sweep, run_thermal_sweep,
+    thermal_sweep_to_csv,
 };
 
 use crate::drawer::{
@@ -470,6 +471,8 @@ struct WorkbenchState {
     last_slider_frac: f32,
     adiabatic_points: Vec<AdiabaticPoint>,
     thermal_points: Vec<ThermalPoint>,
+    /// Whether physical 6-DOF Stewart hexapod input actuation persists across resets/circuit loads.
+    hexapod_enabled: bool,
 }
 
 fn material_from_scale(scale: steric_sim::UnitScale) -> MaterialPreset {
@@ -693,6 +696,7 @@ impl WorkbenchState {
             last_slider_frac: 1.0,
             adiabatic_points: Vec::new(),
             thermal_points: Vec::new(),
+            hexapod_enabled: false,
         })
     }
 
@@ -770,6 +774,9 @@ impl WorkbenchState {
                 world.set_trace_recording(0, stride);
             } else {
                 world.set_trace_recording(360, stride);
+            }
+            if self.hexapod_enabled && !world.has_hexapod_actuator() {
+                world.enable_auto_hexapod();
             }
             self.world = world;
             self.scrub_index = None;
@@ -888,6 +895,7 @@ impl WorkbenchState {
         self.scrub_index = None;
         if let Some(r) = self.renderer.as_mut()
             && r.has_gpu_sim()
+            && !self.world.has_hexapod_actuator()
         {
             r.step_gpu_phase_degrees(degrees, self.settings.selected_rod);
             return;
@@ -907,7 +915,8 @@ impl WorkbenchState {
         let gpu_mode = self
             .renderer
             .as_ref()
-            .is_some_and(StericRenderer::has_gpu_sim);
+            .is_some_and(StericRenderer::has_gpu_sim)
+            && !self.world.has_hexapod_actuator();
         let mut gpu_substeps = 0_u32;
 
         if self.playing && self.scrub_index.is_none() {
@@ -972,7 +981,7 @@ impl WorkbenchState {
         let settings = self.settings;
         let world = &self.world;
         self.renderer.as_mut().map(|r| {
-            if r.has_gpu_sim() && scrub.is_none() {
+            if r.has_gpu_sim() && scrub.is_none() && !world.has_hexapod_actuator() {
                 r.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
             r.render_frame_with_gpu(world, scrub.as_ref(), settings, 0)
@@ -1002,6 +1011,7 @@ struct WorkbenchUi {
     color_select: Signal<Option<usize>>,
     alu_op_sig: Signal<usize>,
     rev_dir_sig: Signal<usize>,
+    hexapod_mode_sig: Signal<usize>,
     tier_cutaway: Signal<usize>,
     slice_z: Signal<f32>,
     guide_alpha: Signal<f32>,
@@ -1059,6 +1069,7 @@ impl WorkbenchUi {
             color_select: Signal::new(Some(0)),
             alu_op_sig: Signal::new(0),
             rev_dir_sig: Signal::new(0),
+            hexapod_mode_sig: Signal::new(0),
             tier_cutaway: Signal::new(0),
             slice_z: Signal::new(1.0_f32),
             guide_alpha: Signal::new(0.22_f32),
@@ -1603,10 +1614,11 @@ fn reset_camera_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
 
 fn main() {
     #[cfg(not(target_arch = "wasm32"))]
-    let initial = {
+    let (initial, cli_hexapod) = {
         let cli_args: Vec<String> = env::args().skip(1).collect();
         let mut load_json_path: Option<PathBuf> = None;
         let mut load_material_path: Option<PathBuf> = None;
+        let mut enable_hexapod = false;
         let mut i = 0;
         while i < cli_args.len() {
             match cli_args[i].as_str() {
@@ -1622,6 +1634,9 @@ fn main() {
                         load_material_path = Some(PathBuf::from(p));
                     }
                 }
+                "--hexapod" => {
+                    enable_hexapod = true;
+                }
                 arg if !arg.starts_with('-') && load_json_path.is_none() => {
                     load_json_path = Some(PathBuf::from(arg));
                 }
@@ -1629,18 +1644,28 @@ fn main() {
             }
             i += 1;
         }
-        WorkbenchState::new(load_json_path, load_material_path)
+        (
+            WorkbenchState::new(load_json_path, load_material_path),
+            enable_hexapod,
+        )
     };
     #[cfg(target_arch = "wasm32")]
-    let initial = WorkbenchState::new_web();
+    let (initial, cli_hexapod) = (WorkbenchState::new_web(), false);
 
-    let initial = match initial {
+    let mut initial = match initial {
         Ok(s) => s,
         Err(err) => {
             eprintln!("Failed to initialize steric simulation: {err}");
             return;
         }
     };
+    if cli_hexapod || initial.world.has_hexapod_actuator() {
+        if !initial.world.has_hexapod_actuator() {
+            initial.world.enable_auto_hexapod();
+        }
+        initial.hexapod_enabled = true;
+    }
+    let initial_hexapod = initial.hexapod_enabled;
     let initial_mat_idx = material_to_select_index(initial.material);
     let initial_circuit_idx = if initial.custom_circuit_spec.is_some() {
         None
@@ -1649,6 +1674,9 @@ fn main() {
     };
     let state = Rc::new(RefCell::new(initial));
     let ui = WorkbenchUi::new(initial_mat_idx, initial_circuit_idx);
+    if initial_hexapod {
+        ui.hexapod_mode_sig.set(1);
+    }
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
     theme::LatticeTheme::install_context();
@@ -2400,10 +2428,18 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     let _tick = ui.hud_tick.get();
     let cur_alu_op = ui.alu_op_sig.get();
     let cur_rev_dir = ui.rev_dir_sig.get();
+    let want_hexapod = ui.hexapod_mode_sig.get() == 1;
 
-    // Sync ALU opcode and Pendulum reverse direction controls onto discovered pins live.
+    // Sync hexapod actuator mode, ALU opcode, and Pendulum direction controls live.
     {
         let mut st = state.borrow_mut();
+        if want_hexapod && !st.world.has_hexapod_actuator() {
+            st.world.enable_auto_hexapod();
+            st.hexapod_enabled = true;
+        } else if !want_hexapod && st.world.has_hexapod_actuator() {
+            st.world.disable_hexapod_actuator();
+            st.hexapod_enabled = false;
+        }
         let is_alu = st.custom_circuit_spec.is_none()
             && matches!(
                 st.preset,
@@ -2542,6 +2578,8 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         input_buses,
         input_vals,
         io_meta_map,
+        hex_snap,
+        scale_len_m,
     ) = {
         let st = state.borrow();
         let snap_fn = |idx: usize| st.snap_for_rod(idx);
@@ -2584,6 +2622,12 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             }
         }
 
+        let hex_snap: Option<HexapodSnapshot> = st
+            .scrub_index
+            .and_then(|idx| st.world.trace().get(idx))
+            .and_then(|tf| tf.hexapod.clone())
+            .or_else(|| st.world.hexapod_snapshot());
+
         (
             st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::AluCpu4Bit,
             st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::ReversibleAlu4,
@@ -2593,6 +2637,8 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             st.pins.inputs.clone(),
             in_vals,
             meta_map,
+            hex_snap,
+            st.world.scale().length_m,
         )
     };
 
@@ -2719,6 +2765,127 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .build()
                 .with_style(|s| s.flex_shrink(0.0)),
         );
+
+        let actuator_tip = "Instant: direct spring switching · Hexapod Arm: overhead 6-DOF diamondoid Stewart hexapod physically toggles input rod latches via steric contact";
+        sections.push(
+            Tooltip::new(actuator_tip)
+                .trigger(with_control_size(ControlSize::Small, || {
+                    segmented_control(&["Instant", "Hexapod Arm"], &ui.hexapod_mode_sig)
+                        .size(ControlSize::Small)
+                        .full_width(true)
+                        .build()
+                }))
+                .build(),
+        );
+
+        if let Some(snap) = &hex_snap {
+            let phase_label = if snap.stalled {
+                "Stalled · Jammed"
+            } else {
+                snap.phase.label()
+            };
+            let phase_variant = if snap.stalled {
+                BadgeVariant::Warning
+            } else if matches!(snap.phase, HexapodPhase::Pushing) {
+                BadgeVariant::Success
+            } else if matches!(snap.phase, HexapodPhase::Idle) {
+                BadgeVariant::Default
+            } else {
+                BadgeVariant::Info
+            };
+
+            let target_desc = snap.target_rod.map(|rod_idx| {
+                let port_lbl = input_buses
+                    .iter()
+                    .find(|bus| {
+                        bus.bits
+                            .iter()
+                            .any(|b| b.pos_rods.contains(&rod_idx) || b.neg_rods.contains(&rod_idx))
+                    })
+                    .map(|bus| {
+                        io_meta_map
+                            .get(&bus.name)
+                            .map(|m| m.label.clone())
+                            .unwrap_or_else(|| {
+                                bus.name.strip_prefix("in_").unwrap_or(&bus.name).to_owned()
+                            })
+                    })
+                    .unwrap_or_else(|| "Input latch".to_owned());
+                let tgt = if snap.target_q >= 0.5 { "1" } else { "0" };
+                format!("{port_lbl} → {tgt}")
+            });
+
+            let tip_pos = glam::Vec3::from_array(snap.tip_pos);
+            let base_z = snap.base_z;
+            let base_r = snap.base_radius;
+            let focus_btn = Tooltip::new(
+                "Frame the 3D viewport on the overhead Stewart hexapod and input lugs",
+            )
+            .trigger(with_control_size(ControlSize::Small, || {
+                button("Focus Arm")
+                    .variant(ButtonVariant::Secondary)
+                    .build()
+                    .on_click(clone!([state, ui], move || {
+                        if let Some(r) = state.borrow_mut().renderer.as_mut() {
+                            r.camera.frame_hexapod(tip_pos, base_z, base_r);
+                        }
+                        ui.bump_hud();
+                    }))
+            }))
+            .build();
+
+            let mut header_row: Vec<View> = vec![
+                badge(phase_label)
+                    .variant(phase_variant)
+                    .build()
+                    .with_style(|s| s.flex_shrink(0.0)),
+            ];
+            if snap.queued_count > 0 {
+                header_row.push(
+                    badge(format!("+{}", snap.queued_count))
+                        .variant(BadgeVariant::Default)
+                        .build()
+                        .with_style(|s| s.flex_shrink(0.0)),
+                );
+            }
+            header_row.push(spacer().into());
+            header_row.push(focus_btn);
+
+            let force_str = format_force_si(snap.contact_force_si_n);
+            let defl_str = format_length_si(f64::from(snap.tip_deflection_stroke) * scale_len_m);
+            let telemetry_line = match target_desc {
+                Some(tgt) => format!("{tgt} · {force_str} · Δ {defl_str}"),
+                None => format!("Contact {force_str} · Jitter Δ {defl_str}"),
+            };
+
+            sections.push(
+                vstack([
+                    hstack(header_row)
+                        .align(AlignItems::Center)
+                        .gap(Space::Xs)
+                        .build()
+                        .fill_width(),
+                    label(telemetry_line)
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .secondary()
+                        .truncate()
+                        .build()
+                        .fill_width(),
+                ])
+                .gap(Space::Px(4.0))
+                .build()
+                .with_style(|s| {
+                    s.padding_inline(Space::Xs)
+                        .padding_block(Space::Px(5.0))
+                        .background(tc.surface_elevated)
+                        .border(1.0, tc.border)
+                        .corner_radius(Radius::Sm)
+                })
+                .fill_width(),
+            );
+        }
     }
 
     let mut scalar_input_rows: Vec<View> = Vec::new();
@@ -5323,6 +5490,46 @@ mod tests {
             assert!(
                 res.is_ok(),
                 "annotated I/O panel layout failed at {w}x{h} (dark={dark}): {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn workbench_layout_hexapod_arm_mode_and_active_push() {
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            let state = Rc::new(RefCell::new(
+                WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+            ));
+            let ui = WorkbenchUi::new(0, Some(0));
+            ui.hexapod_mode_sig.set(1);
+            {
+                let mut st = state.borrow_mut();
+                st.world.enable_auto_hexapod();
+                st.hexapod_enabled = true;
+                let st_ref = &mut *st;
+                if let Some(first_bus) = st_ref.pins.inputs.first()
+                    && let Some(first_bit) = first_bus.bits.first()
+                {
+                    let name = first_bit.name.clone();
+                    st_ref.pins.toggle_input_live(&mut st_ref.world, &name);
+                }
+                st_ref.world.step_n(400);
+            }
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree::new failed: {e:?}"));
+            let res = tree.compute_layout(w, h);
+            assert!(
+                res.is_ok(),
+                "hexapod arm workbench layout failed at {w}x{h} (dark={dark}): {res:?}"
             );
         }
     }

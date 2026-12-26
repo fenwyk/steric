@@ -90,6 +90,17 @@ impl OrbitCamera {
     pub fn zoom(&mut self, factor: f32) {
         self.distance = (self.distance * factor).clamp(1.8, 3200.0);
     }
+
+    /// Smoothly repositions the camera to inspect the overhead Stewart Platform hexapod and the
+    /// input rod lugs beneath its diamondoid pusher stylus at an elevated 3/4 CAD angle.
+    pub fn frame_hexapod(&mut self, tip_pos: Vec3, base_z: f32, base_radius: f32) {
+        let mid_z = 0.40 * (tip_pos.z + base_z);
+        self.target = Vec3::new(tip_pos.x, tip_pos.y, mid_z);
+        self.yaw = -0.78;
+        self.pitch = 0.28;
+        let span = base_radius.max(3.0) * 2.6;
+        self.distance = (span / (0.5 * self.fov_y).sin() * 0.85).clamp(7.0, 380.0);
+    }
 }
 
 /// Computes the world-space `(min, max)` bounding box of a [`CircuitSpec`].

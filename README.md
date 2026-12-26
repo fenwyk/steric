@@ -58,7 +58,7 @@ cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --pdk p
 # Ingest calibrated LAMMPS AIREBO or eutactic neural Δ-NN material profiles
 cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material-json data/calibration/eutactic_pdk0_delta_300k.json
 cargo run --release -p steric-app -- --material-json data/calibration/diamond_100_airebo_300k.json
-cargo run --release -p steric-app -- --load rev_risc4_pdk1.json
+cargo run --release -p steric-app -- --load rev_risc4_pdk1.json --hexapod
 
 # Export a LAMMPS AIREBO calibration deck or fit polymer friction from incline-plane CSV trials
 cargo run --release -p steric-sim --bin steric-calibrate -- --export-lammps ./md_deck --out calibrated.json

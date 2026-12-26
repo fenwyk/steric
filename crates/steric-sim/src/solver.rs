@@ -118,7 +118,8 @@ use crate::checkpoint::{
     ScrubGroup, ScrubReport, evaluate_scrub_plan, kt_to_reduced, syndrome_landauer_kt,
 };
 use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
-use crate::model::{CircuitSpec, DriveKind, Regime};
+use crate::hexapod::{HexapodRuntime, HexapodSnapshot, HexapodSpec};
+use crate::model::{CircuitSpec, DriveKind, Regime, RodRole};
 use crate::steric::{StericContact, eval_steric_box_with_cubic};
 use crate::units::UnitScale;
 
@@ -223,19 +224,25 @@ pub struct EnergyTelemetry {
     /// Cumulative cooling/Landauer heat dumped into the bath by periodic entropy-scrub checkpoints.
     #[serde(default)]
     pub entropy_scrub_dissipation: f64,
+    /// Coupled hexapod actuator tip kinetic energy `0.5 * m_tip * |v_tip|^2`.
+    #[serde(default)]
+    pub actuator_kinetic: f64,
+    /// Coupled hexapod actuator compliant strut spring potential energy.
+    #[serde(default)]
+    pub u_actuator: f64,
 }
 
 impl EnergyTelemetry {
     /// Total potential energy `U`.
     #[must_use]
     pub fn potential(self) -> f64 {
-        self.u_axial + self.u_detent + self.u_stop + self.u_clock + self.u_steric
+        self.u_axial + self.u_detent + self.u_stop + self.u_clock + self.u_steric + self.u_actuator
     }
 
-    /// Total mechanical energy `E = K_rods + K_flywheel + U`.
+    /// Total mechanical energy `E = K_rods + K_flywheel + K_actuator + U`.
     #[must_use]
     pub fn mechanical(self) -> f64 {
-        self.kinetic + self.flywheel_kinetic + self.potential()
+        self.kinetic + self.flywheel_kinetic + self.actuator_kinetic + self.potential()
     }
 
     /// Fraction of peak flywheel-injected spring energy recycled back into the flywheel (`[0, 1]`).
@@ -283,6 +290,9 @@ pub struct TraceFrame {
     /// Instantaneous flywheel angular velocity `omega` in reduced `rad / T0` (`None` in Kinematic mode).
     #[serde(default)]
     pub flywheel_omega: Option<f32>,
+    /// Coupled overhead XY gantry + 6-DOF Stewart hexapod state at this instant (when active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hexapod: Option<HexapodSnapshot>,
 }
 
 /// Internal compiled rod metadata.
@@ -382,6 +392,11 @@ pub struct SimWorld {
     fw_inertia_red: f64,
     fw_omega_min: f64,
     fw_omega_max: f64,
+
+    // Optional coupled 6-DOF diamondoid Stewart Platform hexapod input actuator.
+    hexapod: Option<HexapodRuntime>,
+    saved_input_drives: Vec<(usize, f64)>,
+    saved_input_detents: Vec<(usize, f64)>,
 
     trace: VecDeque<TraceFrame>,
     trace_capacity: usize,
@@ -627,17 +642,29 @@ impl SimWorld {
             fw_inertia_red,
             fw_omega_min: fw_omega,
             fw_omega_max: fw_omega,
+            hexapod: None,
+            saved_input_drives: Vec::new(),
+            saved_input_detents: Vec::new(),
             trace: VecDeque::with_capacity(512),
             trace_capacity: 512,
             trace_stride: 10,
         };
 
         world.rebuild_thermostat_cache();
+        if let Some(hex_spec) = world.spec.hexapod_actuator.clone() {
+            world.enable_hexapod_actuator(hex_spec);
+        }
         world.evaluate_forces_and_potentials(0.0);
         world.energy.kinetic = world.compute_kinetic();
         world.energy.flywheel_kinetic =
             0.5 * world.fw_inertia_red * world.fw_omega * world.fw_omega;
+        world.energy.actuator_kinetic = world
+            .hexapod
+            .as_ref()
+            .map_or(0.0, HexapodRuntime::kinetic_energy);
         world.energy.initial_mechanical = world.energy.mechanical();
+        world.energy.cumulative_clock_work = 0.0;
+        world.energy.external_drive_work = 0.0;
         world.record_trace_frame();
         Ok(world)
     }
@@ -679,6 +706,173 @@ impl SimWorld {
                 self.seg_ou_c[i] = c;
                 self.seg_ou_sigma[i] = sigma;
             }
+        }
+        if let Some(hex) = &mut self.hexapod {
+            let (temp_k, conservative) = match self.regime {
+                Regime::Nanoscale { temp_k, drag_kgps } => {
+                    (temp_k, drag_kgps <= 0.0 && temp_k <= 0.0)
+                }
+                Regime::MemsFlexure {
+                    temp_k,
+                    squeeze_drag_kgps,
+                    ..
+                } => (temp_k, squeeze_drag_kgps <= 0.0 && temp_k <= 0.0),
+                Regime::Macro { .. } => (0.0, false),
+            };
+            hex.rebuild_thermostat(self.scale, self.dt, temp_k, conservative);
+        }
+    }
+
+    /// Enables the coupled overhead XY gantry + 6-DOF diamondoid Stewart Platform hexapod
+    /// actuator, converting `RodRole::Input` rods from invisible `ConstantTarget` springs into
+    /// physical bistable holding detents toggled exclusively via steric contact.
+    pub fn enable_hexapod_actuator(&mut self, hex_spec: HexapodSpec) {
+        if self.hexapod.is_some() {
+            self.disable_hexapod_actuator();
+        }
+
+        let u_before = self.energy.potential();
+        let temp_k = self.regime.temperature_k();
+        let conservative = matches!(
+            self.regime,
+            Regime::Nanoscale {
+                temp_k,
+                drag_kgps
+            } if temp_k <= 0.0 && drag_kgps <= 0.0
+        ) || matches!(
+            self.regime,
+            Regime::MemsFlexure {
+                temp_k,
+                squeeze_drag_kgps,
+                ..
+            } if temp_k <= 0.0 && squeeze_drag_kgps <= 0.0
+        );
+
+        let latch_barrier_red = self
+            .scale
+            .energy_to_reduced(hex_spec.effective_latch_detent_j(self.scale, temp_k));
+
+        self.saved_input_drives.clear();
+        self.saved_input_detents.clear();
+
+        for (rod_idx, rod_spec) in self.spec.rods.iter().enumerate() {
+            if rod_spec.role != RodRole::Input {
+                continue;
+            }
+            let Some(compiled) = self.rods.get_mut(rod_idx) else {
+                continue;
+            };
+            let lo = compiled.seg_start;
+            let hi = lo + compiled.seg_count;
+            let target_seg_barrier = latch_barrier_red / (compiled.seg_count.max(1) as f64);
+            if compiled.detent_barrier_seg < target_seg_barrier {
+                self.saved_input_detents
+                    .push((rod_idx, compiled.detent_barrier_seg));
+                compiled.detent_barrier_seg = target_seg_barrier;
+            }
+            for (d_idx, drv) in self.drives.iter_mut().enumerate() {
+                if drv.kind == DriveKind::ConstantTarget
+                    && drv.seg_idx >= lo
+                    && drv.seg_idx < hi
+                    && drv.stiffness > 0.0
+                {
+                    self.saved_input_drives.push((d_idx, drv.stiffness));
+                    drv.stiffness = 0.0;
+                }
+            }
+        }
+
+        let runtime = HexapodRuntime::new(
+            hex_spec,
+            &self.spec,
+            self.scale,
+            self.dt,
+            temp_k,
+            conservative,
+        );
+        self.hexapod = Some(runtime);
+        self.evaluate_forces_and_potentials(self.time);
+        self.energy.actuator_kinetic = self
+            .hexapod
+            .as_ref()
+            .map_or(0.0, HexapodRuntime::kinetic_energy);
+        let u_after = self.energy.potential();
+        self.energy.external_drive_work += u_after - u_before;
+    }
+
+    /// Enables the coupled 6-DOF hexapod actuator with geometry auto-fitted to the active circuit.
+    pub fn enable_auto_hexapod(&mut self) {
+        let hex = HexapodSpec::auto_fit_for_circuit(&self.spec);
+        self.enable_hexapod_actuator(hex);
+    }
+
+    /// Disables the coupled hexapod actuator and restores direct `ConstantTarget` springs snapped
+    /// to each input rod's currently latched state.
+    pub fn disable_hexapod_actuator(&mut self) {
+        if self.hexapod.is_none() {
+            return;
+        }
+        let u_before = self.energy.potential();
+        let k_act_before = self.energy.actuator_kinetic;
+        self.hexapod = None;
+
+        for (rod_idx, orig_detent) in self.saved_input_detents.drain(..) {
+            if let Some(compiled) = self.rods.get_mut(rod_idx) {
+                compiled.detent_barrier_seg = orig_detent;
+            }
+        }
+        for (d_idx, orig_stiff) in self.saved_input_drives.drain(..) {
+            if let Some(drv) = self.drives.get_mut(d_idx) {
+                let latched = if self.q.get(drv.seg_idx).copied().unwrap_or(0.0) >= 0.5 {
+                    1.0
+                } else {
+                    0.0
+                };
+                drv.constant_target = latched;
+                drv.stiffness = orig_stiff;
+            }
+        }
+
+        self.energy.actuator_kinetic = 0.0;
+        self.energy.u_actuator = 0.0;
+        self.evaluate_forces_and_potentials(self.time);
+        let u_after = self.energy.potential();
+        self.energy.external_drive_work += (u_after - u_before) - k_act_before;
+    }
+
+    /// Returns `true` when the coupled 6-DOF Stewart hexapod actuator is enabled.
+    #[must_use]
+    pub const fn has_hexapod_actuator(&self) -> bool {
+        self.hexapod.is_some()
+    }
+
+    /// Returns `true` when the hexapod is actively moving or has queued rod toggle commands.
+    #[must_use]
+    pub fn hexapod_is_busy(&self) -> bool {
+        self.hexapod.as_ref().is_some_and(HexapodRuntime::is_busy)
+    }
+
+    /// Returns a live solved 6-DOF Stewart IK and force snapshot of the coupled hexapod actuator.
+    #[must_use]
+    pub fn hexapod_snapshot(&self) -> Option<HexapodSnapshot> {
+        self.hexapod.as_ref().map(|h| h.snapshot(self.scale))
+    }
+
+    /// Queues a physical steric rod-toggle move on the coupled hexapod actuator.
+    ///
+    /// If the hexapod actuator is not enabled, falls back to [`Self::set_constant_input`].
+    pub fn queue_hexapod_rod_toggle(&mut self, rod: usize, target_q: f64) {
+        if let Some(hex) = &mut self.hexapod {
+            hex.queue_toggle(rod, target_q);
+        } else {
+            self.set_constant_input(rod, target_q);
+        }
+    }
+
+    /// Clears pending queued rod toggles on the hexapod actuator (any in-progress stroke retracts cleanly).
+    pub fn clear_hexapod_queue(&mut self) {
+        if let Some(hex) = &mut self.hexapod {
+            hex.clear_queue();
         }
     }
 
@@ -751,6 +945,10 @@ impl SimWorld {
     pub fn reset_energy_counters(&mut self) {
         self.energy.kinetic = self.compute_kinetic();
         self.energy.flywheel_kinetic = 0.5 * self.fw_inertia_red * self.fw_omega * self.fw_omega;
+        self.energy.actuator_kinetic = self
+            .hexapod
+            .as_ref()
+            .map_or(0.0, HexapodRuntime::kinetic_energy);
         self.energy.initial_mechanical = self.energy.mechanical();
         self.energy.cumulative_clock_work = 0.0;
         self.energy.cumulative_dissipation = 0.0;
@@ -1029,28 +1227,46 @@ impl SimWorld {
                     self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
                     self.q[i] += half_dt * self.v[i];
                 }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+                        hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+                    }
+                }
 
                 // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
                 let dq_step = self.apply_o_step(dt, record_telemetry);
                 self.energy.cumulative_dissipation += dq_step;
 
-                // 3. Exact clock advance t -> t + dt at frozen midpoint q_1:
-                //    dW_clk = U_clk(q_1, t + dt) - U_clk(q_1, t) using pre-evaluated phase clock cache.
+                // 3. Exact clock & hexapod command advance t -> t + dt at frozen midpoint q_1:
+                //    dW = U(q_1, t + dt) - U(q_1, t) guarantees exact First-Law energy balance.
                 let t_next = self.time + dt;
                 let clk_prev = self.sample_clock_table_at_u(self.clock.cycle_fraction(self.time));
                 let clk_next = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_next));
                 self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
+                self.advance_hexapod_command_midpoint(dt);
                 self.time = t_next;
 
                 // 4. A2 (second half drift).
                 for i in 0..n {
                     self.q[i] += half_dt * self.v[i];
                 }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+                    }
+                }
 
                 // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
                 self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
                 for i in 0..n {
                     self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+                }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+                    }
+                    self.energy.actuator_kinetic = hex.kinetic_energy();
                 }
             }
             ClockDriveMode::ResonantFlywheel {
@@ -1062,15 +1278,21 @@ impl SimWorld {
                 let i_red = self.fw_inertia_red;
                 let inv_i = 1.0 / i_red;
 
-                // 1. Coupled B + A1 for all rods AND flywheel rotational DOF (theta, omega).
+                // 1. Coupled B + A1 for all rods, flywheel rotational DOF, and hexapod tip.
                 for i in 0..n {
                     self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
                     self.q[i] += half_dt * self.v[i];
                 }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+                        hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+                    }
+                }
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_theta += half_dt * self.fw_omega;
 
-                // 2. Midpoint O-step: rod thermostat + flywheel Q-factor bearing drag + replenishment drive.
+                // 2. Midpoint O-step: rod + hexapod thermostat + flywheel Q-factor bearing drag + replenishment drive.
                 let dq_step = self.apply_o_step(dt, record_telemetry);
                 self.energy.cumulative_dissipation += dq_step;
 
@@ -1092,10 +1314,16 @@ impl SimWorld {
                 self.fw_omega = w_new;
                 self.energy.flywheel_bearing_loss += dq_bearing;
                 self.energy.external_drive_work += dw_ext;
+                self.advance_hexapod_command_midpoint(dt);
 
                 // 3. Coupled A2 (second half drift).
                 for i in 0..n {
                     self.q[i] += half_dt * self.v[i];
+                }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+                    }
                 }
                 self.fw_theta += half_dt * self.fw_omega;
                 self.time += dt;
@@ -1118,6 +1346,12 @@ impl SimWorld {
                 for i in 0..n {
                     self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
                 }
+                if let Some(hex) = &mut self.hexapod {
+                    for a in 0..3 {
+                        hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+                    }
+                    self.energy.actuator_kinetic = hex.kinetic_energy();
+                }
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_omega_min = self.fw_omega_min.min(self.fw_omega);
                 self.fw_omega_max = self.fw_omega_max.max(self.fw_omega);
@@ -1132,6 +1366,23 @@ impl SimWorld {
                 self.record_trace_frame();
             }
         }
+    }
+
+    fn advance_hexapod_command_midpoint(&mut self, dt: f64) {
+        let Some(mut hex) = self.hexapod.take() else {
+            return;
+        };
+        let u_before = hex.spring_energy();
+        let period = self.clock.period_reduced;
+        hex.advance_command(dt, period, &self.spec, |rod_idx| {
+            self.rods
+                .get(rod_idx)
+                .and_then(|r| self.q.get(r.seg_start).copied())
+                .unwrap_or(0.0)
+        });
+        let u_after = hex.spring_energy();
+        self.energy.external_drive_work += u_after - u_before;
+        self.hexapod = Some(hex);
     }
 
     /// Applies the midpoint O-step (nanoscale Langevin OU or macro Coulomb+viscous friction)
@@ -1151,9 +1402,7 @@ impl SimWorld {
                     if record_telemetry {
                         self.seg_diss_step.fill(0.0);
                     }
-                    return 0.0;
-                }
-                if temp_k > 0.0 {
+                } else if temp_k > 0.0 {
                     for i in 0..n {
                         let m = self.seg_mass[i];
                         let c = self.seg_ou_c[i];
@@ -1229,6 +1478,24 @@ impl SimWorld {
                     self.v[i] = v_new;
                     self.seg_diss_step[i] = dq;
                     total_dq += dq;
+                }
+            }
+        }
+
+        if let Some(hex) = &mut self.hexapod {
+            let c = hex.ou_c;
+            let sigma = hex.ou_sigma;
+            if c < 1.0 || sigma > 0.0 {
+                let m = hex.tip_mass_red;
+                for v_slot in &mut hex.tip_vel {
+                    let v_old = *v_slot;
+                    let v_new = if sigma > 0.0 {
+                        c * v_old + sigma * self.rng.sample_normal()
+                    } else {
+                        c * v_old
+                    };
+                    total_dq += 0.5 * m * (v_old * v_old - v_new * v_new);
+                    *v_slot = v_new;
                 }
             }
         }
@@ -1746,11 +2013,37 @@ impl SimWorld {
             }
         }
 
+        // 4. Coupled 6-DOF diamondoid Stewart Platform hexapod spring + tip-to-lug steric contact.
+        let mut u_actuator = 0.0;
+        if let Some(mut hex) = self.hexapod.take() {
+            let eval = hex.evaluate_forces(
+                &self.spec,
+                |r| self.rods.get(r).map_or(0, |cr| cr.seg_start),
+                |r| self.rods.get(r).map_or(0, |cr| cr.seg_count),
+                &self.q,
+                &mut self.f_cons,
+                &mut self.seg_steric_force,
+                record_telemetry,
+            );
+            u_actuator = eval.u_spring;
+            u_steric += eval.u_contact;
+            if let Some((anchor, pen, f_mag)) = eval.peak_contact {
+                self.active_contacts.push(ActiveContact {
+                    interlock_idx: usize::MAX,
+                    world_anchor: anchor,
+                    penetration: pen,
+                    force_magnitude: f_mag,
+                });
+            }
+            self.hexapod = Some(hex);
+        }
+
         self.energy.u_axial = u_axial;
         self.energy.u_detent = u_detent;
         self.energy.u_stop = u_stop;
         self.energy.u_clock = u_clock;
         self.energy.u_steric = u_steric;
+        self.energy.u_actuator = u_actuator;
         if compute_flywheel_torque {
             self.fw_tau_cons = tau_load;
         }
@@ -1802,6 +2095,7 @@ impl SimWorld {
                 ClockDriveMode::Kinematic => None,
                 ClockDriveMode::ResonantFlywheel { .. } => Some(self.fw_omega as f32),
             },
+            hexapod: self.hexapod_snapshot(),
         });
     }
 }
@@ -1886,6 +2180,7 @@ mod tests {
             guides: Vec::new(),
             steric_wall_law: crate::steric::StericWallLaw::Linear,
             io_metadata: Vec::new(),
+            hexapod_actuator: None,
         };
 
         let mut world = SimWorld::new(spec, 42).unwrap();
@@ -1954,6 +2249,7 @@ mod tests {
             guides: Vec::new(),
             steric_wall_law: crate::steric::StericWallLaw::Linear,
             io_metadata: Vec::new(),
+            hexapod_actuator: None,
         };
 
         let mut world = SimWorld::new(spec, 1337).unwrap();

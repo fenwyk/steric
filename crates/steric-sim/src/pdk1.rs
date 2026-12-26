@@ -197,6 +197,7 @@ pub fn build_merkle_rotary_shift_register(
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
         io_metadata: Vec::new(),
+        hexapod_actuator: None,
     }
 }
 

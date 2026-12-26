@@ -154,6 +154,8 @@ impl GpuWorldState {
             flywheel_energy_injected: f64::from(self.fw_energy_injected),
             flywheel_energy_returned: f64::from(self.fw_energy_returned),
             entropy_scrub_dissipation: 0.0,
+            actuator_kinetic: 0.0,
+            u_actuator: 0.0,
         }
     }
 

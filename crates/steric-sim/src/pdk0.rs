@@ -252,6 +252,7 @@ pub fn build_adiabatic_inverter(
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
         io_metadata: Vec::new(),
+        hexapod_actuator: None,
     }
 }
 
@@ -440,6 +441,7 @@ pub fn build_nor_gate(
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
         io_metadata: Vec::new(),
+        hexapod_actuator: None,
     }
 }
 
@@ -703,6 +705,7 @@ pub fn build_shift_register_4bit(
         guides,
         steric_wall_law: crate::steric::StericWallLaw::Linear,
         io_metadata: Vec::new(),
+        hexapod_actuator: None,
     }
 }
 
