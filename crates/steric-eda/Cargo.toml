@@ -13,5 +13,5 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-steric-sim = { path = "../steric-sim" }
+steric-sim = { version = "0.1.0", path = "../steric-sim" }
 thiserror.workspace = true
