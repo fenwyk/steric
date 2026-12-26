@@ -148,9 +148,10 @@ pub struct LinearValveSpec {
     /// Effective piston mass in SI kilograms (`<= 0.0` = auto-scale `2.0 * scale.mass_kg`).
     #[serde(default)]
     pub mass_kg: f64,
-    /// Conservative two-way coupling stiffness between output rod and piston in SI `N/m`.
+    /// Conservative two-way pilot-spool coupling stiffness referred to the driving output rod in SI `N/m`.
     pub coupling_stiffness_npm: f64,
-    /// Return-seat bias spring stiffness in SI `N/m` (holds piston seated when rod is `0`).
+    /// Return-seat bias spring stiffness referred to the driving output rod in SI `N/m`
+    /// (holds piston seated when rod is `0`, independent of visual `stroke_length`).
     pub return_stiffness_npm: f64,
     /// Display RGB accent color `[r, g, b]` in `0.0..=1.0`.
     pub color_rgb: [f32; 3],
@@ -504,6 +505,7 @@ pub(crate) struct ArticulatedArmRuntime {
     tip_force: [f64; 3],
     cmd_pos: [f64; 3],
     active: bool,
+    retrigger_armed: bool,
     cycle_phase: f64,
     going_forward: bool,
     cycles_completed: u64,
@@ -568,7 +570,7 @@ impl MechanismRuntime {
                 let mass_red = scale.mass_to_reduced(m_si).max(0.2);
                 let k_couple = scale
                     .stiffness_to_reduced(s.coupling_stiffness_npm)
-                    .max(0.05);
+                    .max(1.0e-4);
                 let k_return = scale.stiffness_to_reduced(s.return_stiffness_npm).max(0.0);
                 let mut rt = LinearValveRuntime {
                     spec: s,
@@ -616,6 +618,7 @@ impl MechanismRuntime {
                     tip_force: [0.0; 3],
                     cmd_pos: home,
                     active: false,
+                    retrigger_armed: false,
                     cycle_phase: 0.0,
                     going_forward: true,
                     cycles_completed: 0,
@@ -740,7 +743,14 @@ impl MechanismRuntime {
                 }
                 let u_before = a.spring_energy();
                 let trig = a.trigger_rod.is_some_and(|idx| rod_q(idx) > 0.60);
-                a.active = trig;
+                if trig {
+                    a.retrigger_armed = true;
+                }
+                if !a.active && a.retrigger_armed {
+                    a.active = true;
+                    a.going_forward = true;
+                    a.retrigger_armed = false;
+                }
                 let period = period_reduced.max(20.0);
                 let home = [
                     f64::from(a.spec.home_tip[0]),
@@ -752,8 +762,8 @@ impl MechanismRuntime {
                     f64::from(a.spec.work_tip[1]),
                     f64::from(a.spec.work_tip[2]),
                 ];
-                if trig {
-                    let step = dt / (0.70 * period);
+                if a.active {
+                    let step = dt / (0.60 * period);
                     if a.going_forward {
                         a.cycle_phase += step;
                         if a.cycle_phase >= 1.0 {
@@ -766,11 +776,13 @@ impl MechanismRuntime {
                             a.cycle_phase = 0.0;
                             a.going_forward = true;
                             a.cycles_completed = a.cycles_completed.saturating_add(1);
+                            if a.retrigger_armed {
+                                a.retrigger_armed = false;
+                            } else {
+                                a.active = false;
+                            }
                         }
                     }
-                } else {
-                    a.going_forward = true;
-                    a.cycle_phase = (a.cycle_phase - dt / (0.50 * period)).max(0.0);
                 }
                 a.cmd_pos = v3_lerp(home, work, quintic(a.cycle_phase));
                 let u_after = a.spring_energy();
@@ -831,16 +843,18 @@ impl MechanismRuntime {
                 u_clutch
             }
             Self::LinearValve(v) => {
+                // Rod-referred 1:1 pilot spool coordinate `v.x ∈ [0, 1]` coupled conservatively
+                // to the output rod so visual `stroke_length` scaling never reflects `s²` stiffness
+                // back onto a nanoscale logic rod.
                 let mut u = 0.5 * v.k_return * v.x * v.x;
                 let mut f_piston = -v.k_return * v.x;
                 if let Some(rod_idx) = v.drive_rod {
                     let seg = rod_seg_start(rod_idx);
                     if seg < q.len() {
-                        let s = v.spec.stroke_length;
-                        let diff = v.x - s * q[seg];
+                        let diff = v.x - q[seg];
                         u += 0.5 * v.k_couple * diff * diff;
                         f_piston -= v.k_couple * diff;
-                        f_cons[seg] += v.k_couple * s * diff;
+                        f_cons[seg] += v.k_couple * diff;
                     }
                 }
                 v.f_cons = f_piston;
@@ -907,7 +921,7 @@ impl MechanismRuntime {
                     Some((v.spec.mount_pos, [0.0, 0.0, 0.0]))
                 } else {
                     let d = v.spec.axis.unit_vec();
-                    let x = v.x as f32;
+                    let x = (v.x * v.spec.stroke_length) as f32;
                     Some((
                         [
                             v.spec.mount_pos[0] + d[0] * x,
@@ -979,7 +993,8 @@ impl MechanismRuntime {
                 }
             }
             Self::LinearValve(v) => {
-                let open = (v.x / v.spec.stroke_length.abs().max(1.0e-6)).clamp(0.0, 1.0);
+                let open = v.x.clamp(0.0, 1.0);
+                let pos_stroke = v.x * v.spec.stroke_length;
                 MechanismSnapshot::LinearValve {
                     id: v.spec.id.clone(),
                     label: v.spec.label.clone(),
@@ -987,7 +1002,7 @@ impl MechanismRuntime {
                     axis: v.spec.axis,
                     stroke_length: v.spec.stroke_length as f32,
                     housing_size: v.spec.housing_size,
-                    position_stroke: v.x as f32,
+                    position_stroke: pos_stroke as f32,
                     open_fraction: open as f32,
                     color_rgb: v.spec.color_rgb,
                 }
@@ -1290,7 +1305,7 @@ mod tests {
             3.0,
             scale,
         );
-        valve_rod.initial_q = 0.85;
+        valve_rod.initial_q = 0.92;
         let mut arm_rod = RodSpec::default_for_scale(
             "gluc_en_p",
             RodRole::Output,
@@ -1300,7 +1315,7 @@ mod tests {
             3.0,
             scale,
         );
-        arm_rod.initial_q = 0.85;
+        arm_rod.initial_q = 0.92;
 
         let spec = CircuitSpec {
             name: "valve_arm_test".to_owned(),
