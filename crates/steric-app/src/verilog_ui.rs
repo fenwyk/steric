@@ -181,6 +181,10 @@ pub struct VerilogTabProps<'a> {
     pub on_select_template: Box<dyn Fn(usize)>,
     /// Callback invoked when the user clicks "Compile & Load" or presses `⌘Enter`.
     pub on_compile: std::rc::Rc<dyn Fn()>,
+    /// Callback invoked when the user clicks "Open…" to load a `.v` file.
+    pub on_open_file: std::rc::Rc<dyn Fn()>,
+    /// Callback invoked when the user clicks "Save…" to export the active Verilog source.
+    pub on_save_file: std::rc::Rc<dyn Fn()>,
 }
 
 /// Builds the live **Verilog RTL** drawer tab with syntax highlighting, starter templates,
@@ -207,6 +211,8 @@ pub fn build_verilog_tab(props: VerilogTabProps<'_>) -> View {
 
     let on_compile_btn = props.on_compile.clone();
     let on_compile_key = props.on_compile.clone();
+    let on_open = props.on_open_file.clone();
+    let on_save = props.on_save_file.clone();
 
     let controls = with_control_size(ControlSize::Small, || {
         hstack([
@@ -229,6 +235,22 @@ pub fn build_verilog_tab(props: VerilogTabProps<'_>) -> View {
                         .icon(icons::CODE)
                         .build()
                         .on_click(move || on_compile_btn()),
+                )
+                .build(),
+            Tooltip::new("Open a Verilog (.v) file from disk")
+                .trigger(
+                    button("Open…")
+                        .variant(ButtonVariant::Ghost)
+                        .build()
+                        .on_click(move || on_open()),
+                )
+                .build(),
+            Tooltip::new("Save current Verilog source (.v)")
+                .trigger(
+                    button("Save…")
+                        .variant(ButtonVariant::Ghost)
+                        .build()
+                        .on_click(move || on_save()),
                 )
                 .build(),
             spacer().into(),

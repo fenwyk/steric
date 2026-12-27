@@ -12,6 +12,8 @@ pub mod netlist;
 pub mod pdk;
 pub mod pendulum_asm;
 pub mod place_route;
+pub mod project;
+pub mod report;
 pub mod reversible_cpu;
 pub mod reversible_synth;
 pub mod sequential;
@@ -64,6 +66,15 @@ pub use pendulum_asm::{
     synthesize_pendulum_programmable_core,
 };
 pub use place_route::{SynthesizedLayout, place_and_route};
+pub use project::{
+    PROJECT_SCHEMA_VERSION, ProjectCameraBookmark, ProjectError, ProjectSource, ProjectSourceKind,
+    ProjectSweepCache, ProjectViewState, StericProjectBundle,
+};
+pub use report::{
+    EngineeringPackageOptions, EngineeringReport, PresetAuditEntry, PresetAuditSummary,
+    ReviewRenderSnapshots, audit_all_builtin_presets, encode_rgba8_png,
+    format_engineering_report_md, generate_engineering_report, write_engineering_package,
+};
 pub use reversible_cpu::{
     PendulumInstr, PendulumState, RevAluOp, build_cuccaro_mod16_rev, build_pendulum_risc4_rev,
     build_rev_alu4_rev, run_rev_risc4_physical_step, synthesize_rev_alu4, synthesize_rev_risc4,

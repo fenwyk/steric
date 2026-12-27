@@ -43,6 +43,8 @@ const KIND_HEXAPOD_STRUT_INNER: u32 = 14;
 const KIND_HEXAPOD_STYLUS: u32 = 15;
 /// Bit flag in `BoxInstance::meta` selecting per-transform RGBA material from `rigid_materials`.
 const FLAG_CUSTOM_RIGID_MAT: u32 = 1 << 18;
+/// Bit flag in `BoxInstance::meta` marking a rod/knob/pin included in active rod-neighborhood isolation.
+const FLAG_ISOLATED: u32 = 1 << 22;
 /// Bit shift in `BoxInstance::meta` for the 3-bit vertical explosion layer (`0..=5`).
 const EXPLODE_LAYER_SHIFT: u32 = 19;
 /// Maximum vertical separation per mechanical layer at `explode_factor = 1.0` (in stroke units).
@@ -112,6 +114,10 @@ pub struct ViewSettings {
     /// Flat Z=0 3D-printer build-plate preview layout (`plate_frame`, `plate_rods`,
     /// `plate_camshaft`, `plate_clearance_coupon`).
     pub build_plate_preview: bool,
+    /// Optional clock-phase isolation filter (`Some(p)` shows only rods in clock phase `p`).
+    pub isolated_phase: Option<usize>,
+    /// When `true`, only rods stamped with `FLAG_ISOLATED` via [`StericRenderer::set_isolated_rods`] are shown.
+    pub rod_isolation_active: bool,
 }
 
 impl Default for ViewSettings {
@@ -129,6 +135,8 @@ impl Default for ViewSettings {
             show_contacts: true,
             explode_factor: 0.0,
             build_plate_preview: false,
+            isolated_phase: None,
+            rod_isolation_active: false,
         }
     }
 }
@@ -144,6 +152,7 @@ struct Uniforms {
     light_dir: [f32; 4],
     flywheel_pose: [f32; 4],
     flywheel_dyn: [f32; 4],
+    isolation: [f32; 4],
 }
 
 #[repr(C)]
@@ -252,8 +261,10 @@ pub struct StericRenderer {
 
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
+    opaque_instances_cpu: Vec<BoxInstance>,
     pin_instances: wgpu::Buffer,
     pin_count: u32,
+    pin_instances_cpu: Vec<BoxInstance>,
     flywheel_box_instances: wgpu::Buffer,
     flywheel_box_count: u32,
     flywheel_cyl_instances: wgpu::Buffer,
@@ -749,8 +760,10 @@ impl StericRenderer {
             gpu_last_hist_rod: None,
             opaque_instances: dummy_buf,
             opaque_count: 0,
+            opaque_instances_cpu: Vec::new(),
             pin_instances: dummy_pin,
             pin_count: 0,
+            pin_instances_cpu: Vec::new(),
             flywheel_box_instances: dummy_fw_box,
             flywheel_box_count: 0,
             flywheel_cyl_instances: dummy_fw_cyl,
@@ -1234,8 +1247,10 @@ impl StericRenderer {
         self.opaque_count = opaque.len() as u32;
         self.opaque_instances =
             upload_instances(&self.device, &self.queue, "steric_opaque", &opaque);
+        self.opaque_instances_cpu = opaque;
         self.pin_count = pins.len() as u32;
         self.pin_instances = upload_instances(&self.device, &self.queue, "steric_pins", &pins);
+        self.pin_instances_cpu = pins;
         self.guide_count = guides.len() as u32;
         self.guide_instances =
             upload_instances(&self.device, &self.queue, "steric_guides", &guides);
@@ -1289,6 +1304,290 @@ impl StericRenderer {
             "steric_plate_cyls_y",
             &plate_asm.cyl_y_instances,
         );
+    }
+
+    /// Stamps `FLAG_ISOLATED` on static rod/knob/pin instances matching `isolated` and updates
+    /// GPU buffers in-place without rebuilding meshes or resetting GPU compute state.
+    pub fn set_isolated_rods(&mut self, isolated: Option<&std::collections::HashSet<usize>>) {
+        let update_vec = |vec: &mut [BoxInstance]| {
+            for inst in vec.iter_mut() {
+                if let Some(set) = isolated {
+                    let is_in = inst.rod_id != u32::MAX && set.contains(&(inst.rod_id as usize));
+                    if is_in {
+                        inst.meta |= FLAG_ISOLATED;
+                    } else {
+                        inst.meta &= !FLAG_ISOLATED;
+                    }
+                } else {
+                    inst.meta &= !FLAG_ISOLATED;
+                }
+            }
+        };
+        update_vec(&mut self.opaque_instances_cpu);
+        update_vec(&mut self.pin_instances_cpu);
+        if !self.opaque_instances_cpu.is_empty() {
+            self.queue.write_buffer(
+                &self.opaque_instances,
+                0,
+                bytemuck::cast_slice(&self.opaque_instances_cpu),
+            );
+        }
+        if !self.pin_instances_cpu.is_empty() {
+            self.queue.write_buffer(
+                &self.pin_instances,
+                0,
+                bytemuck::cast_slice(&self.pin_instances_cpu),
+            );
+        }
+    }
+
+    /// Frames the 3D camera cleanly onto the resonant flywheel & eccentric camshaft drive.
+    pub fn frame_flywheel(&mut self) {
+        let span = ((self.bounds_max.y - self.bounds_min.y) * 0.75).clamp(6.0, 48.0);
+        self.camera.frame_point(self.flywheel_shaft_center, span);
+    }
+
+    /// Renders an offscreen RGBA8 snapshot at `(width, height)` for Engineering Review Packages.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_view_rgba8(
+        &mut self,
+        world: &SimWorld,
+        scrub_frame: Option<&TraceFrame>,
+        settings: ViewSettings,
+        width: u32,
+        height: u32,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let w = width.clamp(64, 2048);
+        let h = height.clamp(64, 2048);
+        let prev_w = self.width;
+        let prev_h = self.height;
+        self.width = w;
+        self.height = h;
+
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("steric_capture_color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.color_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let depth = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("steric_capture_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+
+        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators() {
+            self.upload_gpu_mode_uniforms(world, settings);
+        } else {
+            self.upload_dynamic_state(world, scrub_frame, settings);
+        }
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("steric_capture_encoder"),
+            });
+        let bg = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("steric_capture_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &tex_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(bg),
+                        store: wgpu::StoreOp::Store,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            if settings.build_plate_preview {
+                if self.plate_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.plate_box_count);
+                }
+                if self.plate_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.plate_cyl_count);
+                }
+                if self.plate_cyl_y_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.plate_cyl_y_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_y_mesh.index_count, 0, 0..self.plate_cyl_y_count);
+                }
+            } else {
+                if self.opaque_count > 0 {
+                    let mesh = if self.opaque_count > 16_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
+                }
+                if self.pin_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.pin_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.cyl_mesh.index_count, 0, 0..self.pin_count);
+                }
+                if settings.show_flywheel && self.flywheel_rim_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.flywheel_rim_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_rim_instances.slice(..));
+                    pass.set_index_buffer(
+                        self.flywheel_rim_mesh.ib.slice(..),
+                        wgpu::IndexFormat::Uint16,
+                    );
+                    pass.draw_indexed(
+                        0..self.flywheel_rim_mesh.index_count,
+                        0,
+                        0..self.flywheel_rim_count,
+                    );
+                }
+                if settings.show_flywheel && self.flywheel_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_y_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_y_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.cyl_y_mesh.index_count,
+                        0,
+                        0..self.flywheel_cyl_count,
+                    );
+                }
+                if settings.show_flywheel && self.flywheel_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
+                }
+                if settings.guide_alpha > 0.01 && self.guide_count > 0 {
+                    pass.set_pipeline(&self.guide_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.guide_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.guide_count);
+                }
+            }
+        }
+
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(h);
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_capture_readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(Some(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.width = prev_w;
+        self.height = prev_h;
+
+        match rx.recv() {
+            Ok(Ok(())) => {
+                let mapped = slice
+                    .get_mapped_range()
+                    .map_err(|e| format!("GPU snapshot map range failed: {e:?}"))?;
+                let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+                let is_bgra = matches!(
+                    self.color_format,
+                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+                );
+                for row in 0..h as usize {
+                    let start = row * padded_bpr as usize;
+                    let row_slice = &mapped[start..start + unpadded_bpr as usize];
+                    if is_bgra {
+                        for px in row_slice.as_chunks::<4>().0 {
+                            rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+                        }
+                    } else {
+                        for px in row_slice.as_chunks::<4>().0 {
+                            rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                        }
+                    }
+                }
+                drop(mapped);
+                readback.unmap();
+                Ok((w, h, rgba))
+            }
+            Ok(Err(e)) => Err(format!("GPU snapshot map failed: {e:?}")),
+            Err(e) => Err(format!("GPU snapshot channel failed: {e}")),
+        }
     }
 
     fn push_rigid_xform(&mut self, mat: Mat4, mat_rgba: [f32; 4]) -> Option<u32> {
@@ -2275,6 +2574,16 @@ impl StericRenderer {
                     0.0
                 },
             ],
+            isolation: [
+                settings.isolated_phase.map_or(-1.0, |p| p as f32),
+                if settings.rod_isolation_active {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2335,6 +2644,16 @@ impl StericRenderer {
                 } else {
                     0.0
                 },
+            ],
+            isolation: [
+                settings.isolated_phase.map_or(-1.0, |p| p as f32),
+                if settings.rod_isolation_active {
+                    1.0
+                } else {
+                    0.0
+                },
+                0.0,
+                0.0,
             ],
         };
         self.queue
@@ -2901,6 +3220,11 @@ pub fn ray_pick_circuit(
         };
 
     for (rod_idx, rod) in spec.rods.iter().enumerate() {
+        if let Some(iso_phase) = settings.isolated_phase
+            && rod.phase != iso_phase
+        {
+            continue;
+        }
         let q = if let Some(tf) = scrub_frame {
             tf.rod_q.get(rod_idx).copied().unwrap_or(0.0)
         } else {

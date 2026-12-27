@@ -318,6 +318,10 @@ pub struct PendulumTabProps<'a> {
     pub on_step_cycles: Rc<dyn Fn(usize)>,
     /// Callback invoked to reset the loaded program back to `.init` (`PC=0, BR=0, DIR=+1`).
     pub on_reset_program: Rc<dyn Fn()>,
+    /// Callback invoked when the user opens a `.pasm` or `.janus` source file.
+    pub on_open_file: Rc<dyn Fn()>,
+    /// Callback invoked when the user saves the active `.pasm` or `.janus` source file.
+    pub on_save_file: Rc<dyn Fn()>,
 }
 
 /// Builds the live **Pendulum / Janus** drawer tab with syntax highlighting, starter reversible
@@ -356,6 +360,8 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
     let on_step_1 = Rc::clone(&props.on_step_cycles);
     let on_step_4 = Rc::clone(&props.on_step_cycles);
     let on_reset = Rc::clone(&props.on_reset_program);
+    let on_open = Rc::clone(&props.on_open_file);
+    let on_save = Rc::clone(&props.on_save_file);
 
     let compile_label = if is_janus {
         "Compile & Load"
@@ -422,6 +428,22 @@ pub fn build_pendulum_tab(props: PendulumTabProps<'_>) -> View {
                         .variant(ButtonVariant::Ghost)
                         .build()
                         .on_click(move || on_reset()),
+                )
+                .build(),
+            Tooltip::new("Open a .pasm or .janus source file")
+                .trigger(
+                    button("Open…")
+                        .variant(ButtonVariant::Ghost)
+                        .build()
+                        .on_click(move || on_open()),
+                )
+                .build(),
+            Tooltip::new("Save current reversible source file")
+                .trigger(
+                    button("Save…")
+                        .variant(ButtonVariant::Ghost)
+                        .build()
+                        .on_click(move || on_save()),
                 )
                 .build(),
             spacer().into(),

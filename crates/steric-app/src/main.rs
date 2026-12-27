@@ -1,21 +1,30 @@
 //! `steric-app`: Interactive 3D CAD workbench for nanomechanical & macro rod logic.
 
 mod camera;
+mod command_palette;
 mod drawer;
+mod drc_panel;
+mod export_dialog;
 mod icons;
+mod mechanism_panel;
 mod menu;
 mod mesh;
+mod new_circuit_dialog;
 mod pendulum_ui;
 mod pins;
 mod platform_io;
+mod playbook_hud;
 mod preferences;
 mod prefs_dialog;
 mod renderer;
 mod shortcuts_dialog;
 mod theme;
 mod verilog_ui;
+mod viewport_hud;
+mod worker;
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 #[cfg(not(target_arch = "wasm32"))]
 use std::env;
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,25 +47,29 @@ use lumina_ui::prelude::*;
 use lumina_ui::theme::{ThemeContext, accessible_ink, tinted_surface};
 use lumina_ui::widgets::{
     AlertVariant, BadgeVariant, ButtonVariant, CodeEditorState, ControlSize, DiagnosticSeverity,
-    EditorDiagnostic, ScrollController, TextFieldState, ToastHost, ToolbarItem, ToolbarOverflow,
-    ToolbarPriority, alert, badge, button, chip, disclosure_group, icon, icon_button,
-    interactive_surface, menu, menu_item, menu_separator, scroll_view, segmented_control, slider,
-    split_view, status_bar, text_input, toggle, toolbar, with_control_size,
+    EditorDiagnostic, ScrollController, SelectState, TextFieldState, ToastHost, ToolbarItem,
+    ToolbarOverflow, ToolbarPriority, alert, badge, button, chip, disclosure_group, icon,
+    icon_button, interactive_surface, menu, menu_item, menu_separator, scroll_view,
+    segmented_control, slider, split_view, status_bar, text_input, toggle, toolbar,
+    with_control_size,
 };
 use steric_eda::{
-    AutonomousComputerOptions, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES, MirrorLayout,
-    MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram, PendulumState,
-    RevSramOptions, SequentialPdk, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
-    VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum, compile_janus,
-    compile_verilog_to_circuit, compute_layout_stats, compute_split_plate_bom,
-    disassemble_pendulum_instr, export_pdk2_gdsii, export_pdk2_svg_masks,
-    export_printable_assembly_stl, export_split_plates_stl, parse_and_validate_gdsii,
-    run_basic_drc, synthesize_alu_cpu_4bit, synthesize_autonomous_computer,
-    synthesize_counter_2bit, synthesize_counter_2bit_pdk1, synthesize_cuccaro_adder_4bit,
-    synthesize_full_adder, synthesize_pendulum_program_core, synthesize_rev_alu4,
-    synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
+    AutonomousComputerOptions, DrcIssue, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES,
+    MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram,
+    PendulumState, ProjectCameraBookmark, ProjectSource, ProjectSourceKind, ProjectSweepCache,
+    ProjectViewState, RevSramOptions, SequentialPdk, StericProjectBundle, StlExportOptions,
+    StreamingComputerOptions, StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
+    assemble_pendulum, compile_janus, compile_verilog_to_circuit, compute_layout_stats,
+    compute_split_plate_bom, disassemble_pendulum_instr, export_pdk2_gdsii, export_pdk2_svg_masks,
+    export_printable_assembly_stl, export_split_plates_stl, generate_engineering_report,
+    parse_and_validate_gdsii, run_basic_drc, synthesize_alu_cpu_4bit,
+    synthesize_autonomous_computer, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
+    synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
+    synthesize_rev_alu4, synthesize_rev_risc4, synthesize_rev_risc16, synthesize_rev_sram,
     synthesize_streaming_computer, synthesize_streaming_rev_risc4,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use steric_eda::{EngineeringPackageOptions, ReviewRenderSnapshots};
 use steric_sim::{
     AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
     GpuWorldState, HexapodPhase, HexapodSnapshot, LANDAUER_LIMIT_KT, MaterialPreset,
@@ -64,20 +77,30 @@ use steric_sim::{
     StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
     build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
     build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
-    format_length_si, run_adiabatic_sweep, run_thermal_sweep, thermal_sweep_to_csv,
+    format_length_si, thermal_sweep_to_csv,
 };
 
+use crate::camera::{CameraBookmark, CameraPreset};
+use crate::command_palette::{CommandId, CommandPaletteState, build_command_palette_modal};
 use crate::drawer::{
-    DrawerActions, DrawerData, FlywheelData, RibbonSample, build_analysis_tab,
-    build_drawer_mode_badge, build_drawer_shell,
+    DrawerActions, DrawerData, FabSummaryData, FlywheelData, PinnedChannelTrace, RibbonSample,
+    build_analysis_tab, build_drawer_mode_badge, build_drawer_shell,
+};
+use crate::drc_panel::{DrcQuickFix, build_drc_findings_body};
+use crate::export_dialog::{ExportDialogCallbacks, ExportDialogState, build_export_modal};
+use crate::mechanism_panel::{
+    MechanismArchetype, build_attached_mechanism, build_mechanism_composer_card,
+    candidate_drive_rods,
 };
 use crate::menu::{MenuCallbacks, MenuSnapshot, build_app_menu_bar};
+use crate::new_circuit_dialog::{WizardChoice, build_new_circuit_modal};
 use crate::pendulum_ui::{
     PendulumAsmStatus, PendulumLiveReadout, PendulumTabProps, build_pendulum_readout_strip,
     build_pendulum_tab, install_janus_highlighter, install_pendulum_highlighter,
     span_to_byte_range,
 };
 use crate::pins::CircuitPinMap;
+use crate::playbook_hud::{PlaybookCallbacks, PlaybookProgress, build_playbook_card};
 use crate::preferences::UserPreferences;
 use crate::prefs_dialog::{PrefsDialogState, build_preferences_modal};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
@@ -86,6 +109,11 @@ use crate::verilog_ui::{
     VerilogCompileStatus, VerilogTabProps, build_verilog_tab, install_verilog_highlighter,
     line_col_to_byte_range,
 };
+use crate::viewport_hud::{
+    RodContextCallbacks, RodContextMenu, build_color_legend_hud, build_isolation_banner,
+    build_rod_context_menu,
+};
+use crate::worker::{WorkbenchWorker, WorkerPayload};
 
 /// Default starter Verilog template index (`3` = Programmable 4-Bit Accumulator).
 const DEFAULT_VERILOG_TEMPLATE: usize = 3;
@@ -459,6 +487,7 @@ struct WorkbenchState {
 
     // Orbit/pan/click pointer tracking.
     pointer_down: bool,
+    right_button_down: bool,
     pan_mode: bool,
     press_pos: [f32; 2],
     last_pos: [f32; 2],
@@ -470,11 +499,25 @@ struct WorkbenchState {
     fps_smooth: f32,
     drc_errors: usize,
     drc_warnings: usize,
+    drc_issues: Vec<DrcIssue>,
     cached_footprint_dims: String,
     cached_footprint_dofs: String,
     rod_list_show_all: bool,
     rod_list_page: usize,
     visible_rod_indices: Vec<usize>,
+
+    // Isolation, 3D context menu, Signal Analyzer pins, camera bookmarks, projects & worker.
+    isolated_rods: Option<HashSet<usize>>,
+    isolation_summary: Option<String>,
+    context_menu: Option<RodContextMenu>,
+    pinned_rods: Vec<usize>,
+    camera_bookmarks: Vec<CameraBookmark>,
+    pending_camera: Option<CameraBookmark>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_project_path: Option<PathBuf>,
+    active_source_kind: Option<ProjectSourceKind>,
+    worker: WorkbenchWorker,
+    playbook: PlaybookProgress,
 
     // Timeline scrubbing & cached sweep curves.
     scrub_index: Option<usize>,
@@ -732,6 +775,7 @@ impl WorkbenchState {
             renderer: None,
             settings,
             pointer_down: false,
+            right_button_down: false,
             pan_mode: false,
             press_pos: [0.0, 0.0],
             last_pos: [0.0, 0.0],
@@ -741,11 +785,23 @@ impl WorkbenchState {
             fps_smooth: 60.0,
             drc_errors,
             drc_warnings,
+            drc_issues: drc,
             cached_footprint_dims,
             cached_footprint_dofs,
             rod_list_show_all: false,
             rod_list_page: 0,
             visible_rod_indices: Vec::new(),
+            isolated_rods: None,
+            isolation_summary: None,
+            context_menu: None,
+            pinned_rods: Vec::new(),
+            camera_bookmarks: Vec::new(),
+            pending_camera: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            active_project_path: None,
+            active_source_kind: None,
+            worker: WorkbenchWorker::new(),
+            playbook: PlaybookProgress::default(),
             scrub_index: None,
             last_slider_frac: 1.0,
             adiabatic_points: Vec::new(),
@@ -814,11 +870,19 @@ impl WorkbenchState {
                 .iter()
                 .filter(|i| i.severity == DrcSeverity::Warning)
                 .count();
+            self.drc_issues = drc;
         } else {
             // Large >8k-rod regular / autonomous mirror fabrics are verified clean by construction.
             self.drc_errors = 0;
             self.drc_warnings = 0;
+            self.drc_issues.clear();
         }
+        self.isolated_rods = None;
+        self.isolation_summary = None;
+        self.context_menu = None;
+        self.settings.isolated_phase = None;
+        self.settings.rod_isolation_active = false;
+        self.pinned_rods.retain(|&idx| idx < spec.rods.len());
         let (dims, dofs) = format_footprint_parts(&spec, self.material);
         self.cached_footprint_dims = dims;
         self.cached_footprint_dofs = dofs;
@@ -903,6 +967,143 @@ impl WorkbenchState {
         if let Some(r) = self.renderer.as_mut() {
             r.camera = cam;
         }
+    }
+
+    fn apply_camera_preset(&mut self, preset: CameraPreset) {
+        let spec = self.world.spec().clone();
+        if let Some(r) = self.renderer.as_mut() {
+            r.camera.apply_preset(preset, &spec);
+        }
+    }
+
+    fn focus_rod_in_3d(&mut self, rod_idx: usize) {
+        let spec = self.world.spec().clone();
+        if rod_idx < spec.rods.len() {
+            self.settings.selected_rod = Some(rod_idx);
+            self.playbook.inspected_3d = true;
+            if let Some(r) = self.renderer.as_mut() {
+                r.camera.frame_rod(&spec, rod_idx);
+            }
+        }
+    }
+
+    fn rod_interlock_neighbors(&self, rod_idx: usize) -> Vec<usize> {
+        let mut neighbors = Vec::new();
+        for il in &self.world.spec().interlocks {
+            if il.rod_a == rod_idx && il.rod_b != rod_idx && !neighbors.contains(&il.rod_b) {
+                neighbors.push(il.rod_b);
+            } else if il.rod_b == rod_idx && il.rod_a != rod_idx && !neighbors.contains(&il.rod_a) {
+                neighbors.push(il.rod_a);
+            }
+        }
+        neighbors
+    }
+
+    fn isolate_rod_and_neighbors(&mut self, rod_idx: usize) {
+        let total = self.world.spec().rods.len();
+        if rod_idx >= total {
+            return;
+        }
+        let mut set = HashSet::new();
+        set.insert(rod_idx);
+        for n in self.rod_interlock_neighbors(rod_idx) {
+            set.insert(n);
+        }
+        let shown = set.len();
+        let name = self.world.spec().rods[rod_idx].name.clone();
+        self.settings.selected_rod = Some(rod_idx);
+        self.settings.isolated_phase = None;
+        self.settings.rod_isolation_active = true;
+        self.playbook.inspected_3d = true;
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_isolated_rods(Some(&set));
+            r.camera.frame_rod(self.world.spec(), rod_idx);
+        }
+        self.isolated_rods = Some(set);
+        self.isolation_summary = Some(format!(
+            "{name} + {} neighbors ({shown} of {total} rods)",
+            shown.saturating_sub(1)
+        ));
+    }
+
+    fn isolate_clock_phase(&mut self, phase: usize) {
+        let total = self.world.spec().rods.len();
+        let shown = self
+            .world
+            .spec()
+            .rods
+            .iter()
+            .filter(|r| r.phase == phase)
+            .count();
+        self.isolated_rods = None;
+        self.settings.rod_isolation_active = false;
+        self.settings.isolated_phase = Some(phase);
+        self.playbook.inspected_3d = true;
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_isolated_rods(None);
+        }
+        self.isolation_summary = Some(format!("Clock Phase φ{phase} ({shown} of {total} rods)"));
+    }
+
+    fn clear_isolation(&mut self) -> bool {
+        let was_active = self.isolated_rods.is_some() || self.settings.isolated_phase.is_some();
+        self.isolated_rods = None;
+        self.isolation_summary = None;
+        self.settings.isolated_phase = None;
+        self.settings.rod_isolation_active = false;
+        if let Some(r) = self.renderer.as_mut() {
+            r.set_isolated_rods(None);
+        }
+        was_active
+    }
+
+    fn toggle_pin_rod(&mut self, rod_idx: usize) -> bool {
+        if let Some(pos) = self.pinned_rods.iter().position(|&i| i == rod_idx) {
+            self.pinned_rods.remove(pos);
+            false
+        } else {
+            if self.pinned_rods.len() >= 4 {
+                self.pinned_rods.remove(0);
+            }
+            self.pinned_rods.push(rod_idx);
+            true
+        }
+    }
+
+    fn autopin_io_rods(&mut self) {
+        let mut pins: Vec<usize> = self
+            .world
+            .spec()
+            .rods
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                matches!(r.role, RodRole::Input | RodRole::Output)
+                    && !r.name.starts_with("zbridge_")
+            })
+            .map(|(i, _)| i)
+            .take(4)
+            .collect();
+        if pins.is_empty() {
+            pins = (0..self.world.spec().rods.len().min(4)).collect();
+        }
+        self.pinned_rods = pins;
+    }
+
+    fn save_camera_bookmark(&mut self) -> String {
+        let idx = self.camera_bookmarks.len() + 1;
+        let name = format!("View {idx}");
+        if let Some(r) = self.renderer.as_ref() {
+            self.camera_bookmarks.push(r.camera.to_bookmark(&name));
+        } else {
+            self.camera_bookmarks
+                .push(camera::OrbitCamera::default().to_bookmark(&name));
+        }
+        name
+    }
+
+    fn has_active_isolation(&self) -> bool {
+        self.settings.isolated_phase.is_some() || self.settings.rod_isolation_active
     }
 
     fn current_scrub_frame(&self) -> Option<&TraceFrame> {
@@ -1114,6 +1315,21 @@ struct WorkbenchUi {
     pendulum_template_idx: Signal<Option<usize>>,
     pendulum_template_open: Signal<bool>,
     pendulum_status: Signal<PendulumAsmStatus>,
+    // Multi-level UX & workflow signals (Waves 1–3).
+    workbench_mode: Signal<usize>,
+    cmd_palette: CommandPaletteState,
+    new_circuit_open: Signal<bool>,
+    new_circuit_scroll: ScrollController,
+    export_dialog: ExportDialogState,
+    playbook_open: Signal<bool>,
+    mech_rod_select: SelectState,
+    mech_kind_sig: Signal<usize>,
+    mech_composer_open: Signal<bool>,
+    insp_rod_open: Signal<bool>,
+    insp_energy_open: Signal<bool>,
+    insp_cal_open: Signal<bool>,
+    insp_cam_open: Signal<bool>,
+    insp_drc_open: Signal<bool>,
 }
 
 impl WorkbenchUi {
@@ -1192,11 +1408,37 @@ impl WorkbenchUi {
             pendulum_template_idx: Signal::new(Some(DEFAULT_PENDULUM_TEMPLATE)),
             pendulum_template_open: Signal::new(false),
             pendulum_status: Signal::new(PendulumAsmStatus::Idle),
+            workbench_mode: Signal::new(0_usize),
+            cmd_palette: CommandPaletteState::new(),
+            new_circuit_open: Signal::new(false),
+            new_circuit_scroll: ScrollController::new(0.0, 0.0),
+            export_dialog: ExportDialogState::new(),
+            playbook_open: Signal::new(false),
+            mech_rod_select: SelectState::new(Some(0)),
+            mech_kind_sig: Signal::new(0_usize),
+            mech_composer_open: Signal::new(false),
+            insp_rod_open: Signal::new(true),
+            insp_energy_open: Signal::new(true),
+            insp_cal_open: Signal::new(false),
+            insp_cam_open: Signal::new(false),
+            insp_drc_open: Signal::new(false),
         }
     }
 
     fn any_modal_open(&self) -> bool {
-        self.prefs.open.get_untracked() || self.shortcuts_open.get_untracked()
+        self.prefs.open.get_untracked()
+            || self.shortcuts_open.get_untracked()
+            || self.cmd_palette.open.get_untracked()
+            || self.new_circuit_open.get_untracked()
+            || self.export_dialog.open.get_untracked()
+    }
+
+    fn close_all_modals(&self) {
+        self.file_menu_open.set(false);
+        self.shortcuts_open.set(false);
+        self.cmd_palette.open.set(false);
+        self.new_circuit_open.set(false);
+        self.export_dialog.open.set(false);
     }
 
     fn bump_hud(&self) {
@@ -1209,6 +1451,7 @@ impl WorkbenchUi {
     }
 
     fn open_verilog_editor(&self) {
+        self.workbench_mode.set(1);
         self.drawer_tab.set(3);
         if self.drawer_height.get_untracked() < 280.0 {
             self.drawer_height.set(290.0);
@@ -1217,12 +1460,942 @@ impl WorkbenchUi {
     }
 
     fn open_pendulum_editor(&self) {
+        self.workbench_mode.set(1);
         self.drawer_tab.set(5);
         if self.drawer_height.get_untracked() < 290.0 {
             self.drawer_height.set(310.0);
         }
         self.drawer_open.set(true);
     }
+
+    fn open_drawer_tab(&self, tab: usize) {
+        self.drawer_tab.set(tab);
+        if self.drawer_height.get_untracked() < 260.0 {
+            self.drawer_height.set(275.0);
+        }
+        self.drawer_open.set(true);
+    }
+}
+
+/// Switches non-destructively across `Simulate (0) | Author (1) | Analyze (2) | Fab (3)`,
+/// preserving whatever circuit (custom HDL, loaded JSON, or preset) is currently active.
+fn switch_workbench_mode(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, mode: usize) {
+    let mode = mode.min(3);
+    ui.workbench_mode.set(mode);
+    match mode {
+        0 => {
+            // Simulate: leave build-plate preview if active so live 3D mechanics show cleanly.
+            if ui.build_plate_preview.get_untracked() {
+                set_build_plate_preview(state, ui, false);
+            }
+            if ui.drawer_open.get_untracked() {
+                let cur = ui.drawer_tab.get_untracked();
+                if cur != 0 && cur != 4 {
+                    ui.drawer_tab.set(0);
+                }
+            }
+        }
+        1 => {
+            // Author: focus Verilog RTL or Pendulum / Janus editor without discarding circuit.
+            let cur = ui.drawer_tab.get_untracked();
+            if cur != 3 && cur != 5 {
+                ui.drawer_tab.set(5);
+            }
+            if ui.drawer_height.get_untracked() < 290.0 {
+                ui.drawer_height.set(300.0);
+            }
+            ui.drawer_open.set(true);
+        }
+        2 => {
+            // Analyze: open Adiabatic Optimizer or Thermal Stability tab.
+            let cur = ui.drawer_tab.get_untracked();
+            if cur != 1 && cur != 2 {
+                ui.drawer_tab.set(1);
+            }
+            ui.open_drawer_tab(ui.drawer_tab.get_untracked());
+        }
+        _ => {
+            // Fab: open Fab & Tapeout dock and mark playbook step 5.
+            state.borrow_mut().playbook.explored_fab_or_export = true;
+            ui.open_drawer_tab(6);
+        }
+    }
+    ui.bump_hud();
+}
+
+fn load_preset_circuit(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    target: WorkbenchCircuit,
+    material_override: Option<MaterialPreset>,
+) {
+    let (preset_idx, mat_idx) = {
+        let mut st = state.borrow_mut();
+        let reset_cam = st.preset != target || st.custom_circuit_spec.is_some();
+        st.pendulum = None;
+        st.custom_circuit_label = None;
+        st.custom_circuit_spec = None;
+        st.active_source_kind = None;
+        if let Some(m) = material_override {
+            st.material = m;
+            st.active_calibrated_material = None;
+        }
+        st.preset = target;
+        st.reload_circuit(reset_cam, false);
+        (st.preset_index(), material_to_select_index(st.material))
+    };
+    ui.circuit_select.set(Some(preset_idx));
+    ui.material_select.set(Some(mat_idx));
+    ui.calibration_select.set(Some(0));
+    ui.alu_op_sig.set(0);
+    ui.rev_dir_sig.set(0);
+    ui.tier_cutaway.set(0);
+    ui.slice_z.set(1.0);
+    ui.scrub_frac.set(1.0);
+    ui.rod_filter.set("");
+    ui.bump_circuit();
+}
+
+fn apply_wizard_choice(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    choice: WizardChoice,
+) {
+    match choice {
+        WizardChoice::Preset {
+            preset_idx,
+            material,
+        } => {
+            let target = WorkbenchCircuit::ALL
+                .get(preset_idx)
+                .copied()
+                .unwrap_or(WorkbenchCircuit::ShiftRegister4Bit);
+            load_preset_circuit(state, ui, target, Some(material));
+            ui.toasts.success(format!("Loaded {}", target.menu_label()));
+        }
+        WizardChoice::StartVerilog => {
+            ui.open_verilog_editor();
+        }
+        WizardChoice::StartPendulum => {
+            ui.pendulum_lang_sig.set(0);
+            install_pendulum_highlighter(&ui.pendulum_editor);
+            if let Some(tpl) = PENDULUM_TEMPLATES.first() {
+                ui.pendulum_editor.set_text(tpl.source);
+            }
+            ui.pendulum_template_idx.set(Some(0));
+            ui.open_pendulum_editor();
+        }
+        WizardChoice::StartJanus => {
+            ui.pendulum_lang_sig.set(1);
+            install_janus_highlighter(&ui.pendulum_editor);
+            if let Some(tpl) = JANUS_TEMPLATES.first() {
+                ui.pendulum_editor.set_text(tpl.source);
+            }
+            ui.pendulum_template_idx.set(Some(0));
+            ui.open_pendulum_editor();
+        }
+    }
+}
+
+fn submit_adiabatic_sweep(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let submitted = {
+        let mut st = state.borrow_mut();
+        if st.worker.busy_label().is_some() {
+            false
+        } else {
+            let spec = st.world.spec().clone();
+            let base_p = st.world.clock().period_reduced;
+            let periods = vec![
+                (base_p * 0.25).max(16.0),
+                (base_p * 0.5).max(24.0),
+                base_p,
+                base_p * 2.0,
+                base_p * 4.0,
+                base_p * 8.0,
+            ];
+            st.worker.submit_adiabatic_sweep(spec, periods);
+            true
+        }
+    };
+    if submitted {
+        ui.toasts.info("Running adiabatic sweep in background…");
+        ui.bump_hud();
+    }
+}
+
+fn submit_thermal_sweep(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let submitted = {
+        let mut st = state.borrow_mut();
+        if st.worker.busy_label().is_some() {
+            false
+        } else {
+            let spec = st.world.spec().clone();
+            let temps = vec![100.0, 300.0, 600.0, 1200.0, 2400.0];
+            st.worker.submit_thermal_sweep(spec, temps, 2026);
+            true
+        }
+    };
+    if submitted {
+        ui.toasts
+            .info("Running thermal stability sweep in background…");
+        ui.bump_hud();
+    }
+}
+
+fn apply_clock_period_live(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    new_period_reduced: f64,
+) {
+    let freq_str = {
+        let mut st = state.borrow_mut();
+        let mut spec = st.world.spec().clone();
+        spec.clock.period_reduced = new_period_reduced.max(8.0);
+        let freq_hz = spec.scale.freq_to_si(1.0 / spec.clock.period_reduced);
+        let title = st.circuit_title();
+        st.custom_circuit_spec = Some(spec.clone());
+        st.custom_circuit_label = Some(title);
+        st.load_spec_into_world(spec, false, true);
+        format_freq_si(freq_hz)
+    };
+    ui.scrub_frac.set(1.0);
+    ui.toasts.success(format!(
+        "Applied clock frequency {freq_str} to active circuit"
+    ));
+    ui.bump_circuit();
+}
+
+fn build_project_bundle_snapshot(state: &WorkbenchState, ui: &WorkbenchUi) -> StericProjectBundle {
+    let mut bundle = StericProjectBundle::new(state.circuit_title(), state.world.spec().clone());
+    bundle.calibrated_material = state.active_calibrated_material.clone();
+    bundle.source = state.active_source_kind.map(|kind| {
+        let code = match kind {
+            ProjectSourceKind::Verilog => ui.verilog_editor.snapshot().to_string(),
+            ProjectSourceKind::PendulumAsm | ProjectSourceKind::Janus => {
+                ui.pendulum_editor.snapshot().to_string()
+            }
+        };
+        ProjectSource { kind, code }
+    });
+    let mode_slug = match ui.workbench_mode.get_untracked() {
+        1 => "author",
+        2 => "analyze",
+        3 => "fab",
+        _ => "simulate",
+    };
+    let color_slug = match state.settings.color_mode {
+        ColorMode::Logic => "logic",
+        ColorMode::Phase => "phase",
+        ColorMode::Stress => "stress",
+        ColorMode::Heat => "heat",
+    };
+    let cam_pose = state.renderer.as_ref().map(|r| {
+        let bm = r.camera.to_bookmark("Active");
+        ProjectCameraBookmark {
+            name: bm.name,
+            target: bm.target,
+            yaw: bm.yaw,
+            pitch: bm.pitch,
+            distance: bm.distance,
+        }
+    });
+    let bookmarks = state
+        .camera_bookmarks
+        .iter()
+        .map(|b| ProjectCameraBookmark {
+            name: b.name.clone(),
+            target: b.target,
+            yaw: b.yaw,
+            pitch: b.pitch,
+            distance: b.distance,
+        })
+        .collect();
+    let pinned_rods = state
+        .pinned_rods
+        .iter()
+        .filter_map(|&idx| state.world.spec().rods.get(idx).map(|r| r.name.clone()))
+        .collect();
+    bundle.view = ProjectViewState {
+        mode: mode_slug.to_owned(),
+        color_mode: color_slug.to_owned(),
+        tier_cutaway: ui.tier_cutaway.get_untracked(),
+        slice_z: ui.slice_z.get_untracked(),
+        guide_alpha: ui.guide_alpha.get_untracked(),
+        explode_factor: ui.explode_factor.get_untracked(),
+        build_plate_preview: ui.build_plate_preview.get_untracked(),
+        show_flywheel: ui.show_flywheel_toggle.get_untracked(),
+        show_contacts: ui.show_contacts_toggle.get_untracked(),
+        hexapod_enabled: state.hexapod_enabled,
+        camera: cam_pose,
+        bookmarks,
+        pinned_rods,
+    };
+    bundle.sweeps = ProjectSweepCache {
+        adiabatic: state.adiabatic_points.clone(),
+        thermal: state.thermal_points.clone(),
+    };
+    bundle
+}
+
+fn apply_loaded_project_bundle(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    bundle: StericProjectBundle,
+    #[cfg(not(target_arch = "wasm32"))] project_path: Option<PathBuf>,
+) {
+    let mat_idx = material_to_select_index(material_from_scale(bundle.circuit.scale));
+    let mode_idx = match bundle.view.mode.as_str() {
+        "author" => 1,
+        "analyze" => 2,
+        "fab" => 3,
+        _ => 0,
+    };
+    let color_mode = match bundle.view.color_mode.as_str() {
+        "phase" => ColorMode::Phase,
+        "stress" => ColorMode::Stress,
+        "heat" => ColorMode::Heat,
+        _ => ColorMode::Logic,
+    };
+    if let Some(src) = &bundle.source {
+        match src.kind {
+            ProjectSourceKind::Verilog => {
+                ui.verilog_editor.set_text(&src.code);
+            }
+            ProjectSourceKind::PendulumAsm => {
+                ui.pendulum_lang_sig.set(0);
+                install_pendulum_highlighter(&ui.pendulum_editor);
+                ui.pendulum_editor.set_text(&src.code);
+            }
+            ProjectSourceKind::Janus => {
+                ui.pendulum_lang_sig.set(1);
+                install_janus_highlighter(&ui.pendulum_editor);
+                ui.pendulum_editor.set_text(&src.code);
+            }
+        }
+    }
+    {
+        let mut st = state.borrow_mut();
+        st.active_calibrated_material = bundle.calibrated_material.clone();
+        st.hexapod_enabled = bundle.view.hexapod_enabled;
+        st.load_custom_spec(bundle.circuit.clone(), bundle.name.clone());
+        st.active_source_kind = bundle.source.as_ref().map(|s| s.kind);
+        st.adiabatic_points = bundle.sweeps.adiabatic;
+        st.thermal_points = bundle.sweeps.thermal;
+        st.settings.color_mode = color_mode;
+        st.settings.guide_alpha = bundle.view.guide_alpha.clamp(0.0, 0.65);
+        st.settings.explode_factor = bundle.view.explode_factor.clamp(0.0, 1.0);
+        st.settings.build_plate_preview = bundle.view.build_plate_preview;
+        st.settings.show_flywheel = bundle.view.show_flywheel;
+        st.settings.show_contacts = bundle.view.show_contacts;
+        st.camera_bookmarks = bundle
+            .view
+            .bookmarks
+            .iter()
+            .map(|b| CameraBookmark {
+                name: b.name.clone(),
+                target: b.target,
+                yaw: b.yaw,
+                pitch: b.pitch,
+                distance: b.distance,
+            })
+            .collect();
+        if let Some(cam) = bundle.view.camera {
+            let bm = CameraBookmark {
+                name: cam.name,
+                target: cam.target,
+                yaw: cam.yaw,
+                pitch: cam.pitch,
+                distance: cam.distance,
+            };
+            if let Some(r) = st.renderer.as_mut() {
+                r.camera.apply_bookmark(&bm);
+            } else {
+                st.pending_camera = Some(bm);
+            }
+        }
+        st.pinned_rods = bundle
+            .view
+            .pinned_rods
+            .iter()
+            .filter_map(|name| st.world.spec().rods.iter().position(|r| r.name == *name))
+            .take(4)
+            .collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            st.active_project_path = project_path;
+        }
+    }
+    ui.circuit_select.set(None);
+    ui.material_select.set(Some(mat_idx));
+    ui.color_select.set(Some(color_mode as usize));
+    ui.tier_cutaway.set(bundle.view.tier_cutaway.min(2));
+    ui.slice_z.set(bundle.view.slice_z.clamp(0.15, 1.0));
+    ui.guide_alpha.set(bundle.view.guide_alpha.clamp(0.0, 0.65));
+    ui.explode_factor
+        .set(bundle.view.explode_factor.clamp(0.0, 1.0));
+    ui.build_plate_preview.set(bundle.view.build_plate_preview);
+    ui.show_flywheel_toggle.set(bundle.view.show_flywheel);
+    ui.show_contacts_toggle.set(bundle.view.show_contacts);
+    ui.hexapod_mode_sig
+        .set(usize::from(bundle.view.hexapod_enabled));
+    ui.workbench_mode.set(mode_idx);
+    ui.scrub_frac.set(1.0);
+    ui.toasts.success(format!("Opened project {}", bundle.name));
+    ui.bump_circuit();
+}
+
+fn save_project_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, force_save_as: bool) {
+    let (bundle, default_name) = {
+        let st = state.borrow();
+        let b = build_project_bundle_snapshot(&st, ui);
+        let slug = st
+            .world
+            .spec()
+            .name
+            .replace([' ', '/'], "_")
+            .to_ascii_lowercase();
+        (b, format!("{slug}.steric"))
+    };
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if !force_save_as {
+        let existing = state.borrow().active_project_path.clone();
+        if let Some(path) = existing {
+            match bundle.save_path(&path) {
+                Ok(()) => {
+                    state.borrow_mut().playbook.explored_fab_or_export = true;
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("project.steric");
+                    ui.toasts.success(format!("Saved {fname}"));
+                    ui.bump_hud();
+                    return;
+                }
+                Err(err) => {
+                    ui.toasts.error(format!("Save project failed: {err}"));
+                    return;
+                }
+            }
+        }
+    }
+    let _ = force_save_as;
+
+    let json = match bundle.to_json_pretty() {
+        Ok(j) => j,
+        Err(err) => {
+            ui.toasts
+                .error(format!("Failed serializing project: {err}"));
+            return;
+        }
+    };
+    match platform_io::save_project_file(&default_name, &json) {
+        Ok(Some((_saved_path, fname))) => {
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.borrow_mut().active_project_path = _saved_path;
+            }
+            state.borrow_mut().playbook.explored_fab_or_export = true;
+            ui.toasts.success(format!("Saved project {fname}"));
+            ui.bump_hud();
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts.error(format!("Save project failed: {err}"));
+        }
+    }
+}
+
+fn open_project_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::open_project_file(move |res| match res {
+        Ok((_path, _fname, raw)) => match StericProjectBundle::from_json(&raw) {
+            Ok(bundle) => {
+                apply_loaded_project_bundle(
+                    &state_cb,
+                    &ui_cb,
+                    bundle,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    _path,
+                );
+            }
+            Err(err) => {
+                ui_cb
+                    .toasts
+                    .error(format!("Invalid .steric project file: {err}"));
+            }
+        },
+        Err(err) => {
+            ui_cb.toasts.error(format!("Could not open project: {err}"));
+        }
+    });
+}
+
+fn export_circuit_json_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (json_res, fname) = {
+        let st = state.borrow();
+        let spec = st.world.spec();
+        let base = spec.name.replace(' ', "_");
+        (serde_json::to_string_pretty(spec), format!("{base}.json"))
+    };
+    let Ok(json) = json_res else {
+        ui.toasts.error("Failed serializing CircuitSpec JSON");
+        return;
+    };
+    match platform_io::save_text_file(
+        "Export Circuit JSON",
+        &fname,
+        "steric Circuit JSON",
+        "json",
+        "application/json",
+        &json,
+    ) {
+        Ok(Some(name)) => {
+            state.borrow_mut().playbook.explored_fab_or_export = true;
+            ui.toasts.success(format!("Exported {name}"));
+            ui.bump_hud();
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts
+                .error(format!("Circuit JSON export failed: {err}"));
+        }
+    }
+}
+
+fn export_review_package_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let include_plates = ui.export_dialog.pkg_include_plates.get_untracked();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let Some(dir) = platform_io::pick_review_package_dir() else {
+            return;
+        };
+        let (report, spec, opts) = {
+            let mut st = state.borrow_mut();
+            let title = st.circuit_title();
+            let spec = st.world.spec().clone();
+            let scale = st.world.scale();
+            let energy = st.world.energy();
+            let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
+            let res = energy.first_law_residual();
+            let fw_rec = matches!(
+                spec.clock.drive_mode,
+                ClockDriveMode::ResonantFlywheel { .. }
+            )
+            .then(|| energy.net_energy_recycled_fraction());
+            let report = generate_engineering_report(
+                &title,
+                &spec,
+                st.active_calibrated_material.as_ref(),
+                Some(diss_kt),
+                Some(res),
+                fw_rec,
+            );
+            let source = st.active_source_kind.map(|kind| {
+                let code = match kind {
+                    ProjectSourceKind::Verilog => ui.verilog_editor.snapshot().to_string(),
+                    ProjectSourceKind::PendulumAsm | ProjectSourceKind::Janus => {
+                        ui.pendulum_editor.snapshot().to_string()
+                    }
+                };
+                ProjectSource { kind, code }
+            });
+            let mut renders = ReviewRenderSnapshots::default();
+            let base_settings = st.settings;
+            let scrub = st.current_scrub_frame().cloned();
+            let st_ref = &mut *st;
+            if let Some(r) = st_ref.renderer.as_mut() {
+                let saved_cam = r.camera;
+                if let Ok((w, h, rgba)) =
+                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
+                {
+                    renders.perspective_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                }
+                r.camera.apply_preset(CameraPreset::Top, &spec);
+                if let Ok((w, h, rgba)) =
+                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
+                {
+                    renders.top_down_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                }
+                r.camera = saved_cam;
+                let mut exp_settings = base_settings;
+                exp_settings.explode_factor = 0.65;
+                exp_settings.build_plate_preview = false;
+                if let Ok((w, h, rgba)) =
+                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), exp_settings, 960, 600)
+                {
+                    renders.exploded_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                }
+                r.camera = saved_cam;
+            }
+            let opts = EngineeringPackageOptions {
+                include_pdk2_masks: true,
+                include_split_plates: include_plates,
+                source,
+                calibrated_material: st.active_calibrated_material.clone(),
+                renders,
+            };
+            (report, spec, opts)
+        };
+        {
+            let mut st = state.borrow_mut();
+            st.playbook.explored_fab_or_export = true;
+            st.worker
+                .submit_engineering_package(dir, report, spec, opts);
+        }
+        ui.toasts
+            .info("Exporting engineering review package in background…");
+        ui.bump_hud();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = include_plates;
+        let (base, entries) = {
+            let mut st = state.borrow_mut();
+            st.playbook.explored_fab_or_export = true;
+            let title = st.circuit_title();
+            let spec = st.world.spec().clone();
+            let base = spec.name.replace(' ', "_");
+            let report = generate_engineering_report(
+                &title,
+                &spec,
+                st.active_calibrated_material.as_ref(),
+                None,
+                Some(st.world.energy().first_law_residual()),
+                None,
+            );
+            let md = steric_eda::format_engineering_report_md(&report, &spec);
+            let rj = serde_json::to_string_pretty(&report).unwrap_or_default();
+            let cj = serde_json::to_string_pretty(&spec).unwrap_or_default();
+            (
+                base,
+                vec![
+                    ("REPORT.md".to_owned(), md),
+                    ("report.json".to_owned(), rj),
+                    ("circuit.json".to_owned(), cj),
+                ],
+            )
+        };
+        match platform_io::download_review_package_zip(&base, &entries) {
+            Ok(name) => {
+                ui.toasts.success(format!("Downloaded {name}"));
+            }
+            Err(err) => {
+                ui.toasts.error(format!("Review package failed: {err}"));
+            }
+        }
+        ui.bump_hud();
+    }
+}
+
+fn attach_mechanism_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let kind = MechanismArchetype::from_index(ui.mech_kind_sig.get_untracked());
+    let sel_idx = ui
+        .mech_rod_select
+        .selected_signal()
+        .get_untracked()
+        .unwrap_or(0);
+    let attached_label = {
+        let mut st = state.borrow_mut();
+        let mut spec = st.world.spec().clone();
+        let cands = candidate_drive_rods(&spec);
+        let Some(rod_name) = cands.get(sel_idx).or_else(|| cands.first()) else {
+            return;
+        };
+        let mech = build_attached_mechanism(&spec, rod_name, kind);
+        let lbl = mech.label().to_owned();
+        spec.mechanisms.push(mech);
+        let title = st.circuit_title();
+        st.custom_circuit_spec = Some(spec.clone());
+        st.custom_circuit_label = Some(title);
+        st.load_spec_into_world(spec, false, true);
+        lbl
+    };
+    ui.toasts.success(format!("Coupled {attached_label}"));
+    ui.bump_circuit();
+}
+
+fn detach_mechanism_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, mech_id: &str) {
+    {
+        let mut st = state.borrow_mut();
+        let mut spec = st.world.spec().clone();
+        spec.mechanisms.retain(|m| m.id() != mech_id);
+        let title = st.circuit_title();
+        st.custom_circuit_spec = Some(spec.clone());
+        st.custom_circuit_label = Some(title);
+        st.load_spec_into_world(spec, false, true);
+    }
+    ui.toasts.info("Detached coupled mechanism");
+    ui.bump_circuit();
+}
+
+fn execute_palette_command(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, cmd: CommandId) {
+    match cmd {
+        CommandId::NewCircuitWizard => {
+            ui.close_all_modals();
+            ui.new_circuit_open.set(true);
+        }
+        CommandId::LoadAutonomousJanus => load_preset_circuit(
+            state,
+            ui,
+            WorkbenchCircuit::AutonomousJanusComputer,
+            Some(MaterialPreset::DiamondNm),
+        ),
+        CommandId::LoadStreamingSram => load_preset_circuit(
+            state,
+            ui,
+            WorkbenchCircuit::StreamingComputerSram,
+            Some(MaterialPreset::DiamondNm),
+        ),
+        CommandId::LoadPendulumCpu => load_preset_circuit(
+            state,
+            ui,
+            WorkbenchCircuit::ReversibleRisc4,
+            Some(MaterialPreset::DiamondNm),
+        ),
+        CommandId::LoadMemsCuccaro => load_preset_circuit(
+            state,
+            ui,
+            WorkbenchCircuit::CuccaroAdder4,
+            Some(MaterialPreset::SiliconMemsUm),
+        ),
+        CommandId::LoadGpu100k => load_preset_circuit(
+            state,
+            ui,
+            WorkbenchCircuit::GpuFabric100k,
+            Some(MaterialPreset::DiamondNm),
+        ),
+        CommandId::ScaleDiamondNm => {
+            ui.material_select.set(Some(0));
+            {
+                let mut st = state.borrow_mut();
+                st.material = MaterialPreset::DiamondNm;
+                st.active_calibrated_material = None;
+                st.reload_circuit(false, true);
+            }
+            ui.calibration_select.set(Some(0));
+            ui.bump_circuit();
+        }
+        CommandId::ScaleSiliconMems => {
+            ui.material_select.set(Some(1));
+            {
+                let mut st = state.borrow_mut();
+                st.material = MaterialPreset::SiliconMemsUm;
+                st.active_calibrated_material = None;
+                st.reload_circuit(false, true);
+            }
+            ui.calibration_select.set(Some(0));
+            ui.bump_circuit();
+        }
+        CommandId::ScalePolymerMm => {
+            ui.material_select.set(Some(2));
+            {
+                let mut st = state.borrow_mut();
+                st.material = MaterialPreset::PolymerMm;
+                st.active_calibrated_material = None;
+                st.reload_circuit(false, true);
+            }
+            ui.calibration_select.set(Some(0));
+            ui.bump_circuit();
+        }
+        CommandId::LensLogic => {
+            ui.color_select.set(Some(0));
+            state.borrow_mut().settings.color_mode = ColorMode::Logic;
+            ui.bump_hud();
+        }
+        CommandId::LensPhase => {
+            ui.color_select.set(Some(1));
+            state.borrow_mut().settings.color_mode = ColorMode::Phase;
+            ui.bump_hud();
+        }
+        CommandId::LensStress => {
+            ui.color_select.set(Some(2));
+            state.borrow_mut().settings.color_mode = ColorMode::Stress;
+            ui.bump_hud();
+        }
+        CommandId::LensHeat => {
+            ui.color_select.set(Some(3));
+            state.borrow_mut().settings.color_mode = ColorMode::Heat;
+            ui.bump_hud();
+        }
+        CommandId::CameraIso => {
+            state.borrow_mut().apply_camera_preset(CameraPreset::Iso);
+        }
+        CommandId::CameraTop => {
+            state.borrow_mut().apply_camera_preset(CameraPreset::Top);
+        }
+        CommandId::CameraFront => {
+            state.borrow_mut().apply_camera_preset(CameraPreset::Front);
+        }
+        CommandId::CameraSide => {
+            state.borrow_mut().apply_camera_preset(CameraPreset::Side);
+        }
+        CommandId::FocusSelectedRod => {
+            let sel = state.borrow().settings.selected_rod.unwrap_or(0);
+            state.borrow_mut().focus_rod_in_3d(sel);
+            ui.bump_hud();
+        }
+        CommandId::FocusFlywheel => {
+            if let Some(r) = state.borrow_mut().renderer.as_mut() {
+                r.frame_flywheel();
+            }
+        }
+        CommandId::IsolateRodNeighbors => {
+            let sel = state.borrow().settings.selected_rod.unwrap_or(0);
+            state.borrow_mut().isolate_rod_and_neighbors(sel);
+            ui.bump_hud();
+        }
+        CommandId::IsolateSelectedPhase => {
+            let phase = {
+                let st = state.borrow();
+                let sel = st.settings.selected_rod.unwrap_or(0);
+                st.world.spec().rods.get(sel).map_or(0, |r| r.phase)
+            };
+            state.borrow_mut().isolate_clock_phase(phase);
+            ui.bump_hud();
+        }
+        CommandId::ClearIsolation => {
+            if state.borrow_mut().clear_isolation() {
+                ui.toasts.info("Showing all rods");
+                ui.bump_hud();
+            }
+        }
+        CommandId::TogglePlayPause => toggle_play_pause(state, ui),
+        CommandId::StepClock5Deg => step_simulation_5deg(state, ui),
+        CommandId::FlipReversibleDir => {
+            let next = usize::from(ui.rev_dir_sig.get_untracked() == 0);
+            ui.rev_dir_sig.set(next);
+            state.borrow_mut().playbook.drove_logic = true;
+            ui.toasts.info(if next == 1 {
+                "Direction flipped to Reverse (-1)"
+            } else {
+                "Direction flipped to Forward (+1)"
+            });
+            ui.bump_hud();
+        }
+        CommandId::ToggleHexapod => {
+            let enable = ui.hexapod_mode_sig.get_untracked() == 0;
+            ui.hexapod_mode_sig.set(usize::from(enable));
+            {
+                let mut st = state.borrow_mut();
+                st.hexapod_enabled = enable;
+                if enable {
+                    st.world.enable_auto_hexapod();
+                } else {
+                    st.world.disable_hexapod_actuator();
+                }
+            }
+            ui.bump_hud();
+        }
+        CommandId::ToggleFlywheel => {
+            let next = !ui.show_flywheel_toggle.get_untracked();
+            set_flywheel_overlay(state, ui, next, true);
+        }
+        CommandId::ToggleExplode => {
+            let next = if ui.explode_factor.get_untracked() > 0.1 {
+                0.0
+            } else {
+                0.65
+            };
+            ui.explode_factor.set(next);
+            state.borrow_mut().settings.explode_factor = next;
+            ui.bump_hud();
+        }
+        CommandId::ToggleBuildPlate => {
+            let next = !ui.build_plate_preview.get_untracked();
+            set_build_plate_preview(state, ui, next);
+            state.borrow_mut().playbook.explored_fab_or_export = true;
+        }
+        CommandId::ModeSimulate => switch_workbench_mode(state, ui, 0),
+        CommandId::ModeAuthor => switch_workbench_mode(state, ui, 1),
+        CommandId::ModeAnalyze => switch_workbench_mode(state, ui, 2),
+        CommandId::ModeFab => switch_workbench_mode(state, ui, 3),
+        CommandId::RunAdiabaticSweep => {
+            switch_workbench_mode(state, ui, 2);
+            ui.drawer_tab.set(1);
+            submit_adiabatic_sweep(state, ui);
+        }
+        CommandId::RunThermalSweep => {
+            switch_workbench_mode(state, ui, 2);
+            ui.drawer_tab.set(2);
+            submit_thermal_sweep(state, ui);
+        }
+        CommandId::OpenExportModal => {
+            ui.close_all_modals();
+            ui.export_dialog.open.set(true);
+        }
+        CommandId::ExportReviewPackage => export_review_package_action(state, ui),
+        CommandId::SaveProject => save_project_action(state, ui, false),
+        CommandId::OpenProject => open_project_dialog(state, ui),
+        CommandId::TogglePlaybook => {
+            ui.playbook_open.set(!ui.playbook_open.get_untracked());
+            ui.bump_hud();
+        }
+        CommandId::OpenShortcuts => toggle_shortcuts_dialog(state, ui),
+        CommandId::OpenPreferences => open_preferences_dialog(state, ui),
+    }
+}
+
+fn poll_worker_results(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let results = state.borrow_mut().worker.poll_results();
+    if results.is_empty() {
+        return;
+    }
+    for payload in results {
+        match payload {
+            WorkerPayload::AdiabaticSweep { result, .. } => match result {
+                Ok(pts) => {
+                    let min_kt = pts
+                        .iter()
+                        .map(|p| p.dissipation_kt_300k)
+                        .fold(f64::INFINITY, f64::min);
+                    {
+                        let mut st = state.borrow_mut();
+                        st.adiabatic_points = pts;
+                        st.playbook.measured_landauer = true;
+                    }
+                    ui.toasts.success(format!(
+                        "Adiabatic sweep complete (min {min_kt:.3} kT/cycle)"
+                    ));
+                }
+                Err(err) => {
+                    ui.toasts.error(format!("Adiabatic sweep failed: {err}"));
+                }
+            },
+            WorkerPayload::ThermalSweep { result, .. } => match result {
+                Ok(pts) => {
+                    {
+                        let mut st = state.borrow_mut();
+                        st.thermal_points = pts;
+                        st.playbook.measured_landauer = true;
+                    }
+                    ui.toasts.success("Thermal stability sweep complete");
+                }
+                Err(err) => {
+                    ui.toasts.error(format!("Thermal sweep failed: {err}"));
+                }
+            },
+            #[cfg(not(target_arch = "wasm32"))]
+            WorkerPayload::EngineeringPackage {
+                dir_label, result, ..
+            } => match result {
+                Ok(files) => {
+                    ui.toasts.success(format!(
+                        "Exported Review Package to {dir_label}/ ({} files)",
+                        files.len()
+                    ));
+                }
+                Err(err) => {
+                    ui.toasts
+                        .error(format!("Engineering package export failed: {err}"));
+                }
+            },
+        }
+    }
+    ui.bump_hud();
 }
 
 fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
@@ -1281,6 +2454,11 @@ fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
                 }
             }
 
+            {
+                let mut st = state.borrow_mut();
+                st.active_source_kind = Some(ProjectSourceKind::Verilog);
+                st.playbook.authored_code = true;
+            }
             ui.circuit_select.set(None);
             ui.scrub_frac.set(1.0);
             ui.rod_filter.set("");
@@ -1405,7 +2583,16 @@ fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         last_cycle_index: 0,
         sampled_mid_cycle: false,
     };
-    state.borrow_mut().load_pendulum_session(session, title);
+    {
+        let mut st = state.borrow_mut();
+        st.load_pendulum_session(session, title);
+        st.active_source_kind = Some(if is_janus {
+            ProjectSourceKind::Janus
+        } else {
+            ProjectSourceKind::PendulumAsm
+        });
+        st.playbook.authored_code = true;
+    }
     ui.circuit_select.set(None);
     ui.rev_dir_sig.set(0);
     ui.scrub_frac.set(1.0);
@@ -1449,7 +2636,16 @@ fn load_autonomous_rom_computer(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         "{}-word ROM · {} pegs · {} rods · {} cyc/pass",
         layout.rom_len, layout.rom_peg_count, rod_count, layout.cpu_cycles_per_pass
     );
-    state.borrow_mut().load_custom_spec(layout.spec, title);
+    {
+        let mut st = state.borrow_mut();
+        st.load_custom_spec(layout.spec, title);
+        st.active_source_kind = Some(if is_janus {
+            ProjectSourceKind::Janus
+        } else {
+            ProjectSourceKind::PendulumAsm
+        });
+        st.playbook.authored_code = true;
+    }
     ui.circuit_select.set(None);
     ui.rev_dir_sig.set(0);
     ui.scrub_frac.set(1.0);
@@ -1631,15 +2827,33 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
         (s, mm, base, fname)
     };
     let opts = StlExportOptions {
-        mm_per_stroke,
+        mm_per_stroke: ui
+            .export_dialog
+            .stl_mm_per_stroke
+            .get_untracked()
+            .clamp(2.0, 12.0),
+        clearance_mm: ui
+            .export_dialog
+            .stl_clearance_mm
+            .get_untracked()
+            .clamp(0.05, 1.0),
+        elephant_foot_chamfer_mm: ui
+            .export_dialog
+            .stl_chamfer_mm
+            .get_untracked()
+            .clamp(0.0, 1.0),
+        include_clearance_coupon: ui.export_dialog.include_coupon.get_untracked(),
         ..StlExportOptions::default()
     };
+    let _ = mm_per_stroke;
     if split_plates {
         let plates_map = export_split_plates_stl(&spec, opts);
         let plates: Vec<(String, String)> = plates_map.into_iter().collect();
         match platform_io::save_split_plates(&base_name, &plates) {
             Ok(Some(desc)) => {
+                state.borrow_mut().playbook.explored_fab_or_export = true;
                 ui.toasts.success(format!("Exported {desc}"));
+                ui.bump_hud();
             }
             Ok(None) => {}
             Err(err) => {
@@ -1767,6 +2981,7 @@ fn step_simulation_5deg(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     {
         let mut st = state.borrow_mut();
         st.playing = false;
+        st.playbook.drove_logic = true;
         st.step_phase_degrees(5.0);
         st.last_slider_frac = 1.0;
     }
@@ -1943,6 +3158,8 @@ fn clear_selection_or_filter(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
     }
     {
         let mut st = state.borrow_mut();
+        st.context_menu = None;
+        st.clear_isolation();
         st.settings.selected_rod = None;
         if st.scrub_index.is_some() {
             st.scrub_index = None;
@@ -1962,6 +3179,7 @@ fn build_steric_menu_bar(
     let is_dark = ui.dark_mode.get();
     let is_playing = ui.playing_sig.get();
     let drawer_open = ui.drawer_open.get();
+    let playbook_open = ui.playbook_open.get();
     let tier_cutaway = ui.tier_cutaway.get();
     let show_flywheel = ui.show_flywheel_toggle.get();
     let show_contacts = ui.show_contacts_toggle.get();
@@ -1973,11 +3191,16 @@ fn build_steric_menu_bar(
     let _shortcuts_open = ui.shortcuts_open.get();
     let filter_nonempty = !ui.rod_filter.get().is_empty();
 
-    let (color_mode, has_clearable_state) = {
+    let (color_mode, has_isolation, has_clearable_state) = {
         let st = state.borrow();
+        let iso = st.has_active_isolation();
         (
             st.settings.color_mode,
-            filter_nonempty || st.scrub_index.is_some() || st.settings.selected_rod.is_some(),
+            iso,
+            filter_nonempty
+                || iso
+                || st.scrub_index.is_some()
+                || st.settings.selected_rod.is_some(),
         )
     };
 
@@ -1985,24 +3208,43 @@ fn build_steric_menu_bar(
         is_dark,
         is_playing,
         drawer_open,
+        playbook_open,
         color_mode,
         tier_cutaway,
         show_flywheel,
         show_contacts,
         show_guides,
         build_plate_preview,
+        has_isolation,
         has_clearable_state,
     };
 
     let cb = MenuCallbacks {
+        new_circuit: Rc::new(clone!([ui], move || {
+            ui.close_all_modals();
+            ui.new_circuit_open.set(true);
+        })),
+        open_project: Rc::new(clone!([state, ui], move || {
+            open_project_dialog(&state, &ui);
+        })),
+        save_project: Rc::new(clone!([state, ui], move || {
+            save_project_action(&state, &ui, false);
+        })),
+        save_project_as: Rc::new(clone!([state, ui], move || {
+            save_project_action(&state, &ui, true);
+        })),
         open_circuit: Rc::new(clone!([state, ui], move || {
             open_circuit_dialog(&state, &ui);
         })),
         open_material: Rc::new(clone!([state, ui], move || {
             open_material_dialog(&state, &ui);
         })),
-        export_stl: Rc::new(clone!([state, ui], move || {
-            export_stl_dialog(&state, &ui, false);
+        open_export_modal: Rc::new(clone!([ui], move || {
+            ui.close_all_modals();
+            ui.export_dialog.open.set(true);
+        })),
+        export_review_package: Rc::new(clone!([state, ui], move || {
+            export_review_package_action(&state, &ui);
         })),
         export_split_stl: Rc::new(clone!([state, ui], move || {
             export_stl_dialog(&state, &ui, true);
@@ -2015,6 +3257,10 @@ fn build_steric_menu_bar(
         })),
         open_preferences: Rc::new(clone!([state, ui], move || {
             open_preferences_dialog(&state, &ui);
+        })),
+        open_command_palette: Rc::new(clone!([ui], move || {
+            ui.close_all_modals();
+            ui.cmd_palette.open_fresh();
         })),
         clear_selection: Rc::new(clone!([state, ui], move || {
             clear_selection_or_filter(&state, &ui);
@@ -2036,6 +3282,15 @@ fn build_steric_menu_bar(
         set_tier_cutaway: Rc::new(clone!([ui], move |idx| {
             ui.tier_cutaway.set(idx);
         })),
+        set_camera_preset: Rc::new(clone!([state], move |preset| {
+            state.borrow_mut().apply_camera_preset(preset);
+        })),
+        clear_isolation: Rc::new(clone!([state, ui], move || {
+            if state.borrow_mut().clear_isolation() {
+                ui.toasts.info("Showing all rods");
+                ui.bump_hud();
+            }
+        })),
         toggle_flywheel: Rc::new(clone!([state, ui], move || {
             if ui.any_modal_open() {
                 return;
@@ -2053,6 +3308,7 @@ fn build_steric_menu_bar(
         toggle_build_plate_preview: Rc::new(clone!([state, ui], move || {
             let next = !ui.build_plate_preview.get_untracked();
             set_build_plate_preview(&state, &ui, next);
+            state.borrow_mut().playbook.explored_fab_or_export = true;
         })),
         reset_camera: Rc::new(clone!([state, ui], move || {
             if ui.any_modal_open() {
@@ -2081,6 +3337,16 @@ fn build_steric_menu_bar(
         reset_sim: Rc::new(clone!([state, ui], move || {
             reset_simulation(&state, &ui);
         })),
+        run_adiabatic: Rc::new(clone!([state, ui], move || {
+            switch_workbench_mode(&state, &ui, 2);
+            ui.drawer_tab.set(1);
+            submit_adiabatic_sweep(&state, &ui);
+        })),
+        run_thermal: Rc::new(clone!([state, ui], move || {
+            switch_workbench_mode(&state, &ui, 2);
+            ui.drawer_tab.set(2);
+            submit_thermal_sweep(&state, &ui);
+        })),
         open_verilog: Rc::new(clone!([ui], move || {
             if ui.any_modal_open() {
                 return;
@@ -2092,6 +3358,10 @@ fn build_steric_menu_bar(
                 return;
             }
             ui.open_pendulum_editor();
+        })),
+        toggle_playbook: Rc::new(clone!([ui], move || {
+            ui.playbook_open.set(!ui.playbook_open.get_untracked());
+            ui.bump_hud();
         })),
         toggle_shortcuts: Rc::new(clone!([state, ui], move || {
             toggle_shortcuts_dialog(&state, &ui);
@@ -2105,9 +3375,10 @@ fn main() {
     let prefs = UserPreferences::load();
 
     #[cfg(not(target_arch = "wasm32"))]
-    let (initial, cli_hexapod) = {
+    let (initial, cli_hexapod, cli_project_path) = {
         let cli_args: Vec<String> = env::args().skip(1).collect();
         let mut load_json_path: Option<PathBuf> = None;
+        let mut load_project_path: Option<PathBuf> = None;
         let mut load_material_path: Option<PathBuf> = None;
         let mut enable_hexapod = false;
         let mut i = 0;
@@ -2119,6 +3390,12 @@ fn main() {
                         load_json_path = Some(PathBuf::from(p));
                     }
                 }
+                "--project" => {
+                    i += 1;
+                    if let Some(p) = cli_args.get(i) {
+                        load_project_path = Some(PathBuf::from(p));
+                    }
+                }
                 "--material-json" => {
                     i += 1;
                     if let Some(p) = cli_args.get(i) {
@@ -2128,8 +3405,15 @@ fn main() {
                 "--hexapod" => {
                     enable_hexapod = true;
                 }
-                arg if !arg.starts_with('-') && load_json_path.is_none() => {
-                    load_json_path = Some(PathBuf::from(arg));
+                arg if !arg.starts_with('-') => {
+                    let pb = PathBuf::from(arg);
+                    if pb.extension().and_then(|e| e.to_str()) == Some("steric")
+                        || (pb.is_dir() && pb.join("manifest.json").exists())
+                    {
+                        load_project_path = Some(pb);
+                    } else if load_json_path.is_none() {
+                        load_json_path = Some(pb);
+                    }
                 }
                 _ => {}
             }
@@ -2138,6 +3422,7 @@ fn main() {
         (
             WorkbenchState::new_with_preferences(load_json_path, load_material_path, prefs, true),
             enable_hexapod,
+            load_project_path,
         )
     };
     #[cfg(target_arch = "wasm32")]
@@ -2168,6 +3453,20 @@ fn main() {
     if initial_hexapod {
         ui.hexapod_mode_sig.set(1);
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(proj_path) = cli_project_path {
+        match StericProjectBundle::load_path(&proj_path) {
+            Ok(bundle) => {
+                apply_loaded_project_bundle(&state, &ui, bundle, Some(proj_path));
+            }
+            Err(err) => {
+                eprintln!(
+                    "Failed to load .steric project {}: {err}",
+                    proj_path.display()
+                );
+            }
+        }
+    }
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
     theme::LatticeTheme::install_context();
@@ -2194,11 +3493,81 @@ fn main() {
                 toggle_shortcuts_dialog(&state, &ui);
             }),
         )
+        .global_shortcut(
+            Shortcut::new(Modifier::Primary, Key::K),
+            "Command Palette",
+            clone!([ui], move || {
+                if ui.cmd_palette.open.get_untracked() {
+                    ui.cmd_palette.open.set(false);
+                } else {
+                    ui.close_all_modals();
+                    ui.cmd_palette.open_fresh();
+                }
+            }),
+        )
+        .global_shortcut(
+            Shortcut::key_only(Key::Enter),
+            "Execute Selected Command Palette Entry",
+            clone!([state, ui], move || {
+                if !ui.cmd_palette.open.get_untracked() {
+                    return;
+                }
+                let q = ui.cmd_palette.query.get_untracked();
+                let filtered = command_palette::filter_commands(&q);
+                let idx = ui
+                    .cmd_palette
+                    .selected_idx
+                    .get_untracked()
+                    .min(filtered.len().saturating_sub(1));
+                if let Some(cmd) = filtered.get(idx) {
+                    ui.cmd_palette.open.set(false);
+                    execute_palette_command(&state, &ui, cmd.id);
+                }
+            }),
+        )
+        .global_shortcut(
+            Shortcut::key_only(Key::Down),
+            "Next Command Palette Entry",
+            clone!([ui], move || {
+                if !ui.cmd_palette.open.get_untracked() {
+                    return;
+                }
+                let q = ui.cmd_palette.query.get_untracked();
+                let len = command_palette::filter_commands(&q).len();
+                if len > 0 {
+                    let cur = ui.cmd_palette.selected_idx.get_untracked();
+                    ui.cmd_palette.selected_idx.set((cur + 1).min(len - 1));
+                }
+            }),
+        )
+        .global_shortcut(
+            Shortcut::key_only(Key::Up),
+            "Previous Command Palette Entry",
+            clone!([ui], move || {
+                if !ui.cmd_palette.open.get_untracked() {
+                    return;
+                }
+                let cur = ui.cmd_palette.selected_idx.get_untracked();
+                ui.cmd_palette.selected_idx.set(cur.saturating_sub(1));
+            }),
+        )
         // Escape steps back cleanly (never kills the app!).
         .global_shortcut(
             Shortcut::key_only(Key::Escape),
-            "Dismiss Modal / Exit Scrub / Clear Selection",
+            "Dismiss Modal / Exit Scrub / Clear Isolation",
             clone!([state, ui], move || {
+                if ui.cmd_palette.open.get_untracked() {
+                    ui.cmd_palette.open.set(false);
+                    return;
+                }
+                if ui.new_circuit_open.get_untracked() {
+                    ui.new_circuit_open.set(false);
+                    return;
+                }
+                if ui.export_dialog.open.get_untracked() {
+                    ui.export_dialog.open.set(false);
+                    return;
+                }
                 if ui.prefs.open.get_untracked() {
                     cancel_preferences_dialog(&state, &ui);
                     return;
@@ -2209,6 +3578,15 @@ fn main() {
                 }
                 if ui.file_menu_open.get_untracked() {
                     ui.file_menu_open.set(false);
+                    return;
+                }
+                if state.borrow_mut().context_menu.take().is_some() {
+                    ui.bump_hud();
+                    return;
+                }
+                if state.borrow_mut().clear_isolation() {
+                    ui.toasts.info("Showing all rods");
+                    ui.bump_hud();
                     return;
                 }
                 if !ui.rod_filter.get_untracked().is_empty() {
@@ -2250,14 +3628,17 @@ fn main() {
             let st_slot = Rc::clone(&state);
             let id_sig = foreign_id.clone();
             let hud_sig = ui.hud_tick.clone();
-            #[cfg(target_arch = "wasm32")]
             let ui_setup = ui.clone();
             move |ctx| {
                 let device = ctx.device_arc();
                 let queue = ctx.queue_arc();
                 let view = {
                     let mut st = st_slot.borrow_mut();
-                    let renderer = StericRenderer::new(device, queue, 720, 620, st.world.spec());
+                    let mut renderer =
+                        StericRenderer::new(device, queue, 720, 620, st.world.spec());
+                    if let Some(cam) = st.pending_camera.take() {
+                        renderer.camera.apply_bookmark(&cam);
+                    }
                     let view = renderer.color_view();
                     st.renderer = Some(renderer);
                     view
@@ -2265,9 +3646,11 @@ fn main() {
                 if let Ok(id) = ctx.register_foreign_texture(view) {
                     id_sig.set(Some(id));
                     let st_render = Rc::clone(&st_slot);
+                    let ui_poll = ui_setup.clone();
                     #[cfg(target_arch = "wasm32")]
                     let ui_tour = ui_setup.clone();
                     ctx.on_pre_render(move |_device, _queue| {
+                        poll_worker_results(&st_render, &ui_poll);
                         #[cfg(target_arch = "wasm32")]
                         if let Some((tour_preset, tour_mat, tour_tab)) = take_web_pending_tour() {
                             let preset_idx = {
@@ -2405,15 +3788,61 @@ fn build_workbench_shell(
         .fill_height()
         .toasts(&ui.toasts);
 
-    let modal = build_preferences_modal(
-        &ui.prefs,
-        Rc::new(clone!([state, ui], move || {
-            cancel_preferences_dialog(&state, &ui);
+    let (export_title, export_rods) = {
+        let st = state.borrow();
+        (st.circuit_title(), st.world.spec().rods.len())
+    };
+    let export_cb = Rc::new(ExportDialogCallbacks {
+        on_export_review_package: Rc::new(clone!([state, ui], move || {
+            export_review_package_action(&state, &ui);
         })),
-        Rc::new(clone!([state, ui], move || {
-            save_preferences_dialog(&state, &ui);
+        on_save_project: Rc::new(clone!([state, ui], move || {
+            save_project_action(&state, &ui, false);
+        })),
+        on_export_circuit_json: Rc::new(clone!([state, ui], move || {
+            export_circuit_json_dialog(&state, &ui);
+        })),
+        on_export_single_stl: Rc::new(clone!([state, ui], move || {
+            export_stl_dialog(&state, &ui, false);
+        })),
+        on_export_split_plates: Rc::new(clone!([state, ui], move || {
+            export_stl_dialog(&state, &ui, true);
+        })),
+        on_export_gdsii: Rc::new(clone!([state, ui], move || {
+            export_gdsii_dialog(&state, &ui);
+        })),
+        on_export_svg_masks: Rc::new(clone!([state, ui], move || {
+            export_svg_mask_dialog(&state, &ui);
+        })),
+    });
+
+    let modal = build_command_palette_modal(
+        &ui.cmd_palette,
+        Rc::new(clone!([state, ui], move |cmd| {
+            execute_palette_command(&state, &ui, cmd);
         })),
     )
+    .or_else(|| {
+        build_new_circuit_modal(
+            &ui.new_circuit_open,
+            &ui.new_circuit_scroll,
+            Rc::new(clone!([state, ui], move |choice| {
+                apply_wizard_choice(&state, &ui, choice);
+            })),
+        )
+    })
+    .or_else(|| build_export_modal(&ui.export_dialog, export_title, export_rods, export_cb))
+    .or_else(|| {
+        build_preferences_modal(
+            &ui.prefs,
+            Rc::new(clone!([state, ui], move || {
+                cancel_preferences_dialog(&state, &ui);
+            })),
+            Rc::new(clone!([state, ui], move || {
+                save_preferences_dialog(&state, &ui);
+            })),
+        )
+    })
     .or_else(|| build_shortcuts_modal(&ui.shortcuts_open, &ui.shortcuts_scroll));
 
     if let Some(modal) = modal {
@@ -2450,11 +3879,44 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .trigger(trigger_btn)
                 .content(clone!([state, ui], move || {
                     let entries = vec![
+                        menu_item("New Circuit or Program…")
+                            .shortcut(Shortcut::new(Modifier::Primary, Key::N))
+                            .action(clone!([ui], move || {
+                                ui.close_all_modals();
+                                ui.new_circuit_open.set(true);
+                            }))
+                            .into(),
+                        menu_separator(),
+                        menu_item("Open Project (.steric)…")
+                            .shortcut(Shortcut::with_modifiers(
+                                [Modifier::Primary, Modifier::Shift],
+                                Key::O,
+                            ))
+                            .action(clone!([state, ui], move || {
+                                open_project_dialog(&state, &ui);
+                            }))
+                            .into(),
+                        menu_item("Save Project")
+                            .shortcut(Shortcut::new(Modifier::Primary, Key::S))
+                            .action(clone!([state, ui], move || {
+                                save_project_action(&state, &ui, false);
+                            }))
+                            .into(),
+                        menu_item("Save Project As…")
+                            .shortcut(Shortcut::with_modifiers(
+                                [Modifier::Primary, Modifier::Shift],
+                                Key::S,
+                            ))
+                            .action(clone!([state, ui], move || {
+                                save_project_action(&state, &ui, true);
+                            }))
+                            .into(),
+                        menu_separator(),
                         menu_item("New / Compile Verilog…")
                             .shortcut(Shortcut::key_only(Key::V))
                             .action(clone!([ui], move || ui.open_verilog_editor()))
                             .into(),
-                        menu_item("Pendulum Assembly…")
+                        menu_item("Pendulum / Janus Program…")
                             .shortcut(Shortcut::key_only(Key::P))
                             .action(clone!([ui], move || ui.open_pendulum_editor()))
                             .into(),
@@ -2469,24 +3931,20 @@ fn build_file_menu_button(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                             }))
                             .into(),
                         menu_separator(),
-                        menu_item("Export Printable STL…")
-                            .action(clone!([state, ui], move || {
-                                export_stl_dialog(&state, &ui, false);
+                        menu_item("Export & Tapeout…")
+                            .shortcut(Shortcut::new(Modifier::Primary, Key::E))
+                            .action(clone!([ui], move || {
+                                ui.close_all_modals();
+                                ui.export_dialog.open.set(true);
                             }))
                             .into(),
-                        menu_item("Export Flat-Bed Split-Plate STL…")
+                        menu_item("Export Engineering Review Package…")
+                            .shortcut(Shortcut::with_modifiers(
+                                [Modifier::Primary, Modifier::Shift],
+                                Key::P,
+                            ))
                             .action(clone!([state, ui], move || {
-                                export_stl_dialog(&state, &ui, true);
-                            }))
-                            .into(),
-                        menu_item("Export PDK-2 GDSII Mask…")
-                            .action(clone!([state, ui], move || {
-                                export_gdsii_dialog(&state, &ui);
-                            }))
-                            .into(),
-                        menu_item("Export PDK-2 SVG Mask…")
-                            .action(clone!([state, ui], move || {
-                                export_svg_mask_dialog(&state, &ui);
+                                export_review_package_action(&state, &ui);
                             }))
                             .into(),
                         menu_separator(),
@@ -2585,34 +4043,59 @@ fn build_top_toolbar(
     .gap(Space::Xs)
     .build();
 
+    let mode_switcher = component(
+        "toolbar-mode-switcher",
+        clone!([state, ui], move || {
+            let _m = ui.workbench_mode.get();
+            with_control_size(ControlSize::Small, || {
+                segmented_control(
+                    &["Simulate", "Author", "Analyze", "Fab"],
+                    &ui.workbench_mode,
+                )
+                .size(ControlSize::Small)
+                .on_change(clone!([state, ui], move |idx| {
+                    switch_workbench_mode(&state, &ui, idx);
+                }))
+                .build()
+            })
+        }),
+    );
+
+    let cmd_tip = format!(
+        "Command Palette ({})",
+        Shortcut::new(Modifier::Primary, Key::K).display()
+    );
+    let new_tip = format!(
+        "New Circuit or Program Wizard ({})",
+        Shortcut::new(Modifier::Primary, Key::N).display()
+    );
+    let _is_verilog_open = is_verilog_open;
+
     let items = vec![
         ToolbarItem::custom(brand_mark),
         ToolbarItem::Separator,
         ToolbarItem::custom(build_file_menu_button(state, ui)),
+        ToolbarItem::icon(
+            icons::PLUS,
+            "New Circuit",
+            clone!([ui], move || {
+                ui.close_all_modals();
+                ui.new_circuit_open.set(true);
+            }),
+        )
+        .with_tooltip(new_tip)
+        .priority(ToolbarPriority::High),
         ToolbarItem::select("Circuit", circuit_names, &ui.circuit_select)
             .on_change(clone!([state, ui], move |idx| {
                 let target = WorkbenchCircuit::ALL
                     .get(idx)
                     .copied()
                     .unwrap_or(WorkbenchCircuit::ShiftRegister4Bit);
-                {
-                    let mut st = state.borrow_mut();
-                    let reset_cam = st.preset != target || st.custom_circuit_spec.is_some();
-                    st.pendulum = None;
-                    st.custom_circuit_label = None;
-                    st.custom_circuit_spec = None;
-                    st.preset = target;
-                    st.reload_circuit(reset_cam, false);
-                }
-                ui.alu_op_sig.set(0);
-                ui.rev_dir_sig.set(0);
-                ui.tier_cutaway.set(0);
-                ui.slice_z.set(1.0);
-                ui.scrub_frac.set(1.0);
-                ui.rod_filter.set("");
-                ui.bump_circuit();
+                load_preset_circuit(&state, &ui, target, None);
             }))
             .priority(ToolbarPriority::High),
+        ToolbarItem::Separator,
+        ToolbarItem::custom(mode_switcher),
         ToolbarItem::Separator,
         ToolbarItem::custom(play_btn_comp),
         ToolbarItem::icon(
@@ -2673,6 +4156,16 @@ fn build_top_toolbar(
             .priority(ToolbarPriority::Low),
         ToolbarItem::Spacer,
         ToolbarItem::icon(
+            icons::SEARCH,
+            "Command Palette",
+            clone!([ui], move || {
+                ui.close_all_modals();
+                ui.cmd_palette.open_fresh();
+            }),
+        )
+        .with_tooltip(cmd_tip)
+        .priority(ToolbarPriority::High),
+        ToolbarItem::icon(
             icons::CODE,
             "Verilog RTL",
             clone!([ui], move || {
@@ -2685,7 +4178,7 @@ fn build_top_toolbar(
         )
         .toggled(is_verilog_open)
         .with_tooltip(verilog_tip)
-        .priority(ToolbarPriority::High),
+        .priority(ToolbarPriority::Low),
         ToolbarItem::icon(
             icons::DRAWER,
             "Analysis Drawer",
@@ -2707,7 +4200,7 @@ fn build_top_toolbar(
             "Preferences ({})",
             Shortcut::new(Modifier::Primary, Key::Comma).display()
         ))
-        .priority(ToolbarPriority::High),
+        .priority(ToolbarPriority::Normal),
         ToolbarItem::icon(
             if is_dark { icons::SUN } else { icons::MOON },
             theme_tip,
@@ -3137,12 +4630,55 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             clone!([state, ui], move || build_rod_list(&state, &ui)),
         ));
 
+    let mech_composer_section = disclosure_group(
+        "Couple Hardware Mechanism",
+        &ui.mech_composer_open,
+        clone!([state, ui], move || {
+            View::new()
+                .with_style(|s| s.column())
+                .fill_width()
+                .child(component(
+                    "left-mech-composer",
+                    clone!([state, ui], move || {
+                        let _rev = ui.circuit_rev.get();
+                        let (candidates, attached) = {
+                            let st = state.borrow();
+                            let spec = st.world.spec();
+                            let cands = candidate_drive_rods(spec);
+                            let att: Vec<(String, String)> = spec
+                                .mechanisms
+                                .iter()
+                                .map(|m| (m.id().to_owned(), m.label().to_owned()))
+                                .collect();
+                            (cands, att)
+                        };
+                        build_mechanism_composer_card(
+                            &candidates,
+                            &ui.mech_rod_select,
+                            &ui.mech_kind_sig,
+                            &attached,
+                            Rc::new(clone!([state, ui], move || {
+                                attach_mechanism_action(&state, &ui);
+                            })),
+                            Rc::new(clone!([state, ui], move |id| {
+                                detach_mechanism_action(&state, &ui, &id);
+                            })),
+                        )
+                    }),
+                ))
+        }),
+    )
+    .key("disc-mech-composer")
+    .build()
+    .with_style(|s| s.flex_shrink(0.0));
+
     let sidebar_content = vstack([
         header,
         circuit_controls,
         divider().build(),
         phase_section,
         cutaway_section,
+        mech_composer_section,
         divider().build(),
         filter_box,
         rod_list_comp,
@@ -4611,10 +6147,15 @@ fn build_3d_viewport(
                     ViewportEvent::PointerDown(e) => {
                         let mut st = state.borrow_mut();
                         st.pointer_down = true;
-                        st.pan_mode = e.modifiers.shift || (e.buttons_down & 2) != 0;
+                        st.right_button_down = (e.buttons_down & 2) != 0;
+                        st.pan_mode = e.modifiers.shift || st.right_button_down;
                         st.press_pos = [e.local_x, e.local_y];
                         st.last_pos = [e.local_x, e.local_y];
                         st.drag_distance = 0.0;
+                        if !st.right_button_down && st.context_menu.take().is_some() {
+                            drop(st);
+                            ui.bump_hud();
+                        }
                         EventResult::ConsumeAndCapture
                     }
                     ViewportEvent::PointerMove(e) => {
@@ -4638,7 +6179,9 @@ fn build_3d_viewport(
                     ViewportEvent::PointerUp(e) => {
                         let mut st = state.borrow_mut();
                         let was_click = st.pointer_down && st.drag_distance < 5.0;
+                        let was_right = st.right_button_down;
                         st.pointer_down = false;
+                        st.right_button_down = false;
                         if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
@@ -4656,7 +6199,41 @@ fn build_3d_viewport(
                             } else {
                                 None
                             };
-                            st.settings.selected_rod = picked;
+                            if was_right {
+                                let rod_meta = picked.and_then(|rod_idx| {
+                                    st.world
+                                        .spec()
+                                        .rods
+                                        .get(rod_idx)
+                                        .map(|r| (rod_idx, r.name.clone(), r.role, r.phase))
+                                });
+                                if let Some((rod_idx, rod_name, rod_role, rod_phase)) = rod_meta {
+                                    let neighbor_count = st.rod_interlock_neighbors(rod_idx).len();
+                                    let is_pinned = st.pinned_rods.contains(&rod_idx);
+                                    let has_isolation = st.has_active_isolation();
+                                    st.settings.selected_rod = Some(rod_idx);
+                                    st.playbook.inspected_3d = true;
+                                    st.context_menu = Some(RodContextMenu {
+                                        x: e.local_x,
+                                        y: e.local_y,
+                                        rod_idx,
+                                        rod_name,
+                                        rod_role,
+                                        rod_phase,
+                                        neighbor_count,
+                                        is_pinned,
+                                        has_isolation,
+                                    });
+                                } else {
+                                    st.context_menu = None;
+                                }
+                            } else {
+                                st.context_menu = None;
+                                st.settings.selected_rod = picked;
+                                if picked.is_some() {
+                                    st.playbook.inspected_3d = true;
+                                }
+                            }
                             drop(st);
                             ui.bump_hud();
                         }
@@ -4722,25 +6299,180 @@ fn build_center_pane(
             clone!([state, ui], move || build_viewport_hud(&state, &ui)),
         ));
 
-    // Pointer-only reach for camera reset (`UX_PATTERNS.md §11`).
-    let reset_cam_btn = icon_button(icons::FIT_VIEW, "Reset camera to circuit bounds")
-        .control_size(ControlSize::Small)
-        .tooltip(format!(
-            "Reset camera to circuit bounds ({})",
-            Shortcut::key_only(Key::R).display()
-        ))
-        .on_click(clone!([state, ui], move || reset_camera_action(
-            &state, &ui
-        )))
+    // Top-right quick CAD camera view strip + fit button (`Iso | Top | Front | Side | Fit`).
+    let cam_strip = with_control_size(ControlSize::Small, || {
+        let make_cam = |preset: CameraPreset, short: &'static str| {
+            button(short)
+                .variant(ButtonVariant::Ghost)
+                .build()
+                .on_click(clone!([state], move || {
+                    state.borrow_mut().apply_camera_preset(preset);
+                }))
+        };
+        hstack([
+            make_cam(CameraPreset::Iso, "Iso"),
+            make_cam(CameraPreset::Top, "Top"),
+            make_cam(CameraPreset::Front, "Front"),
+            make_cam(CameraPreset::Side, "Side"),
+            icon_button(icons::FIT_VIEW, "Reset camera to circuit bounds")
+                .control_size(ControlSize::Small)
+                .tooltip(format!(
+                    "Reset camera to circuit bounds ({})",
+                    Shortcut::key_only(Key::R).display()
+                ))
+                .on_click(clone!([state, ui], move || reset_camera_action(
+                    &state, &ui
+                )))
+                .build(),
+        ])
+        .align(AlignItems::Center)
+        .gap(Space::Px(2.0))
         .build()
-        .with_style(|s| {
+        .with_style(move |s| {
             s.position(Position::Absolute)
                 .top(12.0)
                 .right(12.0)
+                .padding_inline(Space::Xs)
+                .padding_block(Space::Px(2.0))
                 .background(tc.surface_elevated.with_alpha(0.88))
                 .border(1.0, tc.border)
                 .corner_radius(Radius::Md)
-        });
+        })
+    });
+
+    // Floating interactive overlays: Isolation Banner, Color Lens Legend, Guided Playbook, and
+    // cursor-anchored 3D Right-Click Rod Context Menu.
+    let dynamic_overlays = component(
+        "viewport-dynamic-overlays",
+        clone!([state, ui], move || {
+            let _tick = ui.hud_tick.get();
+            let _dark = ui.dark_mode.get();
+            let playbook_open = ui.playbook_open.get();
+            let (color_mode, material, iso_summary, ctx_menu, playbook_prog) = {
+                let st = state.borrow();
+                (
+                    st.settings.color_mode,
+                    st.material,
+                    st.isolation_summary.clone(),
+                    st.context_menu.clone(),
+                    st.playbook,
+                )
+            };
+
+            let mut layers: Vec<View> = Vec::with_capacity(4);
+            layers.push(build_color_legend_hud(
+                color_mode,
+                material,
+                Rc::new(clone!([state, ui], move |mode| {
+                    ui.color_select.set(Some(mode as usize));
+                    state.borrow_mut().settings.color_mode = mode;
+                    ui.bump_hud();
+                })),
+            ));
+
+            if let Some(summary) = iso_summary {
+                layers.push(build_isolation_banner(
+                    &summary,
+                    Rc::new(clone!([state, ui], move || {
+                        if state.borrow_mut().clear_isolation() {
+                            ui.toasts.info("Showing all rods");
+                            ui.bump_hud();
+                        }
+                    })),
+                ));
+            }
+
+            if playbook_open {
+                layers.push(build_playbook_card(
+                    playbook_prog,
+                    PlaybookCallbacks {
+                        on_close: Rc::new(clone!([ui], move || {
+                            ui.playbook_open.set(false);
+                        })),
+                        on_step_drive: Rc::new(clone!([state, ui], move || {
+                            step_simulation_5deg(&state, &ui);
+                        })),
+                        on_step_isolate: Rc::new(clone!([state, ui], move || {
+                            let sel = state.borrow().settings.selected_rod.unwrap_or(0);
+                            state.borrow_mut().isolate_rod_and_neighbors(sel);
+                            ui.bump_hud();
+                        })),
+                        on_step_author: Rc::new(clone!([state, ui], move || {
+                            switch_workbench_mode(&state, &ui, 1);
+                        })),
+                        on_step_analyze: Rc::new(clone!([state, ui], move || {
+                            switch_workbench_mode(&state, &ui, 2);
+                            ui.drawer_tab.set(1);
+                            submit_adiabatic_sweep(&state, &ui);
+                        })),
+                        on_step_fab: Rc::new(clone!([state, ui], move || {
+                            switch_workbench_mode(&state, &ui, 3);
+                        })),
+                    },
+                ));
+            }
+
+            if let Some(ctx) = ctx_menu {
+                layers.push(build_rod_context_menu(
+                    &ctx,
+                    RodContextCallbacks {
+                        on_dismiss: Rc::new(clone!([state, ui], move || {
+                            state.borrow_mut().context_menu = None;
+                            ui.bump_hud();
+                        })),
+                        on_focus: Rc::new(clone!([state, ui], move |idx| {
+                            state.borrow_mut().focus_rod_in_3d(idx);
+                            ui.bump_hud();
+                        })),
+                        on_isolate_neighbors: Rc::new(clone!([state, ui], move |idx| {
+                            state.borrow_mut().isolate_rod_and_neighbors(idx);
+                            ui.bump_hud();
+                        })),
+                        on_isolate_phase: Rc::new(clone!([state, ui], move |ph| {
+                            state.borrow_mut().isolate_clock_phase(ph);
+                            ui.bump_hud();
+                        })),
+                        on_show_all: Rc::new(clone!([state, ui], move || {
+                            state.borrow_mut().clear_isolation();
+                            ui.toasts.info("Showing all rods");
+                            ui.bump_hud();
+                        })),
+                        on_toggle_input: Rc::new(clone!([state, ui], move |rod_name| {
+                            {
+                                let mut st = state.borrow_mut();
+                                let st_ref = &mut *st;
+                                st_ref.pins.toggle_input_live(&mut st_ref.world, &rod_name);
+                                st_ref.playbook.drove_logic = true;
+                            }
+                            ui.bump_hud();
+                        })),
+                        on_toggle_pin: Rc::new(clone!([state, ui], move |idx| {
+                            let pinned = state.borrow_mut().toggle_pin_rod(idx);
+                            ui.toasts.info(if pinned {
+                                "Pinned rod to Signal Analyzer"
+                            } else {
+                                "Unpinned rod from Signal Analyzer"
+                            });
+                            ui.bump_hud();
+                        })),
+                        on_open_timeline: Rc::new(clone!([state, ui], move |idx| {
+                            state.borrow_mut().settings.selected_rod = Some(idx);
+                            ui.open_drawer_tab(0);
+                            ui.bump_hud();
+                        })),
+                    },
+                ));
+            }
+
+            View::new()
+                .with_style(|s| {
+                    s.position(Position::Absolute)
+                        .inset(0.0, 0.0, 0.0, 0.0)
+                        .pointer_events_none()
+                })
+                .children(layers)
+        }),
+    );
 
     View::new()
         .with_style(|s| s.position(Position::Relative))
@@ -4748,7 +6480,8 @@ fn build_center_pane(
         .fill_height()
         .child(viewport_view)
         .child(hud_overlay)
-        .child(reset_cam_btn)
+        .child(cam_strip)
+        .child(dynamic_overlays)
 }
 
 fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -5050,6 +6783,64 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
 
     let mut items: Vec<View> = vec![label("Inspector").subheading().build()];
 
+    let (
+        neighbor_chips,
+        is_sel_pinned,
+        bookmarks_snap,
+        drc_issues_snap,
+        spec_for_drc,
+        cal_name,
+        cal_wall,
+        cal_prov,
+    ) = {
+        let st = state.borrow();
+        let neighbors: Vec<(usize, String)> = st
+            .settings
+            .selected_rod
+            .map(|sel| {
+                st.rod_interlock_neighbors(sel)
+                    .into_iter()
+                    .take(6)
+                    .filter_map(|ni| st.world.spec().rods.get(ni).map(|r| (ni, r.name.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let pinned = st
+            .settings
+            .selected_rod
+            .is_some_and(|sel| st.pinned_rods.contains(&sel));
+        let wall_str = match st.world.spec().steric_wall_law {
+            StericWallLaw::Linear => "Linear Hookean".to_owned(),
+            StericWallLaw::AnharmonicCubic {
+                cubic_ratio_per_stroke2,
+            } => format!("Anharmonic Cubic (β={cubic_ratio_per_stroke2:.1})"),
+        };
+        let (cn, cw, cp) = if let Some(mat) = &st.active_calibrated_material {
+            let (k1, _) = mat.effective_wall();
+            (
+                mat.name.clone(),
+                format!("{wall_str} · {k1:.1} N/m"),
+                mat.source.clone(),
+            )
+        } else {
+            (
+                st.material.label().to_owned(),
+                format!("{wall_str} · {:.1} N/m", st.material.steric_stiffness_npm()),
+                st.material.calibration_provenance().to_owned(),
+            )
+        };
+        (
+            neighbors,
+            pinned,
+            st.camera_bookmarks.clone(),
+            st.drc_issues.clone(),
+            st.world.spec().clone(),
+            cn,
+            cw,
+            cp,
+        )
+    };
+
     if let Some((
         idx,
         name,
@@ -5081,7 +6872,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             accessible_ink(tc.error, tc.surface, 4.5)
         };
 
-        items.push(
+        let mut rod_rows: Vec<View> = vec![
             hstack([
                 label(format!("#{idx} {name}"))
                     .body()
@@ -5096,8 +6887,6 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .align(AlignItems::Center)
             .gap(Space::Xs)
             .build(),
-        );
-        items.push(
             label(format!(
                 "{} · {segs} axial {seg_noun}",
                 format_rod_role(role)
@@ -5105,16 +6894,38 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .caption()
             .secondary()
             .build(),
-        );
-        items.push(divider().build());
-
-        items.push(metric_row_with_detail(
-            "Stroke",
-            &format!("{:.4}", snap.q),
-            Some(&q_si),
-            tc.text,
-        ));
-        items.push(
+            with_control_size(ControlSize::Small, || {
+                hstack([
+                    button("Focus")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::CROSSHAIR)
+                        .build()
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().focus_rod_in_3d(idx);
+                            ui.bump_hud();
+                        })),
+                    button("Isolate")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::EYE)
+                        .build()
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().isolate_rod_and_neighbors(idx);
+                            ui.bump_hud();
+                        })),
+                    button(if is_sel_pinned { "Unpin" } else { "Pin" })
+                        .variant(ButtonVariant::Ghost)
+                        .icon(icons::PIN)
+                        .build()
+                        .on_click(clone!([state, ui], move || {
+                            state.borrow_mut().toggle_pin_rod(idx);
+                            ui.bump_hud();
+                        })),
+                ])
+                .gap(Space::Xs)
+                .build()
+                .fill_width()
+            }),
+            metric_row_with_detail("Stroke", &format!("{:.4}", snap.q), Some(&q_si), tc.text),
             Tooltip::new("Normalized rod velocity in stroke units per reference period T₀")
                 .trigger(metric_row(
                     "Velocity",
@@ -5122,16 +6933,43 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     tc.text,
                 ))
                 .build(),
-        );
-        items.push(metric_row("Steric force", &f_si, force_ink));
-        items.push(metric_row(
-            "Axial strain",
-            &format!("{:.4} stroke", snap.axial_strain),
-            tc.text_secondary,
-        ));
+            metric_row("Steric force", &f_si, force_ink),
+            metric_row(
+                "Axial strain",
+                &format!("{:.4} stroke", snap.axial_strain),
+                tc.text_secondary,
+            ),
+        ];
 
-        items.push(divider().build());
-        items.push(label("Displacement Trace").caption().secondary().build());
+        if !neighbor_chips.is_empty() {
+            rod_rows.push(
+                label(format!("Interlocked Neighbors ({})", neighbor_chips.len()))
+                    .caption()
+                    .secondary()
+                    .build(),
+            );
+            let mut n_rows = Vec::new();
+            for chunk in neighbor_chips.chunks(2) {
+                let mut pair = Vec::with_capacity(chunk.len());
+                for (n_idx, n_name) in chunk {
+                    let target_idx = *n_idx;
+                    pair.push(with_control_size(ControlSize::Small, || {
+                        button(n_name)
+                            .variant(ButtonVariant::Ghost)
+                            .build()
+                            .on_click(clone!([state, ui], move || {
+                                state.borrow_mut().focus_rod_in_3d(target_idx);
+                                ui.bump_hud();
+                            }))
+                            .with_style(|s| s.flex_grow(1.0).min_width(0.0))
+                    }));
+                }
+                n_rows.push(hstack(pair).gap(Space::Px(4.0)).build().fill_width());
+            }
+            rod_rows.push(vstack(n_rows).gap(Space::Px(3.0)).build().fill_width());
+        }
+
+        rod_rows.push(label("Displacement Trace").caption().secondary().build());
         let spark_view = if sparkline_samples.is_empty() {
             hstack([label("Waiting for trace samples…")
                 .caption()
@@ -5165,7 +7003,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .build()
                 .fill_width()
         };
-        items.push(
+        rod_rows.push(
             spark_view
                 .with_style(|s| {
                     s.height(52.0)
@@ -5178,24 +7016,29 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .fill_width(),
         );
 
-        items.push(divider().build());
+        let rod_cell = RefCell::new(Some(vstack(rod_rows).gap(Space::Xs).build().fill_width()));
         items.push(
-            label("First-Law Energy Audit")
-                .caption()
-                .secondary()
-                .build(),
+            disclosure_group("Selected Rod & Interlocks", &ui.insp_rod_open, move || {
+                rod_cell.borrow_mut().take().unwrap_or_default()
+            })
+            .key("insp-acc-rod")
+            .build()
+            .fill_width(),
         );
-        items.push(metric_row("Kinetic energy", &k_si, tc.text));
-        items.push(metric_row("Steric energy", &u_steric_si, tc.text));
-        items.push(metric_row("Clock spring", &u_clk_si, tc.text));
-        items.push(metric_row("Detent energy", &u_det_si, tc.text));
-        items.push(metric_row("Clock work", &w_clk_si, tc.text));
-        items.push(metric_row_with_detail(
-            "Dissipated heat",
-            &diss_primary,
-            diss_secondary.as_deref(),
-            tc.text,
-        ));
+
+        let mut energy_rows = vec![
+            metric_row("Kinetic energy", &k_si, tc.text),
+            metric_row("Steric energy", &u_steric_si, tc.text),
+            metric_row("Clock spring", &u_clk_si, tc.text),
+            metric_row("Detent energy", &u_det_si, tc.text),
+            metric_row("Clock work", &w_clk_si, tc.text),
+            metric_row_with_detail(
+                "Dissipated heat",
+                &diss_primary,
+                diss_secondary.as_deref(),
+                tc.text,
+            ),
+        ];
         if let Some(ratio) = landauer_ratio {
             let is_equilibrating = ratio < 0.0;
             let is_sub = !is_equilibrating && ratio < 1.0;
@@ -5206,7 +7049,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             } else {
                 tc.text
             };
-            items.push(
+            energy_rows.push(
                 hstack([
                     Tooltip::new(
                         "Dissipation per gate operation relative to Landauer's limit (kT ln 2 ≈ 0.693 kT)",
@@ -5244,59 +7087,42 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             } else {
                 tc.text
             };
-            items.push(metric_row_with_detail(
+            energy_rows.push(metric_row_with_detail(
                 "Flywheel recycled",
                 &format!("{recycled_pct:.1}%"),
                 Some(&format!("±{ripple_pct:.3}% ω ripple")),
                 fw_ink,
             ));
         }
-        items.push(
+        energy_rows.push(
             Tooltip::new(
                 "Relative first-law energy balance residual (closer to 0 is tighter conservation)",
             )
             .trigger(metric_row("Energy residual", &residual_str, residual_ink))
             .build(),
         );
+        let energy_cell = RefCell::new(Some(
+            vstack(energy_rows).gap(Space::Xs).build().fill_width(),
+        ));
+        items.push(
+            disclosure_group(
+                "First-Law & Landauer Audit",
+                &ui.insp_energy_open,
+                move || energy_cell.borrow_mut().take().unwrap_or_default(),
+            )
+            .key("insp-acc-energy")
+            .build()
+            .fill_width(),
+        );
     } else {
         items.push(
-            label("Click any rod in the 3D viewport or rod list to inspect live kinematics.")
+            label("Click any rod in the 3D viewport or right-click to isolate steric interlocks.")
                 .caption()
                 .secondary()
                 .build(),
         );
     }
 
-    items.push(divider().build());
-    let (cal_name, cal_wall, cal_prov) = {
-        let st = state.borrow();
-        let wall_str = match st.world.spec().steric_wall_law {
-            StericWallLaw::Linear => "Linear Hookean".to_owned(),
-            StericWallLaw::AnharmonicCubic {
-                cubic_ratio_per_stroke2,
-            } => format!("Anharmonic Cubic (β={cubic_ratio_per_stroke2:.1})"),
-        };
-        if let Some(mat) = &st.active_calibrated_material {
-            let (k1, _) = mat.effective_wall();
-            (
-                mat.name.clone(),
-                format!("{wall_str} · {k1:.1} N/m"),
-                mat.source.clone(),
-            )
-        } else {
-            (
-                st.material.label().to_owned(),
-                format!("{wall_str} · {:.1} N/m", st.material.steric_stiffness_npm()),
-                st.material.calibration_provenance().to_owned(),
-            )
-        }
-    };
-    items.push(
-        label("Calibration & Contact Wall")
-            .caption()
-            .secondary()
-            .build(),
-    );
     let cal_options = [
         "Preset Default",
         "AIREBO Anharmonic (Diamond)",
@@ -5304,7 +7130,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         "SOI Silicon MEMS (2 µm)",
         "FDM PLA Incline (0.25 mm)",
     ];
-    items.push(
+    let cal_body = vstack([
         select(&cal_options, &ui.calibration_select, &ui.calibration_open)
             .placeholder("Custom JSON Material")
             .on_change(clone!([state, ui], move |idx, _| {
@@ -5312,14 +7138,10 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             }))
             .build()
             .fill_width(),
-    );
-    items.push(
         Tooltip::new(&cal_prov)
             .trigger(metric_row("Active profile", &cal_name, tc.text))
             .build(),
-    );
-    items.push(metric_row("Contact law", &cal_wall, tc.text_secondary));
-    items.push(
+        metric_row("Contact law", &cal_wall, tc.text_secondary),
         button("Load Material JSON…")
             .variant(ButtonVariant::Secondary)
             .size(ControlSize::Small)
@@ -5328,6 +7150,110 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 open_material_dialog(&state, &ui);
             }))
             .fill_width(),
+    ])
+    .gap(Space::Xs)
+    .build()
+    .fill_width();
+
+    let cal_cell = RefCell::new(Some(cal_body));
+    items.push(
+        disclosure_group("Calibration & Contact Wall", &ui.insp_cal_open, move || {
+            cal_cell.borrow_mut().take().unwrap_or_default()
+        })
+        .key("insp-acc-cal")
+        .build()
+        .fill_width(),
+    );
+
+    let mut cam_rows: Vec<View> = vec![
+        with_control_size(ControlSize::Small, || {
+            hstack([
+                button("Iso")
+                    .variant(ButtonVariant::Secondary)
+                    .build()
+                    .on_click(clone!([state], move || {
+                        state.borrow_mut().apply_camera_preset(CameraPreset::Iso);
+                    })),
+                button("Top")
+                    .variant(ButtonVariant::Secondary)
+                    .build()
+                    .on_click(clone!([state], move || {
+                        state.borrow_mut().apply_camera_preset(CameraPreset::Top);
+                    })),
+                button("Front")
+                    .variant(ButtonVariant::Secondary)
+                    .build()
+                    .on_click(clone!([state], move || {
+                        state.borrow_mut().apply_camera_preset(CameraPreset::Front);
+                    })),
+                button("Flywheel")
+                    .variant(ButtonVariant::Ghost)
+                    .build()
+                    .on_click(clone!([state], move || {
+                        if let Some(r) = state.borrow_mut().renderer.as_mut() {
+                            r.frame_flywheel();
+                        }
+                    })),
+            ])
+            .gap(Space::Px(4.0))
+            .build()
+            .fill_width()
+        }),
+        with_control_size(ControlSize::Small, || {
+            button("Save Current View")
+                .variant(ButtonVariant::Secondary)
+                .icon(icons::CAMERA)
+                .build()
+                .on_click(clone!([state, ui], move || {
+                    let name = state.borrow_mut().save_camera_bookmark();
+                    ui.toasts.success(format!("Saved camera bookmark {name}"));
+                    ui.bump_hud();
+                }))
+                .fill_width()
+        }),
+    ];
+    for (bm_idx, bm) in bookmarks_snap.iter().enumerate() {
+        let bm_jump = bm.clone();
+        cam_rows.push(with_control_size(ControlSize::Small, || {
+            hstack([
+                button(&bm.name)
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::CAMERA)
+                    .build()
+                    .on_click(clone!([state, bm_jump], move || {
+                        if let Some(r) = state.borrow_mut().renderer.as_mut() {
+                            r.camera.apply_bookmark(&bm_jump);
+                        }
+                    }))
+                    .with_style(|s| s.flex_grow(1.0)),
+                icon_button(icons::TRASH, "Delete camera view")
+                    .control_size(ControlSize::Small)
+                    .on_click(clone!([state, ui], move || {
+                        let mut st = state.borrow_mut();
+                        if bm_idx < st.camera_bookmarks.len() {
+                            st.camera_bookmarks.remove(bm_idx);
+                        }
+                        drop(st);
+                        ui.bump_hud();
+                    }))
+                    .build(),
+            ])
+            .align(AlignItems::Center)
+            .gap(Space::Xs)
+            .build()
+            .fill_width()
+        }));
+    }
+    let cam_body = vstack(cam_rows).gap(Space::Xs).build().fill_width();
+    let cam_heading = format!("Camera Views ({})", bookmarks_snap.len());
+    let cam_cell = RefCell::new(Some(cam_body));
+    items.push(
+        disclosure_group(&cam_heading, &ui.insp_cam_open, move || {
+            cam_cell.borrow_mut().take().unwrap_or_default()
+        })
+        .key("insp-acc-camera")
+        .build()
+        .fill_width(),
     );
 
     items.push(divider().build());
@@ -5338,29 +7264,40 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         tc.text_secondary,
     ));
 
-    let (drc_title, drc_variant) = if drc_errors == 0 && drc_warnings == 0 {
-        (
-            "Design rules: Clean (0 issues)".to_owned(),
-            AlertVariant::Success,
-        )
+    let drc_heading = if drc_errors == 0 && drc_warnings == 0 {
+        "Design Rules (Clean)".to_owned()
     } else {
-        let e_word = if drc_errors == 1 { "error" } else { "errors" };
-        let w_word = if drc_warnings == 1 {
-            "warning"
-        } else {
-            "warnings"
-        };
-        let variant = if drc_errors > 0 {
-            AlertVariant::Error
-        } else {
-            AlertVariant::Warning
-        };
-        (
-            format!("Design rules: {drc_errors} {e_word}, {drc_warnings} {w_word}"),
-            variant,
-        )
+        format!("Design Rules ({drc_errors}E / {drc_warnings}W)")
     };
-    items.push(alert(drc_title).variant(drc_variant).compact().build());
+    let drc_body = build_drc_findings_body(
+        &spec_for_drc,
+        &drc_issues_snap,
+        Rc::new(clone!([state, ui], move |rod_idx| {
+            state.borrow_mut().focus_rod_in_3d(rod_idx);
+            ui.bump_hud();
+        })),
+        Rc::new(clone!([state, ui], move |fix| match fix {
+            DrcQuickFix::SwitchToMems => {
+                execute_palette_command(&state, &ui, CommandId::ScaleSiliconMems);
+            }
+            DrcQuickFix::ApplyCalibratedMaterial => {
+                apply_builtin_calibration_profile(1, &state, &ui);
+            }
+            DrcQuickFix::RelaxClockPeriod => {
+                let next_p = state.borrow().world.clock().period_reduced * 2.0;
+                apply_clock_period_live(&state, &ui, next_p);
+            }
+        })),
+    );
+    let drc_cell = RefCell::new(Some(drc_body));
+    items.push(
+        disclosure_group(&drc_heading, &ui.insp_drc_open, move || {
+            drc_cell.borrow_mut().take().unwrap_or_default()
+        })
+        .key("insp-acc-drc")
+        .build()
+        .fill_width(),
+    );
 
     vstack(items)
         .gap(Space::Xs)
@@ -5413,6 +7350,45 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                             }
                         })),
                         on_compile,
+                        on_open_file: Rc::new(clone!([ui], move || {
+                            let ui_cb = ui.clone();
+                            platform_io::open_source_file(
+                                "Open Verilog RTL (.v)",
+                                &["v", "sv", "txt"],
+                                move |res| match res {
+                                    Ok((fname, src)) => {
+                                        ui_cb.verilog_editor.set_text(&src);
+                                        ui_cb.verilog_editor.set_diagnostics(Vec::new());
+                                        ui_cb.verilog_status.set(VerilogCompileStatus::Idle);
+                                        ui_cb.toasts.success(format!("Loaded {fname}"));
+                                    }
+                                    Err(err) => {
+                                        ui_cb
+                                            .toasts
+                                            .error(format!("Could not open Verilog: {err}"));
+                                    }
+                                },
+                            );
+                        })),
+                        on_save_file: Rc::new(clone!([ui], move || {
+                            let src = ui.verilog_editor.snapshot().to_string();
+                            match platform_io::save_text_file(
+                                "Save Verilog RTL",
+                                "design.v",
+                                "Verilog RTL",
+                                "v",
+                                "text/plain",
+                                &src,
+                            ) {
+                                Ok(Some(name)) => {
+                                    ui.toasts.success(format!("Saved {name}"));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    ui.toasts.error(format!("Save failed: {err}"));
+                                }
+                            }
+                        })),
                     })
                 }),
             ))
@@ -5502,6 +7478,58 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                         on_load_autonomous,
                         on_step_cycles,
                         on_reset_program,
+                        on_open_file: Rc::new(clone!([ui], move || {
+                            let ui_cb = ui.clone();
+                            platform_io::open_source_file(
+                                "Open Pendulum ASM or Janus Source",
+                                &["janus", "pasm", "asm", "txt"],
+                                move |res| match res {
+                                    Ok((fname, src)) => {
+                                        let is_janus =
+                                            fname.ends_with(".janus") || src.contains("procedure ");
+                                        if is_janus {
+                                            ui_cb.pendulum_lang_sig.set(1);
+                                            install_janus_highlighter(&ui_cb.pendulum_editor);
+                                        } else {
+                                            ui_cb.pendulum_lang_sig.set(0);
+                                            install_pendulum_highlighter(&ui_cb.pendulum_editor);
+                                        }
+                                        ui_cb.pendulum_editor.set_text(&src);
+                                        ui_cb.pendulum_editor.set_diagnostics(Vec::new());
+                                        ui_cb.pendulum_status.set(PendulumAsmStatus::Idle);
+                                        ui_cb.toasts.success(format!("Loaded {fname}"));
+                                    }
+                                    Err(err) => {
+                                        ui_cb.toasts.error(format!("Could not open source: {err}"));
+                                    }
+                                },
+                            );
+                        })),
+                        on_save_file: Rc::new(clone!([ui], move || {
+                            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
+                            let (fname, ext) = if is_janus {
+                                ("program.janus", "janus")
+                            } else {
+                                ("program.pasm", "pasm")
+                            };
+                            let src = ui.pendulum_editor.snapshot().to_string();
+                            match platform_io::save_text_file(
+                                "Save Reversible Source",
+                                fname,
+                                "Reversible Source",
+                                ext,
+                                "text/plain",
+                                &src,
+                            ) {
+                                Ok(Some(name)) => {
+                                    ui.toasts.success(format!("Saved {name}"));
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    ui.toasts.error(format!("Save failed: {err}"));
+                                }
+                            }
+                        })),
                     })
                 }),
             ))
@@ -5684,6 +7712,67 @@ fn build_drawer_analysis_body(
             }
         };
 
+        let mut pinned_channels = Vec::with_capacity(st.pinned_rods.len());
+        if trace_len > 0 && !st.pinned_rods.is_empty() {
+            let bar_count = trace_len.min(64);
+            for &r_idx in &st.pinned_rods {
+                let Some(rod) = st.world.spec().rods.get(r_idx) else {
+                    continue;
+                };
+                let mut samples = Vec::with_capacity(bar_count);
+                let mut ph_col = None;
+                for b in 0..bar_count {
+                    let idx = if bar_count <= 1 {
+                        0
+                    } else {
+                        (b * (trace_len - 1)) / (bar_count - 1)
+                    };
+                    if let Some(f) = trace.get(idx) {
+                        samples.push(f.rod_q.get(r_idx).copied().unwrap_or(0.0));
+                        let next_idx = if b + 1 < bar_count {
+                            ((b + 1) * (trace_len - 1)) / (bar_count - 1)
+                        } else {
+                            trace_len
+                        };
+                        if playhead_idx >= idx && playhead_idx < next_idx.max(idx + 1) {
+                            ph_col = Some(b);
+                        }
+                    }
+                }
+                pinned_channels.push(PinnedChannelTrace {
+                    rod_idx: r_idx,
+                    rod_name: rod.name.clone(),
+                    samples,
+                    playhead_col: ph_col,
+                });
+            }
+        }
+
+        let fab_plates = if tab == 6 {
+            let mm = ui
+                .export_dialog
+                .stl_mm_per_stroke
+                .get_untracked()
+                .clamp(2.0, 12.0);
+            compute_split_plate_bom(
+                st.world.spec(),
+                StlExportOptions {
+                    mm_per_stroke: mm,
+                    ..StlExportOptions::default()
+                },
+            )
+        } else {
+            Vec::new()
+        };
+        let fab = FabSummaryData {
+            build_plate_preview: st.settings.build_plate_preview,
+            explode_factor: st.settings.explode_factor,
+            material_label: st.material.label().to_owned(),
+            is_mems_scale: st.material == MaterialPreset::SiliconMemsUm,
+            plates: fab_plates,
+            rod_count: st.world.spec().rods.len(),
+        };
+
         DrawerData {
             trace_len,
             scrub_index: st.scrub_index,
@@ -5701,9 +7790,12 @@ fn build_drawer_analysis_body(
             selected_rod_name: sel_rod_name,
             material: st.material,
             ribbon,
+            pinned_channels,
             adiabatic_points: st.adiabatic_points.clone(),
             thermal_points: st.thermal_points.clone(),
             flywheel,
+            fab,
+            worker_busy: st.worker.busy_label().map(str::to_owned),
         }
     };
 
@@ -5768,35 +7860,20 @@ fn build_drawer_analysis_body(
                 ui.scrub_frac.set(1.0);
                 ui.bump_hud();
             })),
-            on_run_adiabatic: Box::new(clone!([state, ui], move || {
-                let (spec, base_p) = {
-                    let st = state.borrow();
-                    (st.world.spec().clone(), st.world.clock().period_reduced)
-                };
-                let periods = [
-                    (base_p * 0.25).max(16.0),
-                    (base_p * 0.5).max(24.0),
-                    base_p,
-                    base_p * 2.0,
-                    base_p * 4.0,
-                    base_p * 8.0,
-                ];
-                match run_adiabatic_sweep(&spec, &periods) {
-                    Ok(pts) => {
-                        let min_kt = pts
-                            .iter()
-                            .map(|p| p.dissipation_kt_300k)
-                            .fold(f64::INFINITY, f64::min);
-                        state.borrow_mut().adiabatic_points = pts;
-                        ui.toasts.success(format!(
-                            "Adiabatic sweep complete (min {min_kt:.3} kT/cycle)"
-                        ));
-                    }
-                    Err(err) => {
-                        ui.toasts.error(format!("Adiabatic sweep failed: {err}"));
-                    }
-                }
+            on_autopin_io: Box::new(clone!([state, ui], move || {
+                state.borrow_mut().autopin_io_rods();
+                ui.toasts.info("Pinned key I/O rods to Signal Analyzer");
                 ui.bump_hud();
+            })),
+            on_unpin_rod: Rc::new(clone!([state, ui], move |rod_idx| {
+                state.borrow_mut().pinned_rods.retain(|&i| i != rod_idx);
+                ui.bump_hud();
+            })),
+            on_run_adiabatic: Box::new(clone!([state, ui], move || {
+                submit_adiabatic_sweep(&state, &ui);
+            })),
+            on_apply_period: Rc::new(clone!([state, ui], move |period| {
+                apply_clock_period_live(&state, &ui, period);
             })),
             on_export_adiabatic: Box::new(clone!([state, ui], move || {
                 let pts = state.borrow().adiabatic_points.clone();
@@ -5822,18 +7899,7 @@ fn build_drawer_analysis_body(
                 }
             })),
             on_run_thermal: Box::new(clone!([state, ui], move || {
-                let spec = state.borrow().world.spec().clone();
-                let temps = [100.0, 300.0, 600.0, 1200.0, 2400.0];
-                match run_thermal_sweep(&spec, &temps, 2026) {
-                    Ok(pts) => {
-                        state.borrow_mut().thermal_points = pts;
-                        ui.toasts.success("Thermal stability sweep complete");
-                    }
-                    Err(err) => {
-                        ui.toasts.error(format!("Thermal sweep failed: {err}"));
-                    }
-                }
-                ui.bump_hud();
+                submit_thermal_sweep(&state, &ui);
             })),
             on_export_thermal: Box::new(clone!([state, ui], move || {
                 let pts = state.borrow().thermal_points.clone();
@@ -5858,12 +7924,32 @@ fn build_drawer_analysis_body(
                     }
                 }
             })),
+            on_toggle_build_plate: Box::new(clone!([state, ui], move || {
+                let next = !ui.build_plate_preview.get_untracked();
+                set_build_plate_preview(&state, &ui, next);
+                state.borrow_mut().playbook.explored_fab_or_export = true;
+            })),
+            on_set_explode: Rc::new(clone!([state, ui], move |val| {
+                ui.explode_factor.set(val);
+                state.borrow_mut().settings.explode_factor = val;
+                ui.bump_hud();
+            })),
+            on_switch_mems: Box::new(clone!([state, ui], move || {
+                execute_palette_command(&state, &ui, CommandId::ScaleSiliconMems);
+            })),
+            on_open_export: Box::new(clone!([ui], move || {
+                ui.close_all_modals();
+                ui.export_dialog.open.set(true);
+            })),
+            on_export_review: Box::new(clone!([state, ui], move || {
+                export_review_package_action(&state, &ui);
+            })),
         },
     )
 }
 
 fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
-    let (rod_count, interlock_count, phase_count, scale_label, drc_err, drc_warn) = {
+    let (rod_count, interlock_count, phase_count, scale_label, drc_err, drc_warn, busy_lbl) = {
         let st = state.borrow();
         let spec = st.world.spec();
         let scale_lbl = match st.material {
@@ -5878,10 +7964,11 @@ fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             scale_lbl,
             st.drc_errors,
             st.drc_warnings,
+            st.worker.busy_label().map(str::to_owned),
         )
     };
 
-    let drc_pill = if drc_err == 0 && drc_warn == 0 {
+    let drc_badge = if drc_err == 0 && drc_warn == 0 {
         badge("DRC Clean").variant(BadgeVariant::Success).build()
     } else if drc_err > 0 {
         badge(format!("DRC {drc_err}E/{drc_warn}W"))
@@ -5892,6 +7979,34 @@ fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             .variant(BadgeVariant::Warning)
             .build()
     };
+    let drc_pill = interactive_surface(drc_badge)
+        .key("status-drc-pill")
+        .role(Role::Button)
+        .label("Toggle Design Rules (DRC) inspector section")
+        .padding(Space::None)
+        .corner_radius(Radius::Sm)
+        .on_click(clone!([ui], move || {
+            let next = !ui.insp_drc_open.get_untracked();
+            ui.insp_drc_open.set(next);
+            ui.bump_hud();
+        }))
+        .build();
+
+    let guide_btn = with_control_size(ControlSize::Small, || {
+        Tooltip::new("Guided Mechanical Computing Playbook (5-step walkthrough)")
+            .trigger(
+                button("Guide")
+                    .variant(ButtonVariant::Ghost)
+                    .icon(icons::BOOK_OPEN)
+                    .build()
+                    .on_click(clone!([ui], move || {
+                        ui.playbook_open.set(!ui.playbook_open.get_untracked());
+                        ui.bump_hud();
+                    }))
+                    .key("status-guide-btn"),
+            )
+            .build()
+    });
 
     let shortcuts_btn = with_control_size(ControlSize::Small, || {
         Tooltip::new("Keyboard shortcuts directory (?)")
@@ -5907,6 +8022,14 @@ fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             )
             .build()
     });
+
+    let mut right_items = Vec::new();
+    if let Some(busy) = busy_lbl {
+        right_items.push(badge(busy).variant(BadgeVariant::Info).build());
+    }
+    right_items.push(guide_btn);
+    right_items.push(shortcuts_btn);
+    right_items.push(drc_pill);
 
     status_bar()
         .left(vec![
@@ -5926,7 +8049,7 @@ fn build_status_footer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) ->
             .build(),
             label(scale_label).caption().secondary().build(),
         ])
-        .right(vec![shortcuts_btn, drc_pill])
+        .right(right_items)
         .build()
 }
 
@@ -6708,5 +8831,140 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ux_overhaul_modes_overlays_modals_and_project_round_trip_verify_cleanly() {
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // 1. Exercise 4-mode non-destructive switching, Multi-Rod Signal Analyzer pins,
+        //    Rod-Neighborhood isolation, Guided Playbook, and 3D context menu layout.
+        {
+            let mut st = state.borrow_mut();
+            st.world.step_n(200);
+            st.autopin_io_rods();
+            assert!(!st.pinned_rods.is_empty());
+            st.isolate_rod_and_neighbors(0);
+            assert!(st.has_active_isolation());
+            st.context_menu = Some(RodContextMenu {
+                x: 120.0,
+                y: 90.0,
+                rod_idx: 0,
+                rod_name: st.world.spec().rods[0].name.clone(),
+                rod_role: st.world.spec().rods[0].role,
+                rod_phase: st.world.spec().rods[0].phase,
+                neighbor_count: st.rod_interlock_neighbors(0).len(),
+                is_pinned: true,
+                has_isolation: true,
+            });
+        }
+        ui.playbook_open.set(true);
+        ui.insp_cam_open.set(true);
+        ui.insp_drc_open.set(true);
+        ui.mech_composer_open.set(true);
+
+        for (mode, expected_tab) in [(0, 0), (1, 5), (2, 1), (3, 6)] {
+            switch_workbench_mode(&state, &ui, mode);
+            ui.drawer_tab.set(expected_tab);
+            ui.drawer_open.set(true);
+            for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+                let build = || {
+                    let placeholder = View::new().fill_width().fill_height();
+                    build_workbench_shell(&state, &ui, placeholder)
+                };
+                let root = if dark {
+                    with_dark_theme(build)
+                } else {
+                    with_light_theme(build)
+                };
+                let mut tree =
+                    ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+                let res = tree.compute_layout(w, h);
+                assert!(
+                    res.is_ok(),
+                    "mode {mode} layout failed at {w}x{h} (dark={dark}): {res:?}"
+                );
+                assert!(
+                    tree.find_view_by_key("steric-viewport-lens-legend")
+                        .is_some(),
+                    "Color Lens Legend HUD missing in mode {mode}"
+                );
+                assert!(
+                    tree.find_view_by_key("steric-isolation-banner").is_some(),
+                    "Isolation Active Banner missing in mode {mode}"
+                );
+                assert!(
+                    tree.find_view_by_key("steric-playbook-hud").is_some(),
+                    "Guided Playbook HUD missing in mode {mode}"
+                );
+                assert!(
+                    tree.find_view_by_key("steric-3d-context-menu").is_some(),
+                    "3D Rod Context Menu missing in mode {mode}"
+                );
+            }
+        }
+
+        // 2. Verify Command Palette, New Circuit Wizard, and Export & Tapeout modal layouts.
+        let cmd_shell = with_dark_theme(|| {
+            command_palette::build_command_palette_shell(&ui.cmd_palette, Rc::new(|_| {}))
+        });
+        let mut cmd_tree = ViewTree::new(cmd_shell).expect("cmd palette tree");
+        cmd_tree
+            .compute_layout(620.0, 460.0)
+            .expect("cmd palette layout");
+        assert!(
+            cmd_tree
+                .find_view_by_key("steric-command-palette-shell")
+                .is_some()
+        );
+
+        let wiz_shell = with_light_theme(|| {
+            new_circuit_dialog::build_new_circuit_shell(
+                &ui.new_circuit_open,
+                &ui.new_circuit_scroll,
+                Rc::new(|_| {}),
+            )
+        });
+        let mut wiz_tree = ViewTree::new(wiz_shell).expect("wizard tree");
+        wiz_tree
+            .compute_layout(660.0, 560.0)
+            .expect("wizard layout");
+
+        let exp_cb = Rc::new(ExportDialogCallbacks {
+            on_export_review_package: Rc::new(|| {}),
+            on_save_project: Rc::new(|| {}),
+            on_export_circuit_json: Rc::new(|| {}),
+            on_export_single_stl: Rc::new(|| {}),
+            on_export_split_plates: Rc::new(|| {}),
+            on_export_gdsii: Rc::new(|| {}),
+            on_export_svg_masks: Rc::new(|| {}),
+        });
+        let exp_shell = with_dark_theme(|| {
+            export_dialog::build_export_shell(&ui.export_dialog, "Test Circuit", 128, exp_cb)
+        });
+        let mut exp_tree = ViewTree::new(exp_shell).expect("export tree");
+        exp_tree
+            .compute_layout(620.0, 560.0)
+            .expect("export layout");
+
+        // 3. Verify Coupled Mechanism Composer attach + detach & .steric project snapshot round-trip.
+        attach_mechanism_action(&state, &ui);
+        assert_eq!(state.borrow().world.spec().mechanisms.len(), 1);
+        let bm_name = state.borrow_mut().save_camera_bookmark();
+        assert_eq!(bm_name, "View 1");
+        let bundle = build_project_bundle_snapshot(&state.borrow(), &ui);
+        let raw = bundle.to_json_pretty().expect("serialize bundle");
+        let parsed = StericProjectBundle::from_json(&raw).expect("parse bundle");
+        assert_eq!(parsed.circuit.mechanisms.len(), 1);
+        assert_eq!(parsed.view.bookmarks.len(), 1);
+        apply_loaded_project_bundle(&state, &ui, parsed, None);
+        assert_eq!(state.borrow().world.spec().mechanisms.len(), 1);
+        assert_eq!(state.borrow().camera_bookmarks.len(), 1);
+        let mech_id = state.borrow().world.spec().mechanisms[0].id().to_owned();
+        detach_mechanism_action(&state, &ui, &mech_id);
+        assert!(state.borrow().world.spec().mechanisms.is_empty());
     }
 }

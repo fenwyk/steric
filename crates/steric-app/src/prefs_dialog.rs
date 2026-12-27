@@ -1,8 +1,5 @@
 //! Preferences modal built with `lumina-ui`'s `dialog_shell` and cancel-safe snapshots.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use lumina::{AlignItems, Signal, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::overlay::Modal;
@@ -108,20 +105,26 @@ impl PrefsDialogState {
 /// Builds the Preferences modal overlay when `prefs_ui.open` is `true`.
 pub fn build_preferences_modal(
     prefs_ui: &PrefsDialogState,
-    on_cancel: Rc<dyn Fn()>,
-    on_save: Rc<dyn Fn()>,
+    on_cancel: std::rc::Rc<dyn Fn()>,
+    on_save: std::rc::Rc<dyn Fn()>,
 ) -> Option<View> {
     if !prefs_ui.open.get() {
         return None;
     }
 
-    let shell = build_preferences_shell(prefs_ui, Rc::clone(&on_cancel), on_save);
-    let shell_cell = Rc::new(RefCell::new(Some(shell)));
+    let prefs_for_content = prefs_ui.clone();
+    let cancel_for_modal = std::rc::Rc::clone(&on_cancel);
     let modal = Modal::new(&prefs_ui.open)
         .dismiss_on_escape(true)
         .dismiss_on_outside(false)
-        .on_cancel(move || on_cancel())
-        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .on_cancel(move || cancel_for_modal())
+        .content(move || {
+            build_preferences_shell(
+                &prefs_for_content,
+                std::rc::Rc::clone(&on_cancel),
+                std::rc::Rc::clone(&on_save),
+            )
+        })
         .build();
 
     Some(modal)
@@ -130,8 +133,8 @@ pub fn build_preferences_modal(
 /// Builds the inner `dialog_shell` for the Preferences modal (exposed for headless layout tests).
 pub fn build_preferences_shell(
     prefs_ui: &PrefsDialogState,
-    on_cancel: Rc<dyn Fn()>,
-    on_save: Rc<dyn Fn()>,
+    on_cancel: std::rc::Rc<dyn Fn()>,
+    on_save: std::rc::Rc<dyn Fn()>,
 ) -> View {
     let storage_hint = UserPreferences::storage_location_hint();
     let cur_alpha = prefs_ui.guide_alpha.get();
@@ -200,6 +203,7 @@ pub fn build_preferences_shell(
         let content = vstack([appearance_rows, divider().build(), viewport_rows])
             .gap(Space::Md)
             .build()
+            .with_style(|s| s.padding_right(Space::Md))
             .fill_width();
 
         scroll_view(content)

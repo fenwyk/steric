@@ -228,6 +228,137 @@ pub fn save_split_plates(
     Ok(Some(format!("{written} flat-bed STL plates")))
 }
 
+/// Opens a `.steric` project file (delivering `(path_opt, filename, raw_json)`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_project_file(
+    on_result: impl FnOnce(Result<(Option<std::path::PathBuf>, String, String), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title("Open steric Project (.steric)")
+        .add_filter("steric Project", &["steric", "json"])
+        .pick_file()
+    {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("project.steric")
+            .to_owned();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => on_result(Ok((Some(path), fname, raw))),
+            Err(err) => on_result(Err(err.to_string())),
+        }
+    }
+}
+
+/// Opens a `.steric` project file via browser `<input type="file">`.
+#[cfg(target_arch = "wasm32")]
+pub fn open_project_file(
+    on_result: impl FnOnce(Result<(Option<std::path::PathBuf>, String, String), String>) + 'static,
+) {
+    open_json_file(move |res| match res {
+        Ok((name, raw)) => on_result(Ok((None, name, raw))),
+        Err(e) => on_result(Err(e)),
+    });
+}
+
+/// Saves a `.steric` project JSON file, returning `(path_opt, filename)` on desktop or triggering
+/// a browser download on `wasm32`.
+///
+/// # Errors
+/// Returns an error string if writing or creating the browser download fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_project_file(
+    default_name: &str,
+    content: &str,
+) -> Result<Option<(Option<std::path::PathBuf>, String)>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Save steric Project (.steric)")
+        .set_file_name(default_name)
+        .add_filter("steric Project", &["steric"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    std::fs::write(&path, content).map_err(|e| e.to_string())?;
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(default_name)
+        .to_owned();
+    Ok(Some((Some(path), name)))
+}
+
+/// Triggers a browser download of a `.steric` project JSON bundle on `wasm32`.
+///
+/// # Errors
+/// Returns an error string if browser DOM/Blob APIs fail.
+#[cfg(target_arch = "wasm32")]
+pub fn save_project_file(
+    default_name: &str,
+    content: &str,
+) -> Result<Option<(Option<std::path::PathBuf>, String)>, String> {
+    trigger_browser_download(default_name, "application/json", content.as_bytes())?;
+    Ok(Some((None, default_name.to_owned())))
+}
+
+/// Opens an HDL or reversible program source file (`.v`, `.janus`, `.pasm`, `.txt`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_source_file(
+    title: &str,
+    exts: &[&str],
+    on_result: impl FnOnce(Result<(String, String), String>) + 'static,
+) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("Source File", exts)
+        .pick_file()
+    {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("source.txt")
+            .to_owned();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => on_result(Ok((fname, raw))),
+            Err(err) => on_result(Err(err.to_string())),
+        }
+    }
+}
+
+/// Opens a source text file via browser `<input type="file">`.
+#[cfg(target_arch = "wasm32")]
+pub fn open_source_file(
+    _title: &str,
+    _exts: &[&str],
+    on_result: impl FnOnce(Result<(String, String), String>) + 'static,
+) {
+    open_json_file(on_result);
+}
+
+/// Picks a destination directory for an Engineering Review Package on desktop (`None` on cancel).
+#[cfg(not(target_arch = "wasm32"))]
+#[must_use]
+pub fn pick_review_package_dir() -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("Choose Folder for Engineering Review Package")
+        .pick_folder()
+}
+
+/// Downloads a self-contained `.zip` Engineering Review Package on `wasm32`.
+///
+/// # Errors
+/// Returns an error string if browser download APIs fail.
+#[cfg(target_arch = "wasm32")]
+pub fn download_review_package_zip(
+    base_name: &str,
+    entries: &[(String, String)],
+) -> Result<String, String> {
+    let zip_bytes = build_store_zip(entries);
+    let zip_name = format!("{base_name}_review_package.zip");
+    trigger_browser_download(&zip_name, "application/zip", &zip_bytes)?;
+    Ok(zip_name)
+}
+
 /// Bundles flat-bed split STL plates into a single Store-mode `.zip` archive and downloads it.
 ///
 /// # Errors

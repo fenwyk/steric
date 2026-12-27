@@ -1,8 +1,5 @@
 //! Keyboard Shortcuts directory modal (`Help → Keyboard Shortcuts…`, `⌘/`, or `?`).
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
 use lumina::{AlignItems, Key, Modifier, Radius, Shortcut, Signal, Space, View, clone};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::overlay::Modal;
@@ -17,15 +14,15 @@ pub fn build_shortcuts_modal(open: &Signal<bool>, scroll: &ScrollController) -> 
         return None;
     }
 
-    let shell = build_shortcuts_shell(open, scroll);
-    let shell_cell = Rc::new(RefCell::new(Some(shell)));
+    let open_content = open.clone();
+    let scroll_content = scroll.clone();
     let modal = Modal::new(open)
         .dismiss_on_escape(true)
         .dismiss_on_outside(true)
         .on_cancel(clone!([open], move || {
             open.set(false);
         }))
-        .content(move || shell_cell.borrow_mut().take().unwrap_or_default())
+        .content(move || build_shortcuts_shell(&open_content, &scroll_content))
         .build();
 
     Some(modal)
@@ -33,6 +30,12 @@ pub fn build_shortcuts_modal(open: &Signal<bool>, scroll: &ScrollController) -> 
 
 /// Builds the inner `dialog_shell` for the Keyboard Shortcuts directory (exposed for headless tests).
 pub fn build_shortcuts_shell(open: &Signal<bool>, scroll: &ScrollController) -> View {
+    let sc_cmd = Shortcut::new(Modifier::Primary, Key::K).display();
+    let sc_new = Shortcut::new(Modifier::Primary, Key::N).display();
+    let sc_save = Shortcut::new(Modifier::Primary, Key::S).display();
+    let sc_open_proj =
+        Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::O).display();
+    let sc_pkg = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::P).display();
     let sc_open = Shortcut::open().display();
     let sc_mat = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::M).display();
     let sc_stl = Shortcut::new(Modifier::Primary, Key::E).display();
@@ -46,13 +49,14 @@ pub fn build_shortcuts_shell(open: &Signal<bool>, scroll: &ScrollController) -> 
         let viewport_section = shortcut_group(
             "VIEWPORT & OVERLAYS",
             &[
+                ("Command Palette", &sc_cmd),
                 ("Reset / fit camera", "R"),
                 ("Toggle flywheel & camshaft drive", "G"),
                 ("Toggle analysis drawer", "D"),
                 ("Orbit camera", "Drag"),
-                ("Pan camera", "Shift + Drag"),
+                ("Pan camera", "Shift + Drag / Right-Drag"),
                 ("Zoom camera", "Scroll / Pinch"),
-                ("Inspect rod", "Click"),
+                ("Inspect rod / Rod context menu", "Click / Right-Click"),
             ],
         );
 
@@ -68,15 +72,19 @@ pub fn build_shortcuts_shell(open: &Signal<bool>, scroll: &ScrollController) -> 
         );
 
         let files_section = shortcut_group(
-            "FILES & DIALOGS",
+            "FILES, PROJECTS & EXPORTS",
             &[
+                ("New circuit / program wizard", &sc_new),
+                ("Save project (.steric)", &sc_save),
+                ("Open project (.steric)", &sc_open_proj),
                 ("Open circuit JSON", &sc_open),
                 ("Load calibrated material", &sc_mat),
-                ("Export printable STL", &sc_stl),
+                ("Export dialog / printable STL", &sc_stl),
                 ("Export flat-bed split-plate STL", &sc_plates),
+                ("Export engineering review package", &sc_pkg),
                 ("Open preferences", &sc_prefs),
                 ("Keyboard shortcuts directory", &format!("{sc_help}  or  ?")),
-                ("Exit scrub / clear selection / close modal", "Esc"),
+                ("Exit scrub / clear isolation / close modal", "Esc"),
             ],
         );
 
@@ -94,6 +102,7 @@ pub fn build_shortcuts_shell(open: &Signal<bool>, scroll: &ScrollController) -> 
             .gap(Space::Lg)
             .align(AlignItems::Start)
             .build()
+            .with_style(|s| s.padding_right(Space::Md))
             .fill_width()
             .key("shortcuts-directory-grid");
 

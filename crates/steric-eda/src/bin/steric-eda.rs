@@ -6,20 +6,22 @@ use std::fs;
 use std::path::PathBuf;
 
 use steric_eda::{
-    AutonomousComputerOptions, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES, MirrorPnrOptions,
-    PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules, PebbleSchedule, RevSramOptions, SequentialPdk,
-    StlExportOptions, StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum,
+    AutonomousComputerOptions, DrcSeverity, EngineeringPackageOptions, GdsiiExportOptions,
+    JANUS_TEMPLATES, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules,
+    PebbleSchedule, RevSramOptions, SequentialPdk, StericProjectBundle, StlExportOptions,
+    StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum, audit_all_builtin_presets,
     audit_ascii_stl_mesh, bennett_compile_netlist, build_accumulator_4bit_netlist,
     build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
     build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
     build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
     compile_janus, compute_layout_stats, export_pdk2_gdsii, export_pdk2_svg_masks,
-    export_printable_assembly_stl, export_split_plates_stl, lower_and_balance,
-    lower_and_balance_sequential, lower_rev_netlist, parse_and_validate_gdsii, parse_real_revlib,
-    parse_yosys_json, place_and_route, place_and_route_mirror, place_and_route_sequential_with_pdk,
-    run_full_drc, run_pdk2_mems_drc, run_reversible_drc, synthesize_autonomous_computer,
-    synthesize_rev_risc16_with_sram, synthesize_rev_sram, synthesize_rev_sram_with_port,
-    synthesize_streaming_computer, synthesize_streaming_rev_risc4, synthesize_streaming_rev_risc16,
+    export_printable_assembly_stl, export_split_plates_stl, generate_engineering_report,
+    lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_and_validate_gdsii,
+    parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
+    place_and_route_sequential_with_pdk, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
+    synthesize_autonomous_computer, synthesize_rev_risc16_with_sram, synthesize_rev_sram,
+    synthesize_rev_sram_with_port, synthesize_streaming_computer, synthesize_streaming_rev_risc4,
+    synthesize_streaming_rev_risc16, write_engineering_package,
 };
 use steric_sim::{CalibratedMaterial, MaterialPreset, StericWallLaw};
 
@@ -41,6 +43,10 @@ fn main() {
     let mut out_json: Option<PathBuf> = None;
     let mut out_gds: Option<PathBuf> = None;
     let mut out_svg: Option<PathBuf> = None;
+    let mut out_report_dir: Option<PathBuf> = None;
+    let mut out_project: Option<PathBuf> = None;
+    let mut in_project: Option<PathBuf> = None;
+    let mut audit_presets = false;
     let mut stl_scale_mm: Option<f32> = None;
     let mut stl_clearance_mm = 0.25_f32;
     let mut stl_chamfer_mm = 0.30_f32;
@@ -183,12 +189,34 @@ fn main() {
                     out_svg = Some(PathBuf::from(p));
                 }
             }
+            "--report-dir" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_report_dir = Some(PathBuf::from(p));
+                }
+            }
+            "--save-project" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_project = Some(PathBuf::from(p));
+                }
+            }
+            "--project" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    in_project = Some(PathBuf::from(p));
+                }
+            }
+            "--audit-presets" => {
+                audit_presets = true;
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real | --janus FILE.janus |\n\
+                    "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real | --janus FILE.janus | --project FILE.steric |\n\
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16|autonomous_computer]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--material-json FILE.json] [--period REDUCED_T]\n\
-                     \x20                 [--circuit OUT.json] [--stl OUT.stl] [--split-plates DIR] [--export-gds OUT.gds] [--export-svg OUT.svg]\n\
+                     \x20                 [--circuit OUT.json] [--save-project OUT.steric] [--report-dir DIR] [--audit-presets]\n\
+                     \x20                 [--stl OUT.stl] [--split-plates DIR] [--export-gds OUT.gds] [--export-svg OUT.svg]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
                      and reversible targets (--real, --janus, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, autonomous_computer, cuccaro*) to 2-Tier 3D Mirror P&R."
@@ -198,6 +226,90 @@ fn main() {
             _ => {}
         }
         i += 1;
+    }
+
+    if audit_presets {
+        let summary = audit_all_builtin_presets();
+        println!(
+            "steric built-in preset audit: {}/{} PASSED",
+            summary.passed, summary.total
+        );
+        for entry in &summary.entries {
+            println!(
+                "  {:<22} {:>5} rods | {:>5} interlocks | DRC {}E/{}W | residual {:+.2e} | {}",
+                entry.slug,
+                entry.rod_count,
+                entry.interlock_count,
+                entry.drc_errors,
+                entry.drc_warnings,
+                entry.first_law_residual,
+                if entry.passed { "PASS" } else { "FAIL" }
+            );
+        }
+        if summary.passed != summary.total {
+            std::process::exit(2);
+        }
+        return;
+    }
+
+    if let Some(proj_path) = in_project {
+        let bundle = match StericProjectBundle::load_path(&proj_path) {
+            Ok(b) => b,
+            Err(err) => {
+                eprintln!(
+                    "Failed to load .steric project {}: {err}",
+                    proj_path.display()
+                );
+                std::process::exit(1);
+            }
+        };
+        let report = generate_engineering_report(
+            &bundle.name,
+            &bundle.circuit,
+            bundle.calibrated_material.as_ref(),
+            None,
+            None,
+            None,
+        );
+        println!(
+            "Loaded .steric project '{}': {} rods, {} interlocks, DRC {}E/{}W",
+            bundle.name,
+            report.rod_count,
+            report.interlock_count,
+            report.drc_errors,
+            report.drc_warnings
+        );
+        if let Some(dir) = out_report_dir {
+            let opts = EngineeringPackageOptions {
+                include_pdk2_masks: true,
+                include_split_plates: out_plates_dir.is_some(),
+                source: bundle.source.clone(),
+                calibrated_material: bundle.calibrated_material.clone(),
+                ..EngineeringPackageOptions::default()
+            };
+            match write_engineering_package(&dir, &report, &bundle.circuit, &opts) {
+                Ok(files) => println!(
+                    "Wrote engineering review package to {} ({} files)",
+                    dir.display(),
+                    files.len()
+                ),
+                Err(err) => {
+                    eprintln!("Failed writing engineering package: {err}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        if let Some(out_p) = out_project {
+            if let Err(err) = bundle.save_path(&out_p) {
+                eprintln!("Failed saving project {}: {err}", out_p.display());
+                std::process::exit(1);
+            }
+            println!("Saved .steric project: {}", out_p.display());
+        }
+        if report.drc_errors > 0 {
+            std::process::exit(2);
+        }
+        return;
     }
 
     let loaded_material = material_json_path.as_ref().map(|path| {
@@ -756,12 +868,12 @@ fn main() {
         );
     }
 
-    if let Some(dir) = out_plates_dir {
+    if let Some(ref dir) = out_plates_dir {
         let mm = stl_scale_mm.unwrap_or(match material {
             MaterialPreset::PolymerMm => (spec.scale.length_m * 1000.0) as f32,
             MaterialPreset::DiamondNm | MaterialPreset::SiliconMemsUm => 4.0,
         });
-        if let Err(err) = fs::create_dir_all(&dir) {
+        if let Err(err) = fs::create_dir_all(dir) {
             eprintln!("Failed to create {}: {err}", dir.display());
             std::process::exit(1);
         }
@@ -855,6 +967,44 @@ fn main() {
             path.display(),
             svg.len()
         );
+    }
+
+    if let Some(path) = out_project {
+        let mut bundle = StericProjectBundle::new(&spec.name, spec.clone());
+        bundle.calibrated_material = loaded_material.clone();
+        if let Err(err) = bundle.save_path(&path) {
+            eprintln!("Failed writing .steric project {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!("Wrote .steric project bundle: {}", path.display());
+    }
+
+    if let Some(dir) = out_report_dir {
+        let report = generate_engineering_report(
+            &spec.name,
+            &spec,
+            loaded_material.as_ref(),
+            None,
+            None,
+            None,
+        );
+        let opts = EngineeringPackageOptions {
+            include_pdk2_masks: true,
+            include_split_plates: out_plates_dir.is_some(),
+            calibrated_material: loaded_material.clone(),
+            ..EngineeringPackageOptions::default()
+        };
+        match write_engineering_package(&dir, &report, &spec, &opts) {
+            Ok(files) => println!(
+                "Wrote engineering review package to {} ({} files)",
+                dir.display(),
+                files.len()
+            ),
+            Err(err) => {
+                eprintln!("Failed writing engineering package: {err}");
+                std::process::exit(1);
+            }
+        }
     }
 
     if errors > 0 {

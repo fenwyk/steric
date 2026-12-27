@@ -16,6 +16,10 @@ struct Uniforms {
     // z = vertical Z-layer explosion step in stroke units (0.0 = assembled),
     // w = build_plate_preview mode (1.0 = flat Z=0 build bed, 0.0 = live 3D assembly)
     flywheel_dyn: vec4<f32>,
+    // x = phase isolation filter (-1.0 = off, >= 0.0 = show only clock phase N),
+    // y = rod-neighborhood isolation active (1.0 = hide rods without bit 22 FLAG_ISOLATED),
+    // z = unused, w = unused
+    isolation: vec4<f32>,
 }
 
 struct RodGpuState {
@@ -58,6 +62,7 @@ struct InstanceIn {
     // bits 16..17: motion_mode (0=Linear, 1=Rotary, 2=ParallelCrank)
     // bit 18: custom rigid material flag (reads rigid_materials[rod_id])
     // bits 19..21: explode_layer (0=GuideFrame, 1=Tier0Lo, 2=Tier0Hi, 3=ZCoupler, 4=Tier1Lo, 5=Tier1Hi)
+    // bit 22: FLAG_ISOLATED (included in active rod-neighborhood isolation set)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
     @location(6) extra: f32,
@@ -204,7 +209,21 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     }
 
     var out: VsOut;
-    out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    let phase_bits = (inst.flags >> 12u) & 15u;
+    var culled = false;
+    if !is_plate_preview && kind_bits < 7u && kind_bits != 2u && kind_bits != 3u {
+        if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
+            culled = true;
+        }
+        if u.isolation.y > 0.5 && (inst.flags & (1u << 22u)) == 0u {
+            culled = true;
+        }
+    }
+    if culled {
+        out.clip_pos = vec4<f32>(0.0, 0.0, -2.0, 1.0);
+    } else {
+        out.clip_pos = u.view_proj * vec4<f32>(world_pos, 1.0);
+    }
     out.world_pos = world_pos;
     out.world_normal = world_normal;
     out.flags = inst.flags;

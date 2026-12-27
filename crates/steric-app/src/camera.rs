@@ -1,7 +1,49 @@
 //! Orbit / pan / zoom CAD camera in reduced stroke-grid coordinates.
 
 use glam::{Mat4, Vec3};
-use steric_sim::CircuitSpec;
+use serde::{Deserialize, Serialize};
+use steric_sim::{Axis, CircuitSpec, MotionKind};
+
+/// Named standard orthographic-style camera viewing angles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraPreset {
+    /// Isometric 3/4 CAD angle.
+    Iso,
+    /// Top-down XY plan view (ideal for inspecting layout routing and MEMS masks).
+    Top,
+    /// Front XZ elevation view (ideal for inspecting 2-tier 3D mirror separation).
+    Front,
+    /// Side YZ elevation view (ideal for inspecting camshaft and flywheel alignment).
+    Side,
+}
+
+impl CameraPreset {
+    /// Short plain-language button label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Iso => "Iso",
+            Self::Top => "Top (XY)",
+            Self::Front => "Front (XZ)",
+            Self::Side => "Side (YZ)",
+        }
+    }
+}
+
+/// Serializable named camera bookmark stored inside `.steric` project bundles and live sessions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CameraBookmark {
+    /// User-visible bookmark label.
+    pub name: String,
+    /// Look-at target in stroke-grid coordinates.
+    pub target: [f32; 3],
+    /// Horizontal azimuth angle (radians).
+    pub yaw: f32,
+    /// Elevation angle above XY plane (radians).
+    pub pitch: f32,
+    /// Orbit distance in stroke-grid units.
+    pub distance: f32,
+}
 
 /// Turntable-style engineering CAD camera.
 #[derive(Debug, Clone, Copy)]
@@ -109,6 +151,92 @@ impl OrbitCamera {
         self.pitch = 0.46;
         let r = span.max(4.0);
         self.distance = (r / (0.5 * self.fov_y).sin() * 0.82).clamp(6.0, 480.0);
+    }
+
+    /// Applies one of the 4 standard CAD viewpoints while framing `spec` cleanly.
+    pub fn apply_preset(&mut self, preset: CameraPreset, spec: &CircuitSpec) {
+        let framed = Self::frame_circuit(spec);
+        self.target = framed.target;
+        self.distance = framed.distance;
+        match preset {
+            CameraPreset::Iso => {
+                self.yaw = -0.68;
+                self.pitch = 0.72;
+            }
+            CameraPreset::Top => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 1.46;
+            }
+            CameraPreset::Front => {
+                self.yaw = -std::f32::consts::FRAC_PI_2;
+                self.pitch = 0.08;
+            }
+            CameraPreset::Side => {
+                self.yaw = 0.0;
+                self.pitch = 0.08;
+            }
+        }
+    }
+
+    /// Frames a specific rod by index inside `spec`.
+    pub fn frame_rod(&mut self, spec: &CircuitSpec, rod_idx: usize) -> bool {
+        let Some((center, span)) = rod_world_center_and_span(spec, rod_idx) else {
+            return false;
+        };
+        self.frame_point(center, span);
+        true
+    }
+
+    /// Captures the current camera pose as a named [`CameraBookmark`].
+    #[must_use]
+    pub fn to_bookmark(self, name: impl Into<String>) -> CameraBookmark {
+        CameraBookmark {
+            name: name.into(),
+            target: self.target.to_array(),
+            yaw: self.yaw,
+            pitch: self.pitch,
+            distance: self.distance,
+        }
+    }
+
+    /// Restores a previously saved [`CameraBookmark`].
+    pub fn apply_bookmark(&mut self, bookmark: &CameraBookmark) {
+        self.target = Vec3::from_array(bookmark.target);
+        self.yaw = bookmark.yaw;
+        self.pitch = bookmark.pitch.clamp(-1.48, 1.48);
+        self.distance = bookmark.distance.clamp(1.8, 3200.0);
+    }
+}
+
+/// Returns the rest-pose world-space center and bounding span for a single rod.
+#[must_use]
+pub fn rod_world_center_and_span(spec: &CircuitSpec, rod_idx: usize) -> Option<(Vec3, f32)> {
+    let rod = spec.rods.get(rod_idx)?;
+    match rod.motion {
+        MotionKind::Rotary { pivot, .. } => {
+            let p = Vec3::from_array(pivot);
+            Some((p, (rod.length * 1.4).max(3.5)))
+        }
+        MotionKind::Linear(_) | MotionKind::ParallelCrank { .. } => {
+            let center = match rod.axis {
+                Axis::X => Vec3::new(
+                    rod.origin[0] + 0.5 * rod.length,
+                    rod.origin[1],
+                    rod.origin[2],
+                ),
+                Axis::Y => Vec3::new(
+                    rod.origin[0],
+                    rod.origin[1] + 0.5 * rod.length,
+                    rod.origin[2],
+                ),
+                Axis::Z => Vec3::new(
+                    rod.origin[0],
+                    rod.origin[1],
+                    rod.origin[2] + 0.5 * rod.length,
+                ),
+            };
+            Some((center, (rod.length * 1.35).max(3.5)))
+        }
     }
 }
 

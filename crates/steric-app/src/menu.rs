@@ -11,6 +11,7 @@ use lumina_ui::widgets::{
     MenuBarItem, MenuEntry, edit_menu_entries, menu_bar_item, menu_item, menu_separator,
 };
 
+use crate::camera::CameraPreset;
 use crate::renderer::ColorMode;
 
 /// Snapshot of workbench state needed to render live checkmarks and enabled states.
@@ -21,6 +22,8 @@ pub struct MenuSnapshot {
     pub is_playing: bool,
     /// Active bottom drawer open flag.
     pub drawer_open: bool,
+    /// Active Guided Playbook HUD visibility.
+    pub playbook_open: bool,
     /// Active 3D shading mode.
     pub color_mode: ColorMode,
     /// Active 3D tier cutaway (`0` = Both, `1` = Forward, `2` = Mirror).
@@ -33,27 +36,41 @@ pub struct MenuSnapshot {
     pub show_guides: bool,
     /// Whether the flat Z=0 3D-printer build-plate preview layout is active.
     pub build_plate_preview: bool,
-    /// Whether any rod selection, filter text, or timeline scrub is active.
+    /// Whether rod-neighborhood or phase isolation is currently active.
+    pub has_isolation: bool,
+    /// Whether any rod selection, filter text, isolation, or timeline scrub is active.
     pub has_clearable_state: bool,
 }
 
 /// Callback table invoked by platform menu items.
 pub struct MenuCallbacks {
-    /// Open circuit JSON file picker.
+    /// Open New Circuit / Program wizard (`⌘N`).
+    pub new_circuit: Rc<dyn Fn()>,
+    /// Open `.steric` project bundle (`⇧⌘O`).
+    pub open_project: Rc<dyn Fn()>,
+    /// Save `.steric` project bundle (`⌘S`, in-place if active).
+    pub save_project: Rc<dyn Fn()>,
+    /// Save `.steric` project bundle to a new path (`⇧⌘S`).
+    pub save_project_as: Rc<dyn Fn()>,
+    /// Open circuit JSON file picker (`⌘O`).
     pub open_circuit: Rc<dyn Fn()>,
-    /// Open calibrated material JSON file picker.
+    /// Open calibrated material JSON file picker (`⇧⌘M`).
     pub open_material: Rc<dyn Fn()>,
-    /// Export single assembly STL.
-    pub export_stl: Rc<dyn Fn()>,
-    /// Export flat-bed split-plate STL kit.
+    /// Open unified Export & Tapeout modal (`⌘E`).
+    pub open_export_modal: Rc<dyn Fn()>,
+    /// Export Engineering Review Package (`⇧⌘P`).
+    pub export_review_package: Rc<dyn Fn()>,
+    /// Export flat-bed split-plate STL kit (`⇧⌘E`).
     pub export_split_stl: Rc<dyn Fn()>,
     /// Export `PDK-2` binary GDSII v6.0 lithographic mask stream (`.gds`).
     pub export_gdsii: Rc<dyn Fn()>,
     /// Export `PDK-2` multi-layer color-coded SVG lithographic mask plot (`.svg`).
     pub export_svg_masks: Rc<dyn Fn()>,
-    /// Open Preferences modal.
+    /// Open Preferences modal (`⌘,`).
     pub open_preferences: Rc<dyn Fn()>,
-    /// Clear active selection, rod filter, or timeline scrub.
+    /// Open `⌘K` Command Palette.
+    pub open_command_palette: Rc<dyn Fn()>,
+    /// Clear active selection, rod filter, isolation, or timeline scrub.
     pub clear_selection: Rc<dyn Fn()>,
     /// Toggle dark / light Lattice appearance.
     pub toggle_theme: Rc<dyn Fn()>,
@@ -61,6 +78,10 @@ pub struct MenuCallbacks {
     pub set_color_mode: Rc<dyn Fn(usize)>,
     /// Switch 3D tier cutaway preset (`0` = Both, `1` = Forward, `2` = Mirror).
     pub set_tier_cutaway: Rc<dyn Fn(usize)>,
+    /// Apply standard CAD camera viewpoint (`Iso`, `Top`, `Front`, `Side`).
+    pub set_camera_preset: Rc<dyn Fn(CameraPreset)>,
+    /// Clear active rod or phase isolation.
+    pub clear_isolation: Rc<dyn Fn()>,
     /// Toggle 3D flywheel & camshaft visibility.
     pub toggle_flywheel: Rc<dyn Fn()>,
     /// Toggle steric contact marker visibility.
@@ -79,10 +100,16 @@ pub struct MenuCallbacks {
     pub step_5deg: Rc<dyn Fn()>,
     /// Reset simulation state.
     pub reset_sim: Rc<dyn Fn()>,
+    /// Run off-thread Adiabatic Dissipation Sweep.
+    pub run_adiabatic: Rc<dyn Fn()>,
+    /// Run off-thread Langevin Thermal Stability Sweep.
+    pub run_thermal: Rc<dyn Fn()>,
     /// Open Verilog RTL editor tab.
     pub open_verilog: Rc<dyn Fn()>,
     /// Open Pendulum ASM / Janus editor tab.
     pub open_pendulum: Rc<dyn Fn()>,
+    /// Toggle Guided Mechanical Computing Playbook HUD.
+    pub toggle_playbook: Rc<dyn Fn()>,
     /// Toggle Keyboard Shortcuts directory modal.
     pub toggle_shortcuts: Rc<dyn Fn()>,
 }
@@ -94,6 +121,30 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
     let file_menu = menu_bar_item(
         "File",
         vec![
+            menu_item("New Circuit or Program…")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::N))
+                .action(move || (cb.new_circuit)())
+                .into(),
+            menu_separator(),
+            menu_item("Open Project (.steric)…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::O,
+                ))
+                .action(move || (cb.open_project)())
+                .into(),
+            menu_item("Save Project")
+                .shortcut(Shortcut::new(Modifier::Primary, Key::S))
+                .action(move || (cb.save_project)())
+                .into(),
+            menu_item("Save Project As…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::S,
+                ))
+                .action(move || (cb.save_project_as)())
+                .into(),
+            menu_separator(),
             menu_item("Open Circuit JSON…")
                 .shortcut(Shortcut::open())
                 .action(move || (cb.open_circuit)())
@@ -106,9 +157,16 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
                 .action(move || (cb.open_material)())
                 .into(),
             menu_separator(),
-            menu_item("Export Printable STL…")
+            menu_item("Export & Tapeout…")
                 .shortcut(Shortcut::new(Modifier::Primary, Key::E))
-                .action(move || (cb.export_stl)())
+                .action(move || (cb.open_export_modal)())
+                .into(),
+            menu_item("Export Engineering Review Package…")
+                .shortcut(Shortcut::with_modifiers(
+                    [Modifier::Primary, Modifier::Shift],
+                    Key::P,
+                ))
+                .action(move || (cb.export_review_package)())
                 .into(),
             menu_item("Export Flat-Bed Split-Plate STL…")
                 .shortcut(Shortcut::with_modifiers(
@@ -134,7 +192,13 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
     let mut edit_entries = edit_menu_entries();
     edit_entries.push(menu_separator());
     edit_entries.push(
-        menu_item("Clear Selection / Filter")
+        menu_item("Command Palette…")
+            .shortcut(Shortcut::new(Modifier::Primary, Key::K))
+            .action(move || (cb.open_command_palette)())
+            .into(),
+    );
+    edit_entries.push(
+        menu_item("Clear Selection / Isolation")
             .disabled(!snap.has_clearable_state)
             .action(move || (cb.clear_selection)())
             .into(),
@@ -168,6 +232,21 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
         })
         .collect();
 
+    let cam_entries: Vec<MenuEntry> = [
+        CameraPreset::Iso,
+        CameraPreset::Top,
+        CameraPreset::Front,
+        CameraPreset::Side,
+    ]
+    .into_iter()
+    .map(|preset| {
+        let setter = Rc::clone(&cb.set_camera_preset);
+        menu_item(preset.label())
+            .action(move || setter(preset))
+            .into()
+    })
+    .collect();
+
     let view_menu = menu_bar_item(
         "View",
         vec![
@@ -178,7 +257,12 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
             menu_separator(),
             menu_item("Shading Mode").submenu(color_entries).into(),
             menu_item("3D Tier Cutaway").submenu(tier_entries).into(),
+            menu_item("Camera Views").submenu(cam_entries).into(),
             menu_separator(),
+            menu_item("Show All Rods (Clear Isolation)")
+                .disabled(!snap.has_isolation)
+                .action(move || (cb.clear_isolation)())
+                .into(),
             menu_item("Show Flywheel & Camshaft")
                 .shortcut(Shortcut::key_only(Key::G))
                 .checked(snap.show_flywheel)
@@ -228,6 +312,13 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
                 .action(move || (cb.reset_sim)())
                 .into(),
             menu_separator(),
+            menu_item("Run Adiabatic Sweep")
+                .action(move || (cb.run_adiabatic)())
+                .into(),
+            menu_item("Run Thermal Stability Sweep")
+                .action(move || (cb.run_thermal)())
+                .into(),
+            menu_separator(),
             menu_item("Verilog RTL Editor")
                 .shortcut(Shortcut::key_only(Key::V))
                 .action(move || (cb.open_verilog)())
@@ -242,6 +333,10 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
     let help_menu = menu_bar_item(
         "Help",
         vec![
+            menu_item("Guided Mechanical Computing Playbook")
+                .checked(snap.playbook_open)
+                .action(move || (cb.toggle_playbook)())
+                .into(),
             menu_item("Keyboard Shortcuts…")
                 .shortcut(Shortcut::new(Modifier::Primary, Key::Slash))
                 .action(move || (cb.toggle_shortcuts)())
