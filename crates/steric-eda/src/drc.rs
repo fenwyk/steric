@@ -12,6 +12,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 use steric_sim::{Axis, CircuitSpec, ClockTopology, MotionKind, Regime, RodRole};
 
+use crate::gdsii::{GdsiiExportOptions, Pdk2ProcessStack, audit_pdk2_2d_overlaps};
 use crate::mirror_pnr::RevCircuitAudit;
 use crate::pdk::{Pdk0Rules, Pdk2MemsRules};
 
@@ -549,6 +550,54 @@ pub fn run_pdk2_mems_drc(spec: &CircuitSpec, rules: Pdk2MemsRules) -> Vec<DrcIss
         }
     }
 
+    issues
+}
+
+/// Runs `PDK-2` MEMS DRC plus real 2D inter-polygon mask overlap checks for a specific foundry
+/// [`Pdk2ProcessStack`] (`MultiPolySurface` vs. `PlanarSoi`).
+#[must_use]
+pub fn run_pdk2_mems_drc_for_stack(
+    spec: &CircuitSpec,
+    rules: Pdk2MemsRules,
+    stack: Pdk2ProcessStack,
+) -> Vec<DrcIssue> {
+    let mut issues = run_pdk2_mems_drc(spec, rules);
+    let opts = GdsiiExportOptions {
+        rules,
+        stack,
+        ..GdsiiExportOptions::for_spec(spec)
+    };
+    let overlap = audit_pdk2_2d_overlaps(spec, &opts);
+    if overlap.planar_xy_crossovers > 0 {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Error,
+            rule: "mems-planar-soi-crossover".to_owned(),
+            message: format!(
+                "{} X/Y shuttle crossovers share Layer 1/0 on Planar SOI (would weld shuttles together; switch to Multi-Poly Surface stack)",
+                overlap.planar_xy_crossovers
+            ),
+        });
+    }
+    if overlap.same_layer_shuttle_overlaps > 0 {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Error,
+            rule: "mems-same-layer-short".to_owned(),
+            message: format!(
+                "{} same-layer structural shuttle overlaps detected in 2D mask projection",
+                overlap.same_layer_shuttle_overlaps
+            ),
+        });
+    }
+    if overlap.flexure_comb_overlaps > 0 {
+        issues.push(DrcIssue {
+            severity: DrcSeverity::Warning,
+            rule: "mems-2d-flexure-comb-overlap".to_owned(),
+            message: format!(
+                "{} drawn folded-beam flexure or comb-drive footprints overlap neighboring shuttles in 2D",
+                overlap.flexure_comb_overlaps
+            ),
+        });
+    }
     issues
 }
 

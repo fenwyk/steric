@@ -17,7 +17,7 @@ use crate::theme::{DEFAULT_ACCENT_COLOR, format_hex_color, parse_hex_color};
 
 const MATERIAL_OPTIONS: &[&str] = &["Diamond (nm)", "Silicon MEMS (µm)", "Polymer (mm)"];
 const SPEED_OPTIONS: &[&str] = &["Slow", "1×", "Fast"];
-const COLOR_OPTIONS: &[&str] = &["Logic", "Phase", "Stress", "Heat"];
+const COLOR_OPTIONS: &[&str] = &["Logic", "Phase", "Stress", "Heat", "Jam Margin"];
 
 /// Action callbacks wired into the Preferences modal.
 #[derive(Clone)]

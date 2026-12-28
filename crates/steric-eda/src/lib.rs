@@ -29,18 +29,21 @@ pub use autonomous_computer::{
 };
 pub use drc::{
     DrcIssue, DrcSeverity, DualRailBalanceReport, LayoutStats, audit_dual_rail_balance,
-    compute_layout_stats, run_full_drc, run_pdk2_mems_drc, run_reversible_drc,
+    compute_layout_stats, run_full_drc, run_pdk2_mems_drc, run_pdk2_mems_drc_for_stack,
+    run_reversible_drc,
 };
 pub use export::{
-    SplitPlateSummary, StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh,
-    compute_split_plate_bom, export_ascii_stl, export_clearance_coupon_stl,
-    export_printable_assembly_stl, export_split_plates_stl,
+    AssemblyGuideStep, SplitPlateSummary, StlExportOptions, StlMeshAudit, audit_ascii_stl_mesh,
+    build_assembly_guide, compute_split_plate_bom, export_ascii_stl, export_clearance_coupon_stl,
+    export_printable_assembly_stl, export_split_plates_stl, format_assembly_guide_md,
 };
 pub use gdsii::{
     DATATYPE_DEFAULT, GDSII_DB_UNIT_M, GDSII_USER_UNIT_IN_DB, GDSII_VERSION_6, GdsiiAudit,
     GdsiiError, GdsiiExportOptions, GdsiiLayerStats, LAYER_BOND_PADS, LAYER_COMB_DRIVES,
-    LAYER_DEVICE_SI, LAYER_FLEXURES, LAYER_RELEASE_VIAS, PDK2_ALL_LAYERS, decode_gds_real8,
-    encode_gds_real8, export_pdk2_gdsii, export_pdk2_svg_masks, parse_and_validate_gdsii,
+    LAYER_DEVICE_SI, LAYER_FLEXURES, LAYER_METAL_BUS, LAYER_POLY2, LAYER_RELEASE_VIAS,
+    PDK2_ALL_LAYERS, PDK2_MULTIPOLY_LAYERS, Pdk2OverlapAudit, Pdk2ProcessStack,
+    audit_pdk2_2d_overlaps, decode_gds_real8, encode_gds_real8, export_pdk2_gdsii,
+    export_pdk2_svg_masks, parse_and_validate_gdsii,
 };
 pub use janus::{CompiledJanus, JANUS_TEMPLATES, JanusError, JanusTemplate, compile_janus};
 pub use memory::{
@@ -68,7 +71,7 @@ pub use pendulum_asm::{
 pub use place_route::{SynthesizedLayout, place_and_route};
 pub use project::{
     PROJECT_SCHEMA_VERSION, ProjectCameraBookmark, ProjectError, ProjectSource, ProjectSourceKind,
-    ProjectSweepCache, ProjectViewState, StericProjectBundle,
+    ProjectStorySlide, ProjectSweepCache, ProjectViewState, StericProjectBundle,
 };
 pub use report::{
     EngineeringPackageOptions, EngineeringReport, PresetAuditEntry, PresetAuditSummary,
@@ -102,6 +105,7 @@ pub use streaming_cpu::{
 pub use verilog::{
     CompiledVerilog, VERILOG_TEMPLATES, VerilogCompileError, VerilogCompileOptions,
     VerilogTemplate, compile_verilog_to_circuit, compile_verilog_to_netlist,
+    extract_verilog_net_source_lines,
 };
 
 use steric_sim::{CircuitSpec, MaterialPreset};

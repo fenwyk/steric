@@ -16,6 +16,8 @@ use steric_sim::MaterialPreset;
 /// Selection emitted when a user picks a card inside the New Circuit Wizard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WizardChoice {
+    /// Start a blank 2.5D mechanical grid canvas ready for direct rod & lock authoring.
+    BlankGrid,
     /// Load a built-in circuit preset by its `WorkbenchCircuit::ALL` index and recommended scale.
     Preset {
         /// Index into `WorkbenchCircuit::ALL`.
@@ -106,6 +108,13 @@ const FAB_AND_SCALE_CARDS: &[WizardCard] = &[
 ];
 
 const LOGIC_AND_CODE_CARDS: &[WizardCard] = &[
+    WizardCard {
+        title: "Blank Mechanical Grid (Direct Sandbox)",
+        subtitle: "Start on an empty snapped 2.5D grid — draw X/Y rods, place steric locks, poke interlocks, or stamp standard cells.",
+        tag: "Sandbox · Draw",
+        tag_variant: BadgeVariant::Success,
+        choice: WizardChoice::BlankGrid,
+    },
     WizardCard {
         title: "4-Bit Shift Register (PDK-0)",
         subtitle: "Compact 4-phase mechanical register ideal for learning steric locks and inspecting contacts up close.",

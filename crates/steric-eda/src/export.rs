@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
 use std::fmt::Write;
 
-use steric_sim::{Axis, CircuitSpec, MotionKind};
+use steric_sim::{Axis, CircuitSpec, MotionKind, RodRole};
 
 /// Configuration for printable 3D macro assembly STL export.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -32,6 +32,9 @@ pub struct StlExportOptions {
     /// Emit a companion `plate_clearance_coupon.stl` (`0.15 / 0.25 / 0.35 mm` rod-clearance gauge
     /// block + matching test slider) alongside `--split-plates` kits (default `true`).
     pub include_clearance_coupon: bool,
+    /// Emboss raised 3D relief pin labels (`A`, `B`, `OUT`, `BASE`, `CAP`) onto printable rods
+    /// and frame rails in `--split-plates` kits (default `true`).
+    pub emboss_pin_labels: bool,
 }
 
 impl Default for StlExportOptions {
@@ -45,8 +48,165 @@ impl Default for StlExportOptions {
             cylinder_sides: 16,
             elephant_foot_chamfer_mm: 0.30,
             include_clearance_coupon: true,
+            emboss_pin_labels: true,
         }
     }
+}
+
+/// One numbered step in an auto-generated desktop 3D-print mechanical assembly guide.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssemblyGuideStep {
+    /// 1-based step index (`1..=5`).
+    pub step_number: usize,
+    /// Short plain-language step title.
+    pub title: String,
+    /// Which printable STL plate(s) are used in this step.
+    pub plate_name: String,
+    /// Concise part summary (counts, embossed pin tags, or clock phase count).
+    pub parts_summary: String,
+    /// Step-by-step hands-on bench assembly instructions.
+    pub instructions: String,
+    /// Recommended 3D viewport `explode_factor` (`0.0..=1.0`) when highlighting this step.
+    pub recommended_explode: f32,
+}
+
+/// Builds a 5-step numbered physical assembly guide tailored to `spec` and `opts`.
+#[must_use]
+pub fn build_assembly_guide(spec: &CircuitSpec, opts: StlExportOptions) -> Vec<AssemblyGuideStep> {
+    let x_rods = spec.rods.iter().filter(|r| r.axis == Axis::X).count();
+    let y_rods = spec.rods.iter().filter(|r| r.axis == Axis::Y).count();
+    let z_rods = spec.rods.iter().filter(|r| r.axis == Axis::Z).count();
+    let has_rotary = spec
+        .rods
+        .iter()
+        .any(|r| !matches!(r.motion, MotionKind::Linear(_)));
+    let phases = spec.clock.num_phases().max(1);
+
+    let io_tags: Vec<String> = spec
+        .rods
+        .iter()
+        .filter(|r| matches!(r.role, RodRole::Input | RodRole::Output))
+        .take(6)
+        .map(|r| short_pin_tag(&r.name))
+        .collect();
+    let io_summary = if io_tags.is_empty() {
+        "All sliding rods".to_owned()
+    } else {
+        format!("Embossed tags: {}", io_tags.join(", "))
+    };
+
+    vec![
+        AssemblyGuideStep {
+            step_number: 1,
+            title: "Base Frame & Guide Channels".to_owned(),
+            plate_name: "plate_frame.stl · plate_clearance_coupon.stl".to_owned(),
+            parts_summary: format!(
+                "1 base frame (BASE) · 4 alignment dowels · {:.2} mm clearance",
+                opts.clearance_mm
+            ),
+            instructions: format!(
+                "Place the BASE perimeter frame flat on your workbench with the 4 corner snap-fit dowels pointing up. Test one spare rod from plate_rods.stl in the guide slots to confirm smooth zero-bind glide at {:.2} mm clearance.",
+                opts.clearance_mm
+            ),
+            recommended_explode: 0.0,
+        },
+        AssemblyGuideStep {
+            step_number: 2,
+            title: "Seat Lower X-Axis Rods".to_owned(),
+            plate_name: "plate_rods.stl".to_owned(),
+            parts_summary: format!("{x_rods} X-axis rods · {io_summary}"),
+            instructions: "Drop each X-axis rod into its lower horizontal channel with interlock knobs facing +Z (upward) and embossed input/output labels readable from above. Slide each rod end-to-end once to clear any stray print wisps.".to_owned(),
+            recommended_explode: 0.35,
+        },
+        AssemblyGuideStep {
+            step_number: 3,
+            title: if has_rotary {
+                "Upper Y-Axis Rods & Rotary Linkages".to_owned()
+            } else {
+                "Upper Y-Axis Rods & Steric Interlocks".to_owned()
+            },
+            plate_name: if has_rotary {
+                "plate_rods.stl · plate_cranks_pins.stl".to_owned()
+            } else {
+                "plate_rods.stl".to_owned()
+            },
+            parts_summary: format!(
+                "{y_rods} Y-axis rods · {z_rods} Z couplers · {} interlocks",
+                spec.interlocks.len()
+            ),
+            instructions: if has_rotary {
+                "Seat the upper Y-axis rods across the lower tier, insert cylindrical pivot pins into anchor bosses, and snap the swinging 4-bar crank arms over the wrist pins.".to_owned()
+            } else {
+                "Seat the upper Y-axis cross-rods into their perpendicular guide channels so opposing steric knobs clear when inputs are 0 and block cleanly when inputs are 1.".to_owned()
+            },
+            recommended_explode: 0.65,
+        },
+        AssemblyGuideStep {
+            step_number: 4,
+            title: "Install Side Camshaft & Hand Crank".to_owned(),
+            plate_name: "plate_camshaft.stl".to_owned(),
+            parts_summary: format!("{phases}-phase keyed camshaft · eccentric lobes · hand crank"),
+            instructions: format!(
+                "Thread the {phases}-phase eccentric cam lobes onto the keyed axle in ascending φ0..φ{} order, drop the shaft into the -X bearing cradles, and press-fit the offset hand crank onto the outer journal.",
+                phases.saturating_sub(1)
+            ),
+            recommended_explode: 0.85,
+        },
+        AssemblyGuideStep {
+            step_number: 5,
+            title: "Snap Top Cap & Hand-Crank Bench Test".to_owned(),
+            plate_name: "plate_frame.stl (CAP)".to_owned(),
+            parts_summary: format!("1 top retaining cap (CAP) · {} total rods", spec.rods.len()),
+            instructions: "Align the CAP frame collars over the 4 tapered corner dowels and press down evenly until seated. Turn the hand crank 360° slowly while toggling embossed input rods to verify smooth, jam-free truth-table operation.".to_owned(),
+            recommended_explode: 1.0,
+        },
+    ]
+}
+
+/// Formats a markdown desktop-fab assembly manual (`ASSEMBLY_GUIDE.md`) suitable for inclusion
+/// in Engineering Review & Print Packages.
+#[must_use]
+pub fn format_assembly_guide_md(spec: &CircuitSpec, opts: StlExportOptions) -> String {
+    let mut md = String::with_capacity(2048);
+    let _ = writeln!(md, "# {} — Desktop 3D-Print Assembly Guide\n", spec.name);
+    let _ = writeln!(
+        md,
+        "- **Scale:** {:.1} mm / stroke · **Channel clearance:** {:.2} mm · **Elephant-foot chamfer:** {:.2} mm",
+        opts.mm_per_stroke, opts.clearance_mm, opts.elephant_foot_chamfer_mm
+    );
+    let _ = writeln!(
+        md,
+        "- **Parts:** {} rods · {} interlocks · {}-phase clock · **Embossed pin labels:** {}\n",
+        spec.rods.len(),
+        spec.interlocks.len(),
+        spec.clock.num_phases().max(1),
+        if opts.emboss_pin_labels {
+            "Enabled"
+        } else {
+            "Off"
+        }
+    );
+    let _ = writeln!(md, "## Pre-Print 30-Second Calibration Checklist\n");
+    let _ = writeln!(
+        md,
+        "1. Print `plate_clearance_coupon.stl` first (~15 min, 0.20 mm layer height, no supports)."
+    );
+    let _ = writeln!(
+        md,
+        "2. Test the slider in the `0.15 / 0.25 / 0.35 mm` gauge channels and note the tightest smooth-gliding slot."
+    );
+    let _ = writeln!(
+        md,
+        "3. Tilt the coupon until the slider breaks free (~14°–22° for PLA) and enter both values in the Steric Fab Calibration Wizard to confirm Jam Margin.\n"
+    );
+    let _ = writeln!(md, "## Step-by-Step Mechanical Assembly\n");
+    for step in build_assembly_guide(spec, opts) {
+        let _ = writeln!(md, "### Step {}: {}\n", step.step_number, step.title);
+        let _ = writeln!(md, "- **Plate:** `{}`", step.plate_name);
+        let _ = writeln!(md, "- **Parts:** {}", step.parts_summary);
+        let _ = writeln!(md, "- **Instructions:** {}\n", step.instructions);
+    }
+    md
 }
 
 /// Watertight manifold and bounding-box verification report for an exported ASCII STL plate.
@@ -878,6 +1038,7 @@ pub fn export_split_plates_stl(
         // Attach all interlock knobs belonging to this rod, flipping -Z knobs to +Z so every rod
         // prints flat on its smooth back with zero overhangs!
         let mut rod_lat_extent = w_mm.max(0.5 * s);
+        let mut knob_spans_mm: Vec<(f32, f32)> = Vec::new();
         for k in spec.knobs.iter().filter(|k| k.rod == idx) {
             let axial_stroke = match r.axis {
                 Axis::X => k.local_offset[0],
@@ -903,8 +1064,33 @@ pub fn export_split_plates_stl(
                 knob_z_mm,
             ];
             write_box_stl(&mut rods_stl, kc, [k_ax_size, k_lat_size, kh]);
+            knob_spans_mm.push((
+                axial_stroke * s - 0.5 * k_ax_size - 0.35,
+                axial_stroke * s + 0.5 * k_ax_size + 0.35,
+            ));
             rod_lat_extent =
                 rod_lat_extent.max(0.5 * w_mm + lateral_stroke.abs() * s + 0.5 * k_lat_size);
+        }
+
+        // Emboss raised 3D pin tag on top of Input/Output rods in the widest knob-free span.
+        if opts.emboss_pin_labels && matches!(r.role, RodRole::Input | RodRole::Output) {
+            let tag = short_pin_tag(&r.name);
+            if let Some((span_lo, span_hi)) = longest_clear_span(0.4, len_mm - 0.4, &knob_spans_mm)
+            {
+                let span_len = span_hi - span_lo;
+                if span_len >= 1.8 && w_mm >= 0.7 {
+                    write_embossed_text_stl(
+                        &mut rods_stl,
+                        &tag,
+                        cur_x_mm + 0.5 * (span_lo + span_hi),
+                        cur_y_mm + 0.5 * w_mm,
+                        h_mm,
+                        (span_len * 0.85).min(9.0),
+                        (w_mm * 0.72).min(2.6),
+                        0.45,
+                    );
+                }
+            }
         }
 
         cur_x_mm += len_mm + bed_gap_mm;
@@ -1203,6 +1389,34 @@ pub fn export_split_plates_stl(
         );
     }
 
+    // Emboss raised orientation labels (`BASE` / `CAP`) onto front frame rails.
+    if opts.emboss_pin_labels {
+        let rail_top_z = (zb + 0.5 * plate_t) * s;
+        let rail_y = (fy0 + 0.5 * rail_w) * s;
+        let max_rail_txt_w = (fw * s * 0.45).clamp(4.0, 14.0);
+        let max_rail_txt_h = (rail_w * s * 0.58).clamp(1.2, 2.4);
+        write_embossed_text_stl(
+            &mut frame_stl,
+            "BASE",
+            fcx * s,
+            rail_y,
+            rail_top_z,
+            max_rail_txt_w,
+            max_rail_txt_h,
+            0.45,
+        );
+        write_embossed_text_stl(
+            &mut frame_stl,
+            "CAP",
+            cap_offset_x + fcx * s,
+            cap_offset_y + rail_y,
+            cap_t,
+            max_rail_txt_w,
+            max_rail_txt_h,
+            0.45,
+        );
+    }
+
     // Slotted guide floors + side guide rails / anchor pads seated onto the bottom frame.
     if has_rotary {
         for g in &spec.guides {
@@ -1390,6 +1604,142 @@ pub fn export_split_plates_stl(
     }
 
     plates
+}
+
+fn short_pin_tag(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .take(4)
+        .collect();
+    if cleaned.is_empty() {
+        "IO".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+fn longest_clear_span(lo: f32, hi: f32, blocked: &[(f32, f32)]) -> Option<(f32, f32)> {
+    if hi <= lo {
+        return None;
+    }
+    let mut intervals: Vec<(f32, f32)> = blocked
+        .iter()
+        .copied()
+        .filter(|&(a, b)| b > lo && a < hi)
+        .map(|(a, b)| (a.max(lo), b.min(hi)))
+        .collect();
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut best: Option<(f32, f32)> = None;
+    let mut cursor = lo;
+    for (a, b) in intervals {
+        if a > cursor {
+            let cand = (cursor, a);
+            if best.is_none_or(|prev| (cand.1 - cand.0) > (prev.1 - prev.0)) {
+                best = Some(cand);
+            }
+        }
+        cursor = cursor.max(b);
+    }
+    if hi > cursor {
+        let cand = (cursor, hi);
+        if best.is_none_or(|prev| (cand.1 - cand.0) > (prev.1 - prev.0)) {
+            best = Some(cand);
+        }
+    }
+    best
+}
+
+/// Compact 3×5 bitmap font (row 0 = top, bit 2 = left column, bit 0 = right column).
+fn glyph_3x5(ch: char) -> [u8; 5] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' | '0' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b111, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b110, 0b001, 0b010, 0b100, 0b111],
+        '3' => [0b110, 0b001, 0b010, 0b001, 0b110],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b110, 0b001, 0b110],
+        '6' => [0b011, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b110],
+        _ => [0b000, 0b000, 0b111, 0b000, 0b000],
+    }
+}
+
+/// Emits watertight 2-manifold raised 3D relief text onto a horizontal `+Z` surface at `base_z_mm`.
+/// Each pixel prism is shrunk slightly (`0.88×`) inside its cell pitch so adjacent pixels never
+/// create non-manifold coincident edges in STL audits, while embedding `0.10 mm` into `base_z_mm`
+/// for clean slicer fusion.
+#[allow(clippy::too_many_arguments)]
+fn write_embossed_text_stl(
+    out: &mut String,
+    text: &str,
+    center_x_mm: f32,
+    center_y_mm: f32,
+    base_z_mm: f32,
+    max_len_mm: f32,
+    max_h_mm: f32,
+    relief_h_mm: f32,
+) {
+    let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if chars.is_empty() || max_len_mm <= 0.4 || max_h_mm <= 0.4 || relief_h_mm <= 0.05 {
+        return;
+    }
+    let total_cols = chars.len() * 4 - 1;
+    let pitch = (max_len_mm / total_cols as f32).min(max_h_mm / 5.0);
+    if pitch < 0.08 {
+        return;
+    }
+    let pix = pitch * 0.88;
+    let embed = 0.10_f32.min(base_z_mm * 0.4);
+    let total_z = relief_h_mm + embed;
+    let z_center = base_z_mm - embed + 0.5 * total_z;
+    let total_w = total_cols as f32 * pitch;
+    let total_h = 5.0 * pitch;
+    let x0 = center_x_mm - 0.5 * total_w;
+    let y0 = center_y_mm - 0.5 * total_h;
+
+    for (ci, &ch) in chars.iter().enumerate() {
+        let rows = glyph_3x5(ch);
+        let col_base = ci * 4;
+        for (ri, &bits) in rows.iter().enumerate() {
+            let py = y0 + (4 - ri) as f32 * pitch + 0.5 * pitch;
+            for col in 0..3 {
+                if (bits & (1 << (2 - col))) != 0 {
+                    let px = x0 + (col_base + col) as f32 * pitch + 0.5 * pitch;
+                    write_box_stl(out, [px, py, z_center], [pix, pix, total_z]);
+                }
+            }
+        }
+    }
 }
 
 fn sanitize_stl_name(name: &str) -> String {
@@ -1786,6 +2136,40 @@ mod tests {
                 a_chamf.triangle_count,
                 a_plain.triangle_count
             );
+
+            // Confirm embossed pin & frame labels emit watertight manifold relief geometry.
+            let unembossed = export_split_plates_stl(
+                spec,
+                StlExportOptions {
+                    emboss_pin_labels: false,
+                    ..opts
+                },
+            );
+            let a_emb_frame = audit_ascii_stl_mesh(&plates["plate_frame.stl"]);
+            let a_raw_frame = audit_ascii_stl_mesh(&unembossed["plate_frame.stl"]);
+            assert!(
+                a_emb_frame.is_watertight_manifold()
+                    && a_emb_frame.triangle_count > a_raw_frame.triangle_count,
+                "{label}: embossed plate_frame.stl should be watertight with more triangles ({} > {})",
+                a_emb_frame.triangle_count,
+                a_raw_frame.triangle_count
+            );
         }
+    }
+
+    #[test]
+    fn assembly_guide_generates_five_steps_and_markdown_manual() {
+        let fredkin =
+            build_reversible_fredkin_gate(MaterialPreset::PolymerMm, [true, true, false], 300.0);
+        let opts = StlExportOptions::default();
+        let steps = build_assembly_guide(&fredkin, opts);
+        assert_eq!(steps.len(), 5);
+        assert_eq!(steps[0].step_number, 1);
+        assert_eq!(steps[4].step_number, 5);
+        let md = format_assembly_guide_md(&fredkin, opts);
+        assert!(md.contains("Desktop 3D-Print Assembly Guide"));
+        assert!(md.contains("Step 1:"));
+        assert!(md.contains("Step 5:"));
+        assert!(md.contains("plate_clearance_coupon.stl"));
     }
 }

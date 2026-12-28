@@ -1,11 +1,16 @@
 //! `steric-app`: Interactive 3D CAD workbench for nanomechanical & macro rod logic.
 
+mod authoring;
 mod camera;
 mod command_palette;
+mod cross_probe;
+mod debugger_ui;
 mod drawer;
 mod drc_panel;
 mod export_dialog;
+mod fab_maker;
 mod icons;
+mod inspector_edit;
 mod mechanism_panel;
 mod menu;
 mod mesh;
@@ -17,7 +22,9 @@ mod playbook_hud;
 mod preferences;
 mod prefs_dialog;
 mod renderer;
+mod research_bench;
 mod shortcuts_dialog;
+mod testbench;
 mod theme;
 mod verilog_ui;
 mod viewport_hud;
@@ -54,13 +61,15 @@ use lumina_ui::widgets::{
 };
 use steric_eda::{
     AutonomousComputerOptions, DrcIssue, DrcSeverity, GdsiiExportOptions, JANUS_TEMPLATES,
-    MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, PendulumCoreControl, PendulumProgram,
-    PendulumState, ProjectCameraBookmark, ProjectSource, ProjectSourceKind, ProjectSweepCache,
-    ProjectViewState, RevSramOptions, SequentialPdk, StericProjectBundle, StlExportOptions,
-    StreamingComputerOptions, StreamingCpuOptions, VERILOG_TEMPLATES, VerilogCompileOptions,
-    assemble_pendulum, compile_janus, compile_verilog_to_circuit, compute_layout_stats,
-    compute_split_plate_bom, disassemble_pendulum_instr, export_pdk2_gdsii, export_pdk2_svg_masks,
-    export_printable_assembly_stl, export_split_plates_stl, generate_engineering_report,
+    MirrorLayout, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk2ProcessStack, PendulumCoreControl,
+    PendulumProgram, PendulumState, ProjectCameraBookmark, ProjectSource, ProjectSourceKind,
+    ProjectStorySlide, ProjectSweepCache, ProjectViewState, RevSramOptions, SequentialPdk,
+    StericProjectBundle, StlExportOptions, StreamingComputerOptions, StreamingCpuOptions,
+    VERILOG_TEMPLATES, VerilogCompileOptions, assemble_pendulum, audit_pdk2_2d_overlaps,
+    build_assembly_guide, compile_janus, compile_verilog_to_circuit, compute_layout_stats,
+    compute_split_plate_bom, disassemble_pendulum_instr, export_clearance_coupon_stl,
+    export_pdk2_gdsii, export_pdk2_svg_masks, export_printable_assembly_stl,
+    export_split_plates_stl, format_assembly_guide_md, generate_engineering_report,
     parse_and_validate_gdsii, run_basic_drc, synthesize_alu_cpu_4bit,
     synthesize_autonomous_computer, synthesize_counter_2bit, synthesize_counter_2bit_pdk1,
     synthesize_cuccaro_adder_4bit, synthesize_full_adder, synthesize_pendulum_program_core,
@@ -71,22 +80,36 @@ use steric_eda::{
 use steric_eda::{EngineeringPackageOptions, ReviewRenderSnapshots};
 use steric_sim::{
     AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
-    GpuWorldState, HexapodPhase, HexapodSnapshot, LANDAUER_LIMIT_KT, MaterialPreset,
-    MechanismSnapshot, PortMetadata, PresetCircuit, Regime, RodRole, RodSnapshot, SimWorld,
-    StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv,
-    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
-    build_reversible_pipelined_ring, format_energy_si, format_force_si, format_freq_si,
-    format_length_si, thermal_sweep_to_csv,
+    GpuWorldState, HexapodPhase, HexapodSnapshot, JamMarginReport, JamMarginSweepConfig,
+    LANDAUER_LIMIT_KT, MaterialPreset, MechanismSnapshot, MemsCoating, PortMetadata, PresetCircuit,
+    Regime, RodRole, RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame,
+    adiabatic_sweep_to_csv, analyze_mems_reliability, build_merkle_rotary_shift_register,
+    build_preset_circuit, build_reversible_fredkin_gate, build_reversible_pipelined_ring,
+    calibrate_from_maker_wizard, format_energy_si, format_force_si, format_freq_si,
+    format_length_si, run_jam_margin_sweep, thermal_sweep_to_csv,
 };
 
+use crate::authoring::{
+    BuiltinCellKind, GRID_SNAP_STROKES, LockPolarity, RodEdit, StericCell, UndoHistory,
+    ViewportTool, X_PLANE_Z, Y_PLANE_Z, add_snapped_rod, apply_rod_edit, build_blank_grid_spec,
+    build_builtin_cell, compute_ghost_rod, find_nearest_crossing, intersect_z_plane,
+    place_or_cycle_interlock, project_ray_onto_rod_axis, snap_to_grid, stamp_cell_into_spec,
+    viewport_ray,
+};
 use crate::camera::{CameraBookmark, CameraPreset};
 use crate::command_palette::{CommandId, CommandPaletteState, build_command_palette_modal};
+use crate::cross_probe::{SourceMap, SourceOriginKind, build_cross_probe_bar};
+use crate::debugger_ui::{
+    DebuggerCallbacks, DebuggerSnapshot, HotRodAttribution, build_time_travel_debugger_panel,
+};
 use crate::drawer::{
     DrawerActions, DrawerData, FabSummaryData, FlywheelData, PinnedChannelTrace, RibbonSample,
     build_analysis_tab, build_drawer_mode_badge, build_drawer_shell,
 };
 use crate::drc_panel::{DrcQuickFix, build_drc_findings_body};
 use crate::export_dialog::{ExportDialogCallbacks, ExportDialogState, build_export_modal};
+use crate::fab_maker::{FabMakerCallbacks, FabMakerSnapshot, build_fab_maker_panel};
+use crate::inspector_edit::{build_cell_palette_card, build_rod_editor_section};
 use crate::mechanism_panel::{
     MechanismArchetype, build_attached_mechanism, build_mechanism_composer_card,
     candidate_drive_rods,
@@ -103,14 +126,20 @@ use crate::playbook_hud::{PlaybookCallbacks, PlaybookProgress, build_playbook_ca
 use crate::preferences::{ThemeChoice, UserPreferences};
 use crate::prefs_dialog::{PrefsDialogCallbacks, PrefsDialogState, build_preferences_modal};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
+use crate::research_bench::{
+    ExperimentRunSnapshot, ResearchBenchCallbacks, ResearchBenchSnapshot,
+    build_research_bench_panel, evaluate_experiment_snapshot,
+};
 use crate::shortcuts_dialog::build_shortcuts_modal;
+use crate::testbench::{TestbenchReport, build_testbench_panel, run_physics_testbench};
 use crate::verilog_ui::{
     VerilogCompileStatus, VerilogTabProps, build_verilog_tab, install_verilog_highlighter,
     line_col_to_byte_range,
 };
 use crate::viewport_hud::{
-    RodContextCallbacks, RodContextMenu, build_color_legend_hud, build_isolation_banner,
-    build_rod_context_menu,
+    RodContextCallbacks, RodContextMenu, ToolStripCallbacks, ToolStripState,
+    build_color_legend_hud, build_isolation_banner, build_rod_context_menu,
+    build_tactile_poke_banner, build_viewport_tool_strip,
 };
 use crate::worker::{WorkbenchWorker, WorkerPayload};
 
@@ -390,9 +419,11 @@ impl WorkbenchCircuit {
 /// Active custom Pendulum reversible assembly session bound to a 2-Tier 3D Mirror core.
 struct PendulumSession {
     program: PendulumProgram,
+    source_lines: Vec<usize>,
     layout: MirrorLayout,
     initial_state: PendulumState,
     state: PendulumState,
+    prev_state: Option<PendulumState>,
     net_steps: i64,
     total_steps: u64,
     last_ancilla_q: Option<f64>,
@@ -491,6 +522,39 @@ struct WorkbenchState {
     press_pos: [f32; 2],
     last_pos: [f32; 2],
     drag_distance: f32,
+
+    // Phase-1 direct mechanical authoring, tactile poke/crank, and undo/redo history.
+    active_tool: ViewportTool,
+    draw_axis: Axis,
+    draw_role: RodRole,
+    draw_phase: usize,
+    lock_polarity: LockPolarity,
+    undo_history: UndoHistory,
+    draw_drag_start_xy: Option<[f32; 2]>,
+    poke_drag: Option<(usize, f64, f64)>,
+    crank_dragging: bool,
+    last_rename_rod_idx: Option<usize>,
+
+    // Phase-2 bidirectional source cross-probing & truth-table physics testbench.
+    source_map: Option<SourceMap>,
+    active_probe_line: Option<usize>,
+    verilog_oracle_netlist: Option<steric_eda::Netlist>,
+    testbench_report: Option<TestbenchReport>,
+
+    // Phase-3 maker desktop fab loop (jam-margin sweep, 30s printer calibration, assembly guide).
+    jam_margin_report: Option<JamMarginReport>,
+    jam_clearance_offset_mm: f64,
+    cal_clearance_mm: f32,
+    cal_slip_angle_deg: f64,
+    active_assembly_step: usize,
+
+    // Phase-4 honest PDK-2 MEMS realism, A/B experiment bench, and shareable WebGPU stories.
+    pdk2_stack: Pdk2ProcessStack,
+    mems_coating: MemsCoating,
+    ab_run_a: Option<ExperimentRunSnapshot>,
+    ab_run_b: Option<ExperimentRunSnapshot>,
+    story_slides: Vec<ProjectStorySlide>,
+    active_story_idx: Option<usize>,
 
     // Frame timing & throttled UI HUD refresh.
     last_frame: Instant,
@@ -779,6 +843,31 @@ impl WorkbenchState {
             press_pos: [0.0, 0.0],
             last_pos: [0.0, 0.0],
             drag_distance: 0.0,
+            active_tool: ViewportTool::Orbit,
+            draw_axis: Axis::X,
+            draw_role: RodRole::Logic,
+            draw_phase: 0,
+            lock_polarity: LockPolarity::BlockOnOne,
+            undo_history: UndoHistory::default(),
+            draw_drag_start_xy: None,
+            poke_drag: None,
+            crank_dragging: false,
+            last_rename_rod_idx: None,
+            source_map: None,
+            active_probe_line: None,
+            verilog_oracle_netlist: None,
+            testbench_report: None,
+            jam_margin_report: None,
+            jam_clearance_offset_mm: 0.0,
+            cal_clearance_mm: 0.25,
+            cal_slip_angle_deg: 18.0,
+            active_assembly_step: 0,
+            pdk2_stack: Pdk2ProcessStack::MultiPolySurface,
+            mems_coating: MemsCoating::FdtsSam,
+            ab_run_a: None,
+            ab_run_b: None,
+            story_slides: Vec::new(),
+            active_story_idx: None,
             last_frame: now,
             last_hud_sync: now,
             fps_smooth: 60.0,
@@ -878,6 +967,9 @@ impl WorkbenchState {
         }
         self.isolated_rods = None;
         self.isolation_summary = None;
+        self.active_probe_line = None;
+        self.last_rename_rod_idx = None;
+        self.jam_margin_report = None;
         self.context_menu = None;
         self.settings.isolated_phase = None;
         self.settings.rod_isolation_active = false;
@@ -919,10 +1011,66 @@ impl WorkbenchState {
 
     fn load_custom_spec(&mut self, spec: CircuitSpec, label: String) {
         self.pendulum = None;
+        self.undo_history.clear();
+        self.source_map = None;
+        self.verilog_oracle_netlist = None;
+        self.testbench_report = None;
         self.material = material_from_scale(spec.scale);
         self.custom_circuit_label = Some(label);
         self.custom_circuit_spec = Some(spec.clone());
         self.load_spec_into_world(spec, true, false);
+        self.sync_author_preview();
+    }
+
+    fn sync_author_preview(&mut self) {
+        let show_grid = matches!(
+            self.active_tool,
+            ViewportTool::DrawRod | ViewportTool::PlaceLock
+        ) || self.world.spec().rods.is_empty();
+        let grid_z = match self.active_tool {
+            ViewportTool::PlaceLock => 0.26,
+            _ => match self.draw_axis {
+                Axis::Y => Y_PLANE_Z,
+                Axis::X | Axis::Z => X_PLANE_Z,
+            },
+        };
+        let poke_marker = self
+            .world
+            .poke_readout()
+            .map(|r| (r.rod, r.target_q as f32, r.blocked));
+        if let Some(r) = self.renderer.as_mut() {
+            r.author_preview.show_grid = show_grid;
+            r.author_preview.grid_z = grid_z;
+            r.author_preview.poke_marker = poke_marker;
+            if self.active_tool != ViewportTool::DrawRod {
+                r.author_preview.ghost_rod = None;
+                r.author_preview.hover_grid_xy = None;
+            }
+            if self.active_tool != ViewportTool::PlaceLock {
+                r.author_preview.hover_crossing = None;
+            }
+        }
+    }
+
+    fn commit_authored_spec(
+        &mut self,
+        action_label: String,
+        new_spec: CircuitSpec,
+        next_sel: Option<usize>,
+    ) {
+        let before = self.world.spec().clone();
+        self.undo_history.push(action_label, before);
+        let label = self
+            .custom_circuit_label
+            .clone()
+            .unwrap_or_else(|| new_spec.name.clone());
+        self.pendulum = None;
+        self.custom_circuit_label = Some(label);
+        self.custom_circuit_spec = Some(new_spec.clone());
+        self.load_spec_into_world(new_spec, false, false);
+        self.settings.selected_rod = next_sel.filter(|&i| i < self.world.spec().rods.len());
+        self.last_rename_rod_idx = None;
+        self.sync_author_preview();
     }
 
     fn load_pendulum_session(&mut self, session: PendulumSession, label: String) {
@@ -1185,8 +1333,14 @@ impl WorkbenchState {
             .renderer
             .as_ref()
             .is_some_and(StericRenderer::has_gpu_sim)
-            && !self.world.has_coupled_actuators();
+            && !self.world.has_coupled_actuators()
+            && self.world.poke_handle().is_none();
         let mut gpu_substeps = 0_u32;
+
+        if self.world.poke_handle().is_some() && (!self.playing || self.scrub_index.is_some()) {
+            // Keep virtual-hand poke spring responsive even while simulation playback is paused.
+            self.world.step_n(36);
+        }
 
         if self.playing && self.scrub_index.is_none() {
             let sim_wall_dt = raw_wall_dt.min(0.025);
@@ -1227,6 +1381,7 @@ impl WorkbenchState {
                     sess.sampled_mid_cycle = true;
                 }
                 if cycle_idx > sess.last_cycle_index {
+                    sess.prev_state = Some(sess.state);
                     sess.state.step_arch(&sess.program.instructions);
                     sess.net_steps += i64::from(sess.state.dir);
                     sess.total_steps = sess.total_steps.saturating_add(1);
@@ -1236,6 +1391,13 @@ impl WorkbenchState {
                 }
                 self.pendulum = Some(sess);
             }
+        }
+
+        if let Some(r) = self.renderer.as_mut() {
+            r.author_preview.poke_marker = self
+                .world
+                .poke_readout()
+                .map(|p| (p.rod, p.target_q as f32, p.blocked));
         }
 
         let scrub = self
@@ -1316,6 +1478,14 @@ struct WorkbenchUi {
     pendulum_status: Signal<PendulumAsmStatus>,
     // Multi-level UX & workflow signals (Waves 1–3).
     workbench_mode: Signal<usize>,
+    author_studio_tab: Signal<usize>,
+    author_split: Signal<f32>,
+    testbench_scroll: ScrollController,
+    debugger_scroll: ScrollController,
+    fab_subtab: Signal<usize>,
+    cal_profile_field: TextFieldState,
+    story_title_field: TextFieldState,
+    story_caption_field: TextFieldState,
     cmd_palette: CommandPaletteState,
     new_circuit_open: Signal<bool>,
     new_circuit_scroll: ScrollController,
@@ -1324,6 +1494,8 @@ struct WorkbenchUi {
     mech_rod_select: SelectState,
     mech_kind_sig: Signal<usize>,
     mech_composer_open: Signal<bool>,
+    cell_palette_open: Signal<bool>,
+    rod_rename_field: TextFieldState,
     insp_rod_open: Signal<bool>,
     insp_energy_open: Signal<bool>,
     insp_cal_open: Signal<bool>,
@@ -1408,6 +1580,14 @@ impl WorkbenchUi {
             pendulum_template_open: Signal::new(false),
             pendulum_status: Signal::new(PendulumAsmStatus::Idle),
             workbench_mode: Signal::new(0_usize),
+            author_studio_tab: Signal::new(0_usize),
+            author_split: Signal::new(0.44_f32),
+            testbench_scroll: ScrollController::new(0.0, 0.0),
+            debugger_scroll: ScrollController::new(0.0, 0.0),
+            fab_subtab: Signal::new(0_usize),
+            cal_profile_field: TextFieldState::new("Prusa MK4 · Matte PLA"),
+            story_title_field: TextFieldState::new(""),
+            story_caption_field: TextFieldState::new(""),
             cmd_palette: CommandPaletteState::new(),
             new_circuit_open: Signal::new(false),
             new_circuit_scroll: ScrollController::new(0.0, 0.0),
@@ -1416,6 +1596,8 @@ impl WorkbenchUi {
             mech_rod_select: SelectState::new(Some(0)),
             mech_kind_sig: Signal::new(0_usize),
             mech_composer_open: Signal::new(false),
+            cell_palette_open: Signal::new(false),
+            rod_rename_field: TextFieldState::new(""),
             insp_rod_open: Signal::new(true),
             insp_energy_open: Signal::new(true),
             insp_cal_open: Signal::new(false),
@@ -1450,21 +1632,21 @@ impl WorkbenchUi {
     }
 
     fn open_verilog_editor(&self) {
+        self.author_studio_tab.set(0);
         self.workbench_mode.set(1);
-        self.drawer_tab.set(3);
-        if self.drawer_height.get_untracked() < 280.0 {
-            self.drawer_height.set(290.0);
-        }
-        self.drawer_open.set(true);
+        self.drawer_open.set(false);
     }
 
     fn open_pendulum_editor(&self) {
+        self.author_studio_tab.set(1);
         self.workbench_mode.set(1);
-        self.drawer_tab.set(5);
-        if self.drawer_height.get_untracked() < 290.0 {
-            self.drawer_height.set(310.0);
-        }
-        self.drawer_open.set(true);
+        self.drawer_open.set(false);
+    }
+
+    fn open_testbench(&self) {
+        self.author_studio_tab.set(2);
+        self.workbench_mode.set(1);
+        self.drawer_open.set(false);
     }
 
     fn open_drawer_tab(&self, tab: usize) {
@@ -1495,15 +1677,8 @@ fn switch_workbench_mode(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, 
             }
         }
         1 => {
-            // Author: focus Verilog RTL or Pendulum / Janus editor without discarding circuit.
-            let cur = ui.drawer_tab.get_untracked();
-            if cur != 3 && cur != 5 {
-                ui.drawer_tab.set(5);
-            }
-            if ui.drawer_height.get_untracked() < 290.0 {
-                ui.drawer_height.set(300.0);
-            }
-            ui.drawer_open.set(true);
+            // Author: open the full-height side-by-side Authoring Studio without discarding the circuit.
+            ui.drawer_open.set(false);
         }
         2 => {
             // Analyze: open Adiabatic Optimizer or Thermal Stability tab.
@@ -1555,12 +1730,231 @@ fn load_preset_circuit(
     ui.bump_circuit();
 }
 
+fn set_viewport_tool_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    tool: ViewportTool,
+) {
+    {
+        let mut st = state.borrow_mut();
+        st.active_tool = tool;
+        st.draw_drag_start_xy = None;
+        st.poke_drag = None;
+        st.crank_dragging = false;
+        st.world.clear_poke_handle();
+        st.sync_author_preview();
+    }
+    ui.bump_hud();
+}
+
+fn start_blank_grid_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let mat_idx = {
+        let mut st = state.borrow_mut();
+        let spec = build_blank_grid_spec(st.material);
+        st.pendulum = None;
+        st.active_source_kind = None;
+        st.undo_history.clear();
+        st.custom_circuit_label = Some("Blank Mechanical Grid".to_owned());
+        st.custom_circuit_spec = Some(spec.clone());
+        st.load_spec_into_world(spec, true, false);
+        st.active_tool = ViewportTool::DrawRod;
+        st.draw_axis = Axis::X;
+        st.draw_role = RodRole::Input;
+        st.draw_phase = 0;
+        if let Some(r) = st.renderer.as_mut() {
+            r.camera.target = glam::Vec3::new(2.0, 2.0, 0.26);
+            r.camera.yaw = -0.68;
+            r.camera.pitch = 0.88;
+            r.camera.distance = 16.0;
+        }
+        st.sync_author_preview();
+        material_to_select_index(st.material)
+    };
+    ui.circuit_select.set(None);
+    ui.material_select.set(Some(mat_idx));
+    ui.cell_palette_open.set(true);
+    ui.scrub_frac.set(1.0);
+    ui.toasts
+        .info("Blank 2.5D grid ready — drag to draw rods, press 4 to place locks, or stamp a cell");
+    ui.bump_circuit();
+}
+
+fn apply_rod_edit_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    rod_idx: usize,
+    edit: RodEdit,
+) {
+    let outcome = {
+        let mut st = state.borrow_mut();
+        let mut spec = st.world.spec().clone();
+        if let Some((next_sel, label)) = apply_rod_edit(&mut spec, rod_idx, edit) {
+            st.commit_authored_spec(label.clone(), spec, next_sel);
+            Some(label)
+        } else {
+            None
+        }
+    };
+    if let Some(msg) = outcome {
+        ui.toasts.info(msg);
+        ui.bump_circuit();
+    }
+}
+
+fn undo_edit_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let undone = {
+        let mut st = state.borrow_mut();
+        let cur = st.world.spec().clone();
+        if let Some((label, prev)) = st.undo_history.undo(cur) {
+            let next_sel = st
+                .settings
+                .selected_rod
+                .filter(|&i| i < prev.rods.len())
+                .or(if prev.rods.is_empty() { None } else { Some(0) });
+            st.pendulum = None;
+            st.custom_circuit_spec = Some(prev.clone());
+            st.custom_circuit_label = Some(prev.name.clone());
+            st.load_spec_into_world(prev, false, false);
+            st.settings.selected_rod = next_sel;
+            st.last_rename_rod_idx = None;
+            st.sync_author_preview();
+            Some(label)
+        } else {
+            None
+        }
+    };
+    if let Some(label) = undone {
+        ui.toasts.info(format!("Undid: {label}"));
+        ui.bump_circuit();
+    }
+}
+
+fn redo_edit_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let redone = {
+        let mut st = state.borrow_mut();
+        let cur = st.world.spec().clone();
+        if let Some((label, next)) = st.undo_history.redo(cur) {
+            let next_sel = st
+                .settings
+                .selected_rod
+                .filter(|&i| i < next.rods.len())
+                .or(if next.rods.is_empty() { None } else { Some(0) });
+            st.pendulum = None;
+            st.custom_circuit_spec = Some(next.clone());
+            st.custom_circuit_label = Some(next.name.clone());
+            st.load_spec_into_world(next, false, false);
+            st.settings.selected_rod = next_sel;
+            st.last_rename_rod_idx = None;
+            st.sync_author_preview();
+            Some(label)
+        } else {
+            None
+        }
+    };
+    if let Some(label) = redone {
+        ui.toasts.info(format!("Redid: {label}"));
+        ui.bump_circuit();
+    }
+}
+
+fn stamp_builtin_cell_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    kind: BuiltinCellKind,
+) {
+    let msg = {
+        let mut st = state.borrow_mut();
+        let cell = build_builtin_cell(kind, st.material);
+        let mut spec = st.world.spec().clone();
+        let (ids, msg) = stamp_cell_into_spec(&mut spec, &cell, None);
+        let next_sel = ids.first().copied();
+        st.commit_authored_spec(msg.clone(), spec, next_sel);
+        msg
+    };
+    ui.toasts.success(msg);
+    ui.bump_circuit();
+}
+
+fn save_cell_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (default_name, json_res) = {
+        let st = state.borrow();
+        let title = st.circuit_title();
+        let cell = StericCell::from_circuit_spec(st.world.spec(), &title);
+        let slug: String = title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        (format!("{slug}.steric-cell"), cell.to_json_pretty())
+    };
+    match json_res {
+        Ok(json) => match platform_io::save_text_file(
+            "Save Reusable Mechanical Cell (.steric-cell)",
+            &default_name,
+            "steric Cell",
+            "steric-cell",
+            "application/json",
+            &json,
+        ) {
+            Ok(Some(saved)) => {
+                ui.toasts.success(format!("Saved cell {saved}"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui.toasts.error(format!("Cell save failed: {err}"));
+            }
+        },
+        Err(err) => {
+            ui.toasts.error(err);
+        }
+    }
+}
+
+fn load_cell_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let st_c = Rc::clone(state);
+    let ui_c = ui.clone();
+    platform_io::open_source_file(
+        "Stamp Saved Mechanical Cell (.steric-cell)",
+        &["steric-cell", "json"],
+        move |res| match res {
+            Ok((_fname, raw)) => match StericCell::from_json(&raw) {
+                Ok(cell) => {
+                    let msg = {
+                        let mut st = st_c.borrow_mut();
+                        let mut spec = st.world.spec().clone();
+                        let (ids, msg) = stamp_cell_into_spec(&mut spec, &cell, None);
+                        let next_sel = ids.first().copied();
+                        st.commit_authored_spec(msg.clone(), spec, next_sel);
+                        msg
+                    };
+                    ui_c.toasts.success(msg);
+                    ui_c.bump_circuit();
+                }
+                Err(err) => {
+                    ui_c.toasts.error(format!("Invalid cell file: {err}"));
+                }
+            },
+            Err(err) => {
+                ui_c.toasts.error(format!("Could not read cell: {err}"));
+            }
+        },
+    );
+}
+
 fn apply_wizard_choice(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
     choice: WizardChoice,
 ) {
     match choice {
+        WizardChoice::BlankGrid => {
+            start_blank_grid_action(state, ui);
+        }
         WizardChoice::Preset {
             preset_idx,
             material,
@@ -1687,6 +2081,7 @@ fn build_project_bundle_snapshot(state: &WorkbenchState, ui: &WorkbenchUi) -> St
         ColorMode::Phase => "phase",
         ColorMode::Stress => "stress",
         ColorMode::Heat => "heat",
+        ColorMode::JamMargin => "jam_margin",
     };
     let cam_pose = state.renderer.as_ref().map(|r| {
         let bm = r.camera.to_bookmark("Active");
@@ -1733,6 +2128,7 @@ fn build_project_bundle_snapshot(state: &WorkbenchState, ui: &WorkbenchUi) -> St
         adiabatic: state.adiabatic_points.clone(),
         thermal: state.thermal_points.clone(),
     };
+    bundle.stories = state.story_slides.clone();
     bundle
 }
 
@@ -1753,6 +2149,7 @@ fn apply_loaded_project_bundle(
         "phase" => ColorMode::Phase,
         "stress" => ColorMode::Stress,
         "heat" => ColorMode::Heat,
+        "jam_margin" => ColorMode::JamMargin,
         _ => ColorMode::Logic,
     };
     if let Some(src) = &bundle.source {
@@ -1780,6 +2177,8 @@ fn apply_loaded_project_bundle(
         st.active_source_kind = bundle.source.as_ref().map(|s| s.kind);
         st.adiabatic_points = bundle.sweeps.adiabatic;
         st.thermal_points = bundle.sweeps.thermal;
+        st.story_slides = bundle.stories;
+        st.active_story_idx = (!st.story_slides.is_empty()).then_some(0);
         st.settings.color_mode = color_mode;
         st.settings.guide_alpha = bundle.view.guide_alpha.clamp(0.0, 0.65);
         st.settings.explode_factor = bundle.view.explode_factor.clamp(0.0, 1.0);
@@ -2137,6 +2536,15 @@ fn execute_palette_command(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
             ui.close_all_modals();
             ui.new_circuit_open.set(true);
         }
+        CommandId::NewBlankGrid => start_blank_grid_action(state, ui),
+        CommandId::ToolOrbit => set_viewport_tool_action(state, ui, ViewportTool::Orbit),
+        CommandId::ToolPoke => set_viewport_tool_action(state, ui, ViewportTool::Poke),
+        CommandId::ToolDrawRod => set_viewport_tool_action(state, ui, ViewportTool::DrawRod),
+        CommandId::ToolPlaceLock => set_viewport_tool_action(state, ui, ViewportTool::PlaceLock),
+        CommandId::UndoEdit => undo_edit_action(state, ui),
+        CommandId::RedoEdit => redo_edit_action(state, ui),
+        CommandId::SaveCellFile => save_cell_dialog(state, ui),
+        CommandId::LoadCellFile => load_cell_dialog(state, ui),
         CommandId::LoadAutonomousJanus => load_preset_circuit(
             state,
             ui,
@@ -2219,6 +2627,9 @@ fn execute_palette_command(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
             ui.color_select.set(Some(3));
             state.borrow_mut().settings.color_mode = ColorMode::Heat;
             ui.bump_hud();
+        }
+        CommandId::LensJamMargin => {
+            toggle_jam_heatmap_action(state, ui, true);
         }
         CommandId::CameraIso => {
             state.borrow_mut().apply_camera_preset(CameraPreset::Iso);
@@ -2312,6 +2723,16 @@ fn execute_palette_command(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
         CommandId::ModeAuthor => switch_workbench_mode(state, ui, 1),
         CommandId::ModeAnalyze => switch_workbench_mode(state, ui, 2),
         CommandId::ModeFab => switch_workbench_mode(state, ui, 3),
+        CommandId::OpenTestbench => {
+            ui.open_testbench();
+            ui.bump_hud();
+        }
+        CommandId::RunTestbench => {
+            ui.open_testbench();
+            run_testbench_action(state, ui);
+        }
+        CommandId::DebugStepForward => step_pendulum_signed(state, ui, 1, 1),
+        CommandId::DebugStepBack => step_pendulum_signed(state, ui, -1, 1),
         CommandId::RunAdiabaticSweep => {
             switch_workbench_mode(state, ui, 2);
             ui.drawer_tab.set(1);
@@ -2321,6 +2742,37 @@ fn execute_palette_command(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
             switch_workbench_mode(state, ui, 2);
             ui.drawer_tab.set(2);
             submit_thermal_sweep(state, ui);
+        }
+        CommandId::RunJamMarginSweep => {
+            switch_workbench_mode(state, ui, 3);
+            ui.fab_subtab.set(0);
+            run_jam_margin_sweep_action(state, ui, true);
+        }
+        CommandId::OpenPrinterCalibration => {
+            switch_workbench_mode(state, ui, 3);
+            ui.fab_subtab.set(1);
+            ui.bump_circuit();
+        }
+        CommandId::OpenAssemblyGuide => {
+            switch_workbench_mode(state, ui, 3);
+            ui.fab_subtab.set(2);
+            ui.bump_circuit();
+        }
+        CommandId::ExportClearanceCoupon => export_clearance_coupon_action(state, ui),
+        CommandId::OpenMemsReliability => {
+            switch_workbench_mode(state, ui, 3);
+            ui.fab_subtab.set(3);
+            ui.bump_circuit();
+        }
+        CommandId::OpenAbBench => {
+            switch_workbench_mode(state, ui, 2);
+            ui.open_drawer_tab(7);
+            ui.bump_circuit();
+        }
+        CommandId::RunAutoAbBenchmark => {
+            switch_workbench_mode(state, ui, 2);
+            ui.open_drawer_tab(7);
+            run_auto_ab_adiabatic_action(state, ui);
         }
         CommandId::OpenExportModal => {
             ui.close_all_modals();
@@ -2435,7 +2887,12 @@ fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
 
             {
                 let mut st = state.borrow_mut();
+                let source_map =
+                    SourceMap::from_verilog(&source, &compiled.net_source_lines, &compiled.spec);
+                let oracle_nl = compiled.netlist;
                 st.load_custom_spec(compiled.spec, title.clone());
+                st.source_map = Some(source_map);
+                st.verilog_oracle_netlist = Some(oracle_nl);
                 // Seed any 4-bit `inc` or `imm` bus to 1 so accumulators count right away.
                 let mut seed_pin = None;
                 for bus in &st.pins.inputs {
@@ -2485,14 +2942,14 @@ fn compile_and_load_verilog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
     }
 }
 
-fn compile_editor_program(ui: &WorkbenchUi) -> Option<(PendulumProgram, bool)> {
+fn compile_editor_program(ui: &WorkbenchUi) -> Option<(PendulumProgram, Vec<usize>, bool)> {
     let source = ui.pendulum_editor.snapshot().to_string();
     let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
     if is_janus {
         match compile_janus(&source) {
             Ok(compiled) => {
                 ui.pendulum_editor.set_diagnostics(Vec::new());
-                Some((compiled.program, true))
+                Some((compiled.program, compiled.source_lines, true))
             }
             Err(err) => {
                 let range = span_to_byte_range(&source, err.line, err.col, err.len);
@@ -2513,7 +2970,8 @@ fn compile_editor_program(ui: &WorkbenchUi) -> Option<(PendulumProgram, bool)> {
         match assemble_pendulum(&source) {
             Ok(program) => {
                 ui.pendulum_editor.set_diagnostics(Vec::new());
-                Some((program, false))
+                let lines = program.source_lines.clone();
+                Some((program, lines, false))
             }
             Err(err) => {
                 let range = span_to_byte_range(&source, err.line, err.col, err.len);
@@ -2534,9 +2992,10 @@ fn compile_editor_program(ui: &WorkbenchUi) -> Option<(PendulumProgram, bool)> {
 }
 
 fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
-    let Some((program, is_janus)) = compile_editor_program(ui) else {
+    let Some((program, source_lines, is_janus)) = compile_editor_program(ui) else {
         return false;
     };
+    let editor_source = ui.pendulum_editor.snapshot().to_string();
     let material = state.borrow().material;
     let period = 2400.0;
     let mut layout = match synthesize_pendulum_program_core(
@@ -2571,11 +3030,24 @@ fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     let lang_tag = if is_janus { "Janus" } else { "Pendulum" };
     let title = format!("{lang_tag} Program ({instr_count} instrs · 2-Tier PDK-1)");
     let summary = format!("{instr_count} instrs · {rod_count} rods");
+    let source_map = SourceMap::from_pendulum_or_janus(
+        if is_janus {
+            SourceOriginKind::Janus
+        } else {
+            SourceOriginKind::PendulumAsm
+        },
+        &editor_source,
+        &program,
+        Some(&source_lines),
+        &layout.spec,
+    );
     let session = PendulumSession {
         program,
+        source_lines,
         layout,
         initial_state,
         state: initial_state,
+        prev_state: None,
         net_steps: 0,
         total_steps: 0,
         last_ancilla_q: None,
@@ -2585,6 +3057,9 @@ fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
     {
         let mut st = state.borrow_mut();
         st.load_pendulum_session(session, title);
+        st.source_map = Some(source_map);
+        st.verilog_oracle_netlist = None;
+        st.testbench_report = None;
         st.active_source_kind = Some(if is_janus {
             ProjectSourceKind::Janus
         } else {
@@ -2608,9 +3083,10 @@ fn assemble_and_load_pendulum(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
 }
 
 fn load_autonomous_rom_computer(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> bool {
-    let Some((program, is_janus)) = compile_editor_program(ui) else {
+    let Some((program, source_lines, is_janus)) = compile_editor_program(ui) else {
         return false;
     };
+    let editor_source = ui.pendulum_editor.snapshot().to_string();
     let material = state.borrow().material;
     let layout = match synthesize_autonomous_computer(
         &program,
@@ -2625,6 +3101,17 @@ fn load_autonomous_rom_computer(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
             return false;
         }
     };
+    let source_map = SourceMap::from_pendulum_or_janus(
+        if is_janus {
+            SourceOriginKind::Janus
+        } else {
+            SourceOriginKind::PendulumAsm
+        },
+        &editor_source,
+        &program,
+        Some(&source_lines),
+        &layout.spec,
+    );
     let rod_count = layout.spec.rods.len();
     let lang_tag = if is_janus { "Janus" } else { "Pendulum" };
     let title = format!(
@@ -2638,6 +3125,7 @@ fn load_autonomous_rom_computer(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
     {
         let mut st = state.borrow_mut();
         st.load_custom_spec(layout.spec, title);
+        st.source_map = Some(source_map);
         st.active_source_kind = Some(if is_janus {
             ProjectSourceKind::Janus
         } else {
@@ -2676,6 +3164,7 @@ fn step_pendulum_cycles(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, c
         if let Some(mut sess) = st_ref.pendulum.take() {
             sess.state.dir = want_dir;
             for _ in 0..count.max(1) {
+                sess.prev_state = Some(sess.state);
                 sess.state.step_arch(&sess.program.instructions);
                 sess.net_steps += i64::from(sess.state.dir);
                 sess.total_steps = sess.total_steps.saturating_add(1);
@@ -2698,6 +3187,213 @@ fn step_pendulum_cycles(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, c
     ui.bump_hud();
 }
 
+fn step_pendulum_signed(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    dir: i8,
+    count: usize,
+) {
+    ui.rev_dir_sig.set(usize::from(dir < 0));
+    step_pendulum_cycles(state, ui, count);
+}
+
+fn isolate_source_line_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, line: usize) {
+    let outcome = {
+        let mut st = state.borrow_mut();
+        let entry = st
+            .source_map
+            .as_ref()
+            .and_then(|m| m.entry_for_line(line))
+            .cloned();
+        if let Some(e) = entry {
+            let set: HashSet<usize> = e.rod_indices.iter().copied().collect();
+            let first_rod = e.rod_indices.first().copied();
+            let summary = format!("{} ({} rods)", e.label, set.len());
+            let st_ref = &mut *st;
+            if let Some(r) = st_ref.renderer.as_mut() {
+                r.set_isolated_rods(Some(&set));
+                if let Some(fi) = first_rod {
+                    r.camera.frame_rod(st_ref.world.spec(), fi);
+                }
+            }
+            st.isolated_rods = Some(set);
+            st.isolation_summary = Some(summary.clone());
+            st.active_probe_line = Some(line);
+            st.settings.isolated_phase = None;
+            st.settings.rod_isolation_active = true;
+            if let Some(fi) = first_rod {
+                st.settings.selected_rod = Some(fi);
+            }
+            st.playbook.inspected_3d = true;
+            Some(summary)
+        } else {
+            None
+        }
+    };
+    if let Some(msg) = outcome {
+        ui.toasts.info(format!("Cross-probed {msg}"));
+        ui.bump_circuit();
+    }
+}
+
+fn jump_to_rod_source_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    rod_idx: usize,
+) {
+    let info = {
+        let st = state.borrow();
+        st.source_map
+            .as_ref()
+            .and_then(|m| m.entry_for_rod(rod_idx).map(|e| (m.kind, e.clone())))
+    };
+    let Some((kind, entry)) = info else {
+        return;
+    };
+    match kind {
+        SourceOriginKind::Verilog => {
+            ui.open_verilog_editor();
+            let src = ui.verilog_editor.snapshot().to_string();
+            let range = line_col_to_byte_range(&src, entry.line, 1);
+            ui.verilog_editor
+                .set_diagnostics(vec![EditorDiagnostic::new(
+                    range,
+                    DiagnosticSeverity::Info,
+                    format!("Cross-probed from 3D rod: {}", entry.label),
+                )]);
+        }
+        SourceOriginKind::PendulumAsm | SourceOriginKind::Janus => {
+            ui.open_pendulum_editor();
+            let src = ui.pendulum_editor.snapshot().to_string();
+            let range = span_to_byte_range(&src, entry.line, 1, 24);
+            ui.pendulum_editor
+                .set_diagnostics(vec![EditorDiagnostic::new(
+                    range,
+                    DiagnosticSeverity::Info,
+                    format!("Cross-probed from 3D rod: {}", entry.label),
+                )]);
+        }
+    }
+    isolate_source_line_action(state, ui, entry.line);
+}
+
+fn run_testbench_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let summary = {
+        let mut st = state.borrow_mut();
+        let spec = st.world.spec().clone();
+        let report = run_physics_testbench(&spec, st.verilog_oracle_netlist.as_ref());
+        let passed = report.passed_count();
+        let total = report.total_count();
+        let all_ok = report.all_passed();
+        let oracle_tag = if report.has_oracle {
+            "Boolean oracle"
+        } else {
+            "physical settle"
+        };
+        st.testbench_report = Some(report);
+        (
+            all_ok,
+            format!("Testbench: {passed}/{total} PASS ({oracle_tag})"),
+        )
+    };
+    if summary.0 {
+        ui.toasts.success(summary.1);
+    } else {
+        ui.toasts.warning(summary.1);
+    }
+    ui.bump_circuit();
+}
+
+fn drive_testbench_row_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    inputs: Vec<(String, bool)>,
+) {
+    {
+        let mut st = state.borrow_mut();
+        let st_ref = &mut *st;
+        for (name, val) in &inputs {
+            st_ref.pins.set_input_live(&mut st_ref.world, name, *val);
+            let neg = format!("{name}_n");
+            st_ref.pins.set_input_live(&mut st_ref.world, &neg, !*val);
+        }
+        st_ref.world.step_n(40);
+        st_ref.playbook.drove_logic = true;
+    }
+    ui.toasts
+        .info("Applied testbench vector to live 3D simulation");
+    ui.bump_hud();
+}
+
+fn build_debugger_snapshot(st: &WorkbenchState) -> DebuggerSnapshot {
+    let Some(sess) = &st.pendulum else {
+        return DebuggerSnapshot::default();
+    };
+    let program_rows: Vec<(usize, usize, String)> = sess
+        .program
+        .instructions
+        .iter()
+        .enumerate()
+        .map(|(pc, &instr)| {
+            let line = sess
+                .source_lines
+                .get(pc)
+                .copied()
+                .or_else(|| sess.program.source_lines.get(pc).copied())
+                .unwrap_or(pc + 1);
+            (pc, line, disassemble_pendulum_instr(instr))
+        })
+        .collect();
+
+    let scale = st.world.scale();
+    let mut ranked: Vec<(usize, String, f64, f64)> = st
+        .world
+        .spec()
+        .rods
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let snap = st.world.rod_snapshot(idx)?;
+            let score = snap.steric_force.abs() + snap.dissipation_rate.abs() * 0.05;
+            if score > 1.0e-6 {
+                Some((
+                    idx,
+                    r.name.clone(),
+                    score,
+                    scale.force_to_si(snap.steric_force.abs()),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let peak = ranked.first().map_or(1.0, |x| x.2.max(1.0e-9));
+    let hot_rods: Vec<HotRodAttribution> = ranked
+        .into_iter()
+        .take(4)
+        .map(
+            |(rod_idx, rod_name, score, steric_force_si)| HotRodAttribution {
+                rod_idx,
+                rod_name,
+                share: (score / peak) as f32,
+                steric_force_si,
+            },
+        )
+        .collect();
+
+    DebuggerSnapshot {
+        active: true,
+        state: sess.state,
+        prev_state: sess.prev_state,
+        net_steps: sess.net_steps,
+        total_steps: sess.total_steps,
+        exact_reset_verified: sess.is_exact_reset_verified(),
+        program_rows,
+        hot_rods,
+    }
+}
+
 fn reset_pendulum_program(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     let has_session = state.borrow().pendulum.is_some();
     if !has_session {
@@ -2710,6 +3406,7 @@ fn reset_pendulum_program(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         st_ref.scrub_index = None;
         if let Some(mut sess) = st_ref.pendulum.take() {
             sess.state = sess.initial_state;
+            sess.prev_state = None;
             sess.net_steps = 0;
             sess.total_steps = 0;
             sess.last_ancilla_q = None;
@@ -2842,6 +3539,7 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
             .get_untracked()
             .clamp(0.0, 1.0),
         include_clearance_coupon: ui.export_dialog.include_coupon.get_untracked(),
+        emboss_pin_labels: ui.export_dialog.emboss_pin_labels.get_untracked(),
         ..StlExportOptions::default()
     };
     let _ = mm_per_stroke;
@@ -2880,14 +3578,483 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
     }
 }
 
-fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    let (spec, default_name) = {
+fn export_clearance_coupon_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let opts = StlExportOptions {
+        mm_per_stroke: ui
+            .export_dialog
+            .stl_mm_per_stroke
+            .get_untracked()
+            .clamp(2.0, 12.0),
+        clearance_mm: ui
+            .export_dialog
+            .stl_clearance_mm
+            .get_untracked()
+            .clamp(0.05, 1.0),
+        elephant_foot_chamfer_mm: ui
+            .export_dialog
+            .stl_chamfer_mm
+            .get_untracked()
+            .clamp(0.0, 1.0),
+        emboss_pin_labels: ui.export_dialog.emboss_pin_labels.get_untracked(),
+        ..StlExportOptions::default()
+    };
+    let stl = export_clearance_coupon_stl(opts);
+    match platform_io::save_text_file(
+        "Export 0.15 / 0.25 / 0.35 mm Clearance Coupon STL",
+        "plate_clearance_coupon.stl",
+        "STL Mesh",
+        "stl",
+        "model/stl",
+        &stl,
+    ) {
+        Ok(Some(name)) => {
+            state.borrow_mut().playbook.explored_fab_or_export = true;
+            ui.toasts
+                .success(format!("Exported {name} (15-min printer gauge)"));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts.error(format!("Coupon export failed: {err}"));
+        }
+    }
+}
+
+fn run_jam_margin_sweep_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    enable_heatmap: bool,
+) {
+    let summary = {
+        let mut st = state.borrow_mut();
+        let spec = st.world.spec().clone();
+        let cfg = JamMarginSweepConfig {
+            clearance_offset_mm: st.jam_clearance_offset_mm,
+            ..JamMarginSweepConfig::default()
+        };
+        let report = run_jam_margin_sweep(&spec, &cfg);
+        let risks = report.rod_risk_vector();
+        if let Some(r) = st.renderer.as_mut() {
+            r.set_jam_margin_risks(&risks);
+        }
+        if enable_heatmap {
+            st.settings.color_mode = ColorMode::JamMargin;
+        }
+        let msg = format!(
+            "Jam Margin: {} · Max safe μs = {:.2} (rec. clearance {:.2} mm)",
+            report.verdict.label(),
+            report.max_circuit_safe_mu,
+            report.recommended_clearance_mm
+        );
+        let ok = report.verdict == steric_sim::JamVerdict::PrintReady;
+        st.jam_margin_report = Some(report);
+        st.playbook.explored_fab_or_export = true;
+        (ok, msg)
+    };
+    if enable_heatmap {
+        ui.color_select.set(Some(ColorMode::JamMargin as usize));
+    }
+    if summary.0 {
+        ui.toasts.success(summary.1);
+    } else {
+        ui.toasts.warning(summary.1);
+    }
+    ui.bump_circuit();
+}
+
+fn toggle_jam_heatmap_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    force_enable: bool,
+) {
+    let (currently_on, has_report) = {
+        let st = state.borrow();
+        (
+            st.settings.color_mode == ColorMode::JamMargin,
+            st.jam_margin_report.is_some(),
+        )
+    };
+    if currently_on && !force_enable {
+        state.borrow_mut().settings.color_mode = ColorMode::Logic;
+        ui.color_select.set(Some(ColorMode::Logic as usize));
+        ui.bump_circuit();
+    } else if !has_report {
+        run_jam_margin_sweep_action(state, ui, true);
+    } else {
+        {
+            let mut st = state.borrow_mut();
+            if let Some(rep) = st.jam_margin_report.clone()
+                && let Some(r) = st.renderer.as_mut()
+            {
+                r.set_jam_margin_risks(&rep.rod_risk_vector());
+            }
+            st.settings.color_mode = ColorMode::JamMargin;
+        }
+        ui.color_select.set(Some(ColorMode::JamMargin as usize));
+        ui.bump_circuit();
+    }
+}
+
+fn apply_maker_calibration_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    profile_name: String,
+) {
+    let (clr_mm, angle_deg) = {
+        let st = state.borrow();
+        (st.cal_clearance_mm, st.cal_slip_angle_deg)
+    };
+    match calibrate_from_maker_wizard(&profile_name, clr_mm, angle_deg) {
+        Ok(mat) => {
+            ui.export_dialog.stl_clearance_mm.set(clr_mm);
+            ui.material_select.set(Some(2)); // Polymer (mm)
+            {
+                let mut st = state.borrow_mut();
+                st.jam_clearance_offset_mm = f64::from(clr_mm) - 0.25;
+                st.apply_calibrated_material(Some(mat));
+            }
+            ui.toasts.success(format!(
+                "Applied '{profile_name}' ({clr_mm:.2} mm · {angle_deg:.0}° slip)"
+            ));
+            run_jam_margin_sweep_action(state, ui, true);
+        }
+        Err(err) => {
+            ui.toasts
+                .error(format!("Printer calibration failed: {err}"));
+        }
+    }
+}
+
+fn select_assembly_step_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    step_idx: usize,
+) {
+    let target_explode = {
+        let mut st = state.borrow_mut();
+        let opts = StlExportOptions {
+            clearance_mm: ui.export_dialog.stl_clearance_mm.get_untracked(),
+            mm_per_stroke: ui.export_dialog.stl_mm_per_stroke.get_untracked(),
+            emboss_pin_labels: ui.export_dialog.emboss_pin_labels.get_untracked(),
+            ..StlExportOptions::default()
+        };
+        let steps = build_assembly_guide(st.world.spec(), opts);
+        let clamped = step_idx.min(steps.len().saturating_sub(1));
+        st.active_assembly_step = clamped;
+        let exp = steps.get(clamped).map_or(0.0, |s| s.recommended_explode);
+        st.settings.explode_factor = exp;
+        st.settings.build_plate_preview = false;
+        st.playbook.explored_fab_or_export = true;
+        exp
+    };
+    if ui.build_plate_preview.get_untracked() {
+        ui.build_plate_preview.set(false);
+    }
+    ui.explode_factor.set(target_explode);
+    ui.bump_circuit();
+}
+
+fn export_assembly_guide_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (spec, base_name) = {
         let st = state.borrow();
         let s = st.world.spec().clone();
         let base = s.name.replace(' ', "_");
-        (s, format!("{base}_pdk2.gds"))
+        (s, base)
     };
-    let opts = GdsiiExportOptions::for_spec(&spec);
+    let opts = StlExportOptions {
+        mm_per_stroke: ui.export_dialog.stl_mm_per_stroke.get_untracked(),
+        clearance_mm: ui.export_dialog.stl_clearance_mm.get_untracked(),
+        elephant_foot_chamfer_mm: ui.export_dialog.stl_chamfer_mm.get_untracked(),
+        emboss_pin_labels: ui.export_dialog.emboss_pin_labels.get_untracked(),
+        ..StlExportOptions::default()
+    };
+    let md = format_assembly_guide_md(&spec, opts);
+    match platform_io::save_text_file(
+        "Export Step-by-Step Assembly Guide",
+        &format!("{base_name}_ASSEMBLY_GUIDE.md"),
+        "Markdown Document",
+        "md",
+        "text/markdown",
+        &md,
+    ) {
+        Ok(Some(name)) => {
+            ui.toasts.success(format!("Exported {name}"));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts
+                .error(format!("Assembly guide export failed: {err}"));
+        }
+    }
+}
+
+fn capture_ab_run_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, slot_b: bool) {
+    let label_msg = {
+        let mut st = state.borrow_mut();
+        let spec = st.world.spec().clone();
+        let mat = st.material;
+        let drc_err = st.drc_errors;
+        let tag = if slot_b {
+            format!("Run B ({})", mat.label())
+        } else {
+            format!("Run A ({})", mat.label())
+        };
+        let snap = evaluate_experiment_snapshot(tag, &spec, mat, drc_err);
+        let msg = format!(
+            "Captured {} ({:.2} kT/cyc · {:.2}× Landauer)",
+            snap.label, snap.heat_per_cycle_kt, snap.landauer_multiple
+        );
+        if slot_b {
+            st.ab_run_b = Some(snap);
+        } else {
+            st.ab_run_a = Some(snap);
+        }
+        msg
+    };
+    ui.toasts.success(label_msg);
+    ui.bump_circuit();
+}
+
+fn run_auto_ab_adiabatic_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let summary = {
+        let mut st = state.borrow_mut();
+        let base_spec = st.world.spec().clone();
+        let mat = st.material;
+        let drc_err = st.drc_errors;
+        let mut slow_spec = base_spec.clone();
+        slow_spec.clock.period_reduced = (slow_spec.clock.period_reduced * 4.0).max(40.0);
+
+        let run_a = evaluate_experiment_snapshot("Baseline (1× Clock)", &base_spec, mat, drc_err);
+        let run_b = evaluate_experiment_snapshot("Adiabatic (4× Slower)", &slow_spec, mat, drc_err);
+        let delta_pct = if run_a.heat_per_cycle_kt > 1.0e-9 {
+            ((run_b.heat_per_cycle_kt - run_a.heat_per_cycle_kt) / run_a.heat_per_cycle_kt) * 100.0
+        } else {
+            0.0
+        };
+        st.ab_run_a = Some(run_a);
+        st.ab_run_b = Some(run_b);
+        format!("A/B Adiabatic Benchmark complete ({delta_pct:+.1}% heat/cycle)")
+    };
+    ui.toasts.success(summary);
+    ui.bump_circuit();
+}
+
+fn load_ab_run_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, slot_b: bool) {
+    let loaded = {
+        let mut st = state.borrow_mut();
+        let snap = if slot_b {
+            st.ab_run_b.clone()
+        } else {
+            st.ab_run_a.clone()
+        };
+        if let Some(run) = snap {
+            let lbl = run.label.clone();
+            st.load_custom_spec(run.spec, run.circuit_name);
+            Some(lbl)
+        } else {
+            None
+        }
+    };
+    if let Some(lbl) = loaded {
+        ui.toasts
+            .info(format!("Loaded {lbl} into live 3D viewport"));
+        ui.bump_circuit();
+    }
+}
+
+fn add_story_slide_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    title: String,
+    caption: String,
+) {
+    {
+        let mut st = state.borrow_mut();
+        let cam = st.renderer.as_ref().map_or(
+            ProjectCameraBookmark {
+                name: title.clone(),
+                target: [0.0, 0.0, 0.0],
+                yaw: 0.72,
+                pitch: 0.48,
+                distance: 18.0,
+            },
+            |r| {
+                let bm = r.camera.to_bookmark(&title);
+                ProjectCameraBookmark {
+                    name: bm.name,
+                    target: bm.target,
+                    yaw: bm.yaw,
+                    pitch: bm.pitch,
+                    distance: bm.distance,
+                }
+            },
+        );
+        let color_mode = match st.settings.color_mode {
+            ColorMode::Logic => "logic",
+            ColorMode::Phase => "phase",
+            ColorMode::Stress => "stress",
+            ColorMode::Heat => "heat",
+            ColorMode::JamMargin => "jam_margin",
+        }
+        .to_owned();
+        let isolated_rod = st
+            .settings
+            .rod_isolation_active
+            .then(|| st.settings.selected_rod)
+            .flatten()
+            .and_then(|idx| st.world.spec().rods.get(idx).map(|r| r.name.clone()));
+        let explode_factor = st.settings.explode_factor;
+        st.story_slides.push(ProjectStorySlide {
+            title: title.clone(),
+            caption,
+            camera: cam,
+            color_mode,
+            explode_factor,
+            isolated_rod,
+        });
+        st.active_story_idx = Some(st.story_slides.len() - 1);
+    }
+    ui.story_title_field.set("");
+    ui.story_caption_field.set("");
+    ui.toasts.success(format!("Added Story slide '{title}'"));
+    ui.bump_circuit();
+}
+
+fn auto_story_tour_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    {
+        let mut st = state.borrow_mut();
+        let base_cam = st.renderer.as_ref().map_or(
+            ProjectCameraBookmark {
+                name: "Overview".to_owned(),
+                target: [0.0, 0.0, 0.0],
+                yaw: 0.75,
+                pitch: 0.52,
+                distance: 18.0,
+            },
+            |r| {
+                let bm = r.camera.to_bookmark("Overview");
+                ProjectCameraBookmark {
+                    name: bm.name,
+                    target: bm.target,
+                    yaw: bm.yaw,
+                    pitch: bm.pitch,
+                    distance: bm.distance,
+                }
+            },
+        );
+        let first_rod = st.world.spec().rods.first().map(|r| r.name.clone());
+        st.story_slides = vec![
+            ProjectStorySlide {
+                title: "Logic Overview".to_owned(),
+                caption: "Assembled isometric view showing live logic states and eccentric camshaft drive.".to_owned(),
+                camera: base_cam.clone(),
+                color_mode: "logic".to_owned(),
+                explode_factor: 0.0,
+                isolated_rod: None,
+            },
+            ProjectStorySlide {
+                title: "Clock Domains".to_owned(),
+                caption: "Multi-phase clock coloring highlighting non-overlapping push/retract domains.".to_owned(),
+                camera: ProjectCameraBookmark {
+                    name: "Top Phase".to_owned(),
+                    yaw: 0.02,
+                    pitch: 1.42,
+                    ..base_cam.clone()
+                },
+                color_mode: "phase".to_owned(),
+                explode_factor: 0.0,
+                isolated_rod: None,
+            },
+            ProjectStorySlide {
+                title: "Exploded Stack".to_owned(),
+                caption: "Vertical tier separation exposing lower X-rods, upper Y-rods, and interlock clearances.".to_owned(),
+                camera: ProjectCameraBookmark {
+                    name: "Exploded".to_owned(),
+                    yaw: base_cam.yaw + 0.35,
+                    pitch: 0.44,
+                    distance: base_cam.distance * 1.15,
+                    ..base_cam
+                },
+                color_mode: "logic".to_owned(),
+                explode_factor: 0.65,
+                isolated_rod: first_rod,
+            },
+        ];
+        st.active_story_idx = Some(0);
+    }
+    play_story_slide_action(state, ui, 0);
+    ui.toasts.success("Created 3-slide WebGPU Story tour");
+}
+
+fn play_story_slide_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, idx: usize) {
+    let applied = {
+        let mut st = state.borrow_mut();
+        let Some(slide) = st.story_slides.get(idx).cloned() else {
+            return;
+        };
+        st.active_story_idx = Some(idx);
+        let cm = match slide.color_mode.as_str() {
+            "phase" => ColorMode::Phase,
+            "stress" => ColorMode::Stress,
+            "heat" => ColorMode::Heat,
+            "jam_margin" => ColorMode::JamMargin,
+            _ => ColorMode::Logic,
+        };
+        st.settings.color_mode = cm;
+        st.settings.explode_factor = slide.explode_factor.clamp(0.0, 1.0);
+        st.settings.build_plate_preview = false;
+        let bm = CameraBookmark {
+            name: slide.camera.name.clone(),
+            target: slide.camera.target,
+            yaw: slide.camera.yaw,
+            pitch: slide.camera.pitch,
+            distance: slide.camera.distance,
+        };
+        if let Some(r) = st.renderer.as_mut() {
+            r.camera.apply_bookmark(&bm);
+        } else {
+            st.pending_camera = Some(bm);
+        }
+        if let Some(rname) = &slide.isolated_rod
+            && let Some(ridx) = st.world.spec().rods.iter().position(|r| &r.name == rname)
+        {
+            st.isolate_rod_and_neighbors(ridx);
+        } else {
+            st.clear_isolation();
+        }
+        (cm, st.settings.explode_factor)
+    };
+    ui.color_select.set(Some(applied.0 as usize));
+    ui.explode_factor.set(applied.1);
+    if ui.build_plate_preview.get_untracked() {
+        ui.build_plate_preview.set(false);
+    }
+    ui.bump_circuit();
+}
+
+fn delete_story_slide_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, idx: usize) {
+    {
+        let mut st = state.borrow_mut();
+        if idx < st.story_slides.len() {
+            st.story_slides.remove(idx);
+            st.active_story_idx = if st.story_slides.is_empty() {
+                None
+            } else {
+                Some(idx.min(st.story_slides.len() - 1))
+            };
+        }
+    }
+    ui.bump_circuit();
+}
+
+fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (spec, stack, default_name) = {
+        let st = state.borrow();
+        let s = st.world.spec().clone();
+        let base = s.name.replace(' ', "_");
+        (s, st.pdk2_stack, format!("{base}_pdk2.gds"))
+    };
+    let mut opts = GdsiiExportOptions::for_spec(&spec);
+    opts.stack = stack;
     let gds_bytes = export_pdk2_gdsii(&spec, opts.clone());
     let summary = match parse_and_validate_gdsii(&gds_bytes, opts.rules) {
         Ok(audit) => format!(
@@ -2920,13 +4087,14 @@ fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
 }
 
 fn export_svg_mask_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    let (spec, default_name) = {
+    let (spec, stack, default_name) = {
         let st = state.borrow();
         let s = st.world.spec().clone();
         let base = s.name.replace(' ', "_");
-        (s, format!("{base}_pdk2_masks.svg"))
+        (s, st.pdk2_stack, format!("{base}_pdk2_masks.svg"))
     };
-    let opts = GdsiiExportOptions::for_spec(&spec);
+    let mut opts = GdsiiExportOptions::for_spec(&spec);
+    opts.stack = stack;
     let svg = export_pdk2_svg_masks(&spec, opts);
     match platform_io::save_text_file(
         "Export PDK-2 Multi-Layer SVG Mask",
@@ -3299,6 +4467,10 @@ fn build_steric_menu_bar(
         )
     };
 
+    let (can_undo, can_redo) = {
+        let st = state.borrow();
+        (st.undo_history.can_undo(), st.undo_history.can_redo())
+    };
     let snap = MenuSnapshot {
         is_dark,
         is_playing,
@@ -3312,6 +4484,8 @@ fn build_steric_menu_bar(
         build_plate_preview,
         has_isolation,
         has_clearable_state,
+        can_undo,
+        can_redo,
     };
 
     let cb = MenuCallbacks {
@@ -3360,6 +4534,12 @@ fn build_steric_menu_bar(
                 ui.close_all_modals();
                 ui.cmd_palette.open_fresh();
             }
+        })),
+        undo_edit: Rc::new(clone!([state, ui], move || {
+            undo_edit_action(&state, &ui);
+        })),
+        redo_edit: Rc::new(clone!([state, ui], move || {
+            redo_edit_action(&state, &ui);
         })),
         clear_selection: Rc::new(clone!([state, ui], move || {
             clear_selection_or_filter(&state, &ui);
@@ -3589,6 +4769,68 @@ fn main() {
                 toggle_shortcuts_dialog(&state, &ui);
             }),
         )
+        .shortcut(
+            Shortcut::key_only(Key::Num1),
+            "Viewport Tool: Orbit",
+            clone!([state, ui], move || {
+                if !ui.any_modal_open() {
+                    set_viewport_tool_action(&state, &ui, ViewportTool::Orbit);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Num2),
+            "Viewport Tool: Poke / Hand Crank",
+            clone!([state, ui], move || {
+                if !ui.any_modal_open() {
+                    set_viewport_tool_action(&state, &ui, ViewportTool::Poke);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Num3),
+            "Viewport Tool: Draw Rod",
+            clone!([state, ui], move || {
+                if !ui.any_modal_open() {
+                    set_viewport_tool_action(&state, &ui, ViewportTool::DrawRod);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Num4),
+            "Viewport Tool: Place Steric Lock",
+            clone!([state, ui], move || {
+                if !ui.any_modal_open() {
+                    set_viewport_tool_action(&state, &ui, ViewportTool::PlaceLock);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Backspace),
+            "Delete Selected Rod",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                let sel = state.borrow().settings.selected_rod;
+                if let Some(idx) = sel {
+                    apply_rod_edit_action(&state, &ui, idx, RodEdit::Delete);
+                }
+            }),
+        )
+        .shortcut(
+            Shortcut::key_only(Key::Delete),
+            "Delete Selected Rod",
+            clone!([state, ui], move || {
+                if ui.any_modal_open() {
+                    return;
+                }
+                let sel = state.borrow().settings.selected_rod;
+                if let Some(idx) = sel {
+                    apply_rod_edit_action(&state, &ui, idx, RodEdit::Delete);
+                }
+            }),
+        )
         .global_shortcut(
             Shortcut::key_only(Key::Enter),
             "Execute Selected Command Palette Entry",
@@ -3809,13 +5051,13 @@ fn build_workbench_shell(
     // Structural signals only — `hud_tick` is scoped inside `component(...)` subtrees below.
     let is_dark = ui.dark_mode.get();
     let is_drawer_open = ui.drawer_open.get();
+    let is_author_mode = ui.workbench_mode.get() == 1;
     let _circuit_rev = ui.circuit_rev.get();
 
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
     let top_bar = build_top_toolbar(state, ui, is_dark, is_drawer_open);
-    let left_pane = build_left_sidebar(state, ui);
     let center_pane = build_center_pane(state, ui, viewport_view);
     let right_pane = build_right_inspector_pane(state, ui);
 
@@ -3826,14 +5068,27 @@ fn build_workbench_shell(
         .divider_width(1.0)
         .build();
 
-    let main_area = split_view(left_pane, center_and_right)
-        .key("steric-left-split")
-        .ratio(&ui.left_split)
-        .min_size(210.0)
-        .divider_width(1.0)
-        .build()
-        .with_style(|s| s.flex_grow(1.0).min_height(0.0))
-        .fill_width();
+    let main_area = if is_author_mode {
+        let studio_pane = build_author_studio_pane(state, ui);
+        split_view(studio_pane, center_and_right)
+            .key("steric-author-split")
+            .ratio(&ui.author_split)
+            .min_size(320.0)
+            .divider_width(1.0)
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0))
+            .fill_width()
+    } else {
+        let left_pane = build_left_sidebar(state, ui);
+        split_view(left_pane, center_and_right)
+            .key("steric-left-split")
+            .ratio(&ui.left_split)
+            .min_size(210.0)
+            .divider_width(1.0)
+            .build()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0))
+            .fill_width()
+    };
 
     // Persistent vertical SplitView with `.second_size` + `.second_collapsed` so the drawer
     // smoothly spring-animates open/closed while the 3D viewport grows/shrinks with it
@@ -4210,7 +5465,7 @@ fn build_top_toolbar(
         .priority(ToolbarPriority::Normal),
         ToolbarItem::select(
             "View",
-            ["Logic", "Phase", "Stress", "Heat"],
+            ["Logic", "Phase", "Stress", "Heat", "Jam Margin"],
             &ui.color_select,
         )
         .on_change(clone!([state, ui], move |idx| {
@@ -4745,12 +6000,48 @@ fn build_left_sidebar(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     .build()
     .with_style(|s| s.flex_shrink(0.0));
 
+    let cell_palette_section = disclosure_group(
+        "Cell Palette & Sandbox",
+        &ui.cell_palette_open,
+        clone!([state, ui], move || {
+            View::new()
+                .with_style(|s| s.column())
+                .fill_width()
+                .child(component(
+                    "left-cell-palette",
+                    clone!([state, ui], move || {
+                        let _rev = ui.circuit_rev.get();
+                        let rod_count = state.borrow().world.spec().rods.len();
+                        build_cell_palette_card(
+                            rod_count,
+                            Rc::new(clone!([state, ui], move || {
+                                start_blank_grid_action(&state, &ui);
+                            })),
+                            Rc::new(clone!([state, ui], move |kind| {
+                                stamp_builtin_cell_action(&state, &ui, kind);
+                            })),
+                            Rc::new(clone!([state, ui], move || {
+                                load_cell_dialog(&state, &ui);
+                            })),
+                            Rc::new(clone!([state, ui], move || {
+                                save_cell_dialog(&state, &ui);
+                            })),
+                        )
+                    }),
+                ))
+        }),
+    )
+    .key("disc-cell-palette")
+    .build()
+    .with_style(|s| s.flex_shrink(0.0));
+
     let sidebar_content = vstack([
         header,
         circuit_controls,
         divider().build(),
         phase_section,
         cutaway_section,
+        cell_palette_section,
         mech_composer_section,
         divider().build(),
         filter_box,
@@ -6225,27 +7516,241 @@ fn build_3d_viewport(
                         st.press_pos = [e.local_x, e.local_y];
                         st.last_pos = [e.local_x, e.local_y];
                         st.drag_distance = 0.0;
+                        let mut hud_dirty = false;
                         if !st.right_button_down && st.context_menu.take().is_some() {
-                            drop(st);
+                            hud_dirty = true;
+                        }
+
+                        // Tool-specific left-button actions (Right-drag or Shift+Drag always pans/orbits).
+                        if !st.pan_mode && e.view_width > 0.0 && e.view_height > 0.0 {
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            match st.active_tool {
+                                ViewportTool::Orbit | ViewportTool::PlaceLock => {}
+                                ViewportTool::Poke => {
+                                    let settings = st.settings;
+                                    let scrub_clone = st.current_scrub_frame().cloned();
+                                    let st_ref = &mut *st;
+                                    let picked = if let Some(r) = st_ref.renderer.as_mut() {
+                                        r.pick_rod_at_uv(
+                                            &st_ref.world,
+                                            scrub_clone.as_ref(),
+                                            settings,
+                                            u,
+                                            v,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let cam_ray = st.renderer.as_ref().map(|r| {
+                                        viewport_ray(&r.camera, r.viewport_aspect(), u, v)
+                                    });
+                                    if let (Some(rod_idx), Some((ro, rd))) = (picked, cam_ray)
+                                        && let Some(rod) =
+                                            st.world.spec().rods.get(rod_idx).cloned()
+                                        && let Some(s0) = project_ray_onto_rod_axis(ro, rd, &rod)
+                                    {
+                                        let q0 =
+                                            st.world.rod_snapshot(rod_idx).map_or(0.0, |s| s.q);
+                                        let k_poke = 45.0 * st.world.scale().stiffness_npm();
+                                        st.settings.selected_rod = Some(rod_idx);
+                                        st.poke_drag = Some((rod_idx, s0, q0));
+                                        st.crank_dragging = false;
+                                        st.world.set_poke_handle(rod_idx, q0, k_poke);
+                                        st.playbook.drove_logic = true;
+                                        st.sync_author_preview();
+                                        hud_dirty = true;
+                                    } else {
+                                        // Dragging empty space in Poke mode turns the hand-crank camshaft.
+                                        st.poke_drag = None;
+                                        st.crank_dragging = true;
+                                        st.playbook.drove_logic = true;
+                                        hud_dirty = true;
+                                    }
+                                }
+                                ViewportTool::DrawRod => {
+                                    let plane_z = match st.draw_axis {
+                                        Axis::Y => Y_PLANE_Z,
+                                        Axis::X | Axis::Z => X_PLANE_Z,
+                                    };
+                                    let hit_opt = st.renderer.as_ref().and_then(|r| {
+                                        let (ro, rd) =
+                                            viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                        intersect_z_plane(ro, rd, plane_z)
+                                    });
+                                    if let Some(hit) = hit_opt {
+                                        let start = [hit.x, hit.y];
+                                        let ghost = compute_ghost_rod(
+                                            st.draw_axis,
+                                            start,
+                                            start,
+                                            st.draw_role,
+                                        );
+                                        st.draw_drag_start_xy = Some(start);
+                                        if let Some(r) = st.renderer.as_mut() {
+                                            r.author_preview.hover_grid_xy = Some([
+                                                snap_to_grid(hit.x, GRID_SNAP_STROKES),
+                                                snap_to_grid(hit.y, GRID_SNAP_STROKES),
+                                            ]);
+                                            r.author_preview.ghost_rod = Some(ghost);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        drop(st);
+                        if hud_dirty {
                             ui.bump_hud();
                         }
                         EventResult::ConsumeAndCapture
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        let dx = e.local_x - st.last_pos[0];
+                        let dy = e.local_y - st.last_pos[1];
+                        let mut hud_dirty = false;
+
                         if st.pointer_down && e.buttons_down != 0 {
-                            let dx = e.local_x - st.last_pos[0];
-                            let dy = e.local_y - st.last_pos[1];
                             st.drag_distance += dx.hypot(dy);
                             st.last_pos = [e.local_x, e.local_y];
                             let pan = st.pan_mode || e.modifiers.shift;
-                            if let Some(r) = st.renderer.as_mut() {
-                                if pan {
+                            if pan {
+                                if let Some(r) = st.renderer.as_mut() {
                                     r.camera.pan(dx, dy, e.view_height.max(1.0));
-                                } else {
-                                    r.camera.orbit(dx, dy);
+                                }
+                            } else {
+                                match st.active_tool {
+                                    ViewportTool::Orbit => {
+                                        if let Some(r) = st.renderer.as_mut() {
+                                            r.camera.orbit(dx, dy);
+                                        }
+                                    }
+                                    ViewportTool::Poke => {
+                                        if let Some((rod_idx, s0, q0)) = st.poke_drag {
+                                            if e.view_width > 0.0 && e.view_height > 0.0 {
+                                                let u = e.local_x / e.view_width;
+                                                let v = e.local_y / e.view_height;
+                                                let ray = st.renderer.as_ref().map(|r| {
+                                                    viewport_ray(
+                                                        &r.camera,
+                                                        r.viewport_aspect(),
+                                                        u,
+                                                        v,
+                                                    )
+                                                });
+                                                if let Some((ro, rd)) = ray
+                                                    && let Some(rod) =
+                                                        st.world.spec().rods.get(rod_idx).cloned()
+                                                    && let Some(s_cur) =
+                                                        project_ray_onto_rod_axis(ro, rd, &rod)
+                                                {
+                                                    let target_q =
+                                                        (q0 + (s_cur - s0)).clamp(-0.08, 1.08);
+                                                    let k_poke =
+                                                        45.0 * st.world.scale().stiffness_npm();
+                                                    if rod.role == RodRole::Input {
+                                                        st.world
+                                                            .set_constant_input(rod_idx, target_q);
+                                                    }
+                                                    st.world
+                                                        .set_poke_handle(rod_idx, target_q, k_poke);
+                                                    st.sync_author_preview();
+                                                    hud_dirty = true;
+                                                }
+                                            }
+                                        } else if st.crank_dragging {
+                                            st.world.step_crank_turns(f64::from(dx) * 0.0025);
+                                            hud_dirty = true;
+                                        }
+                                    }
+                                    ViewportTool::DrawRod => {
+                                        if let Some(start) = st.draw_drag_start_xy
+                                            && e.view_width > 0.0
+                                            && e.view_height > 0.0
+                                        {
+                                            let u = e.local_x / e.view_width;
+                                            let v = e.local_y / e.view_height;
+                                            let plane_z = match st.draw_axis {
+                                                Axis::Y => Y_PLANE_Z,
+                                                Axis::X | Axis::Z => X_PLANE_Z,
+                                            };
+                                            let hit_opt = st.renderer.as_ref().and_then(|r| {
+                                                let (ro, rd) = viewport_ray(
+                                                    &r.camera,
+                                                    r.viewport_aspect(),
+                                                    u,
+                                                    v,
+                                                );
+                                                intersect_z_plane(ro, rd, plane_z)
+                                            });
+                                            if let Some(hit) = hit_opt {
+                                                let ghost = compute_ghost_rod(
+                                                    st.draw_axis,
+                                                    start,
+                                                    [hit.x, hit.y],
+                                                    st.draw_role,
+                                                );
+                                                if let Some(r) = st.renderer.as_mut() {
+                                                    r.author_preview.hover_grid_xy = Some([
+                                                        snap_to_grid(hit.x, GRID_SNAP_STROKES),
+                                                        snap_to_grid(hit.y, GRID_SNAP_STROKES),
+                                                    ]);
+                                                    r.author_preview.ghost_rod = Some(ghost);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ViewportTool::PlaceLock => {
+                                        if st.drag_distance >= 5.0
+                                            && let Some(r) = st.renderer.as_mut()
+                                        {
+                                            r.camera.orbit(dx, dy);
+                                        }
+                                    }
                                 }
                             }
+                        } else if e.view_width > 0.0 && e.view_height > 0.0 {
+                            // Hover feedback for DrawRod grid cursor & PlaceLock crossing reticle.
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            match st.active_tool {
+                                ViewportTool::DrawRod => {
+                                    let plane_z = match st.draw_axis {
+                                        Axis::Y => Y_PLANE_Z,
+                                        Axis::X | Axis::Z => X_PLANE_Z,
+                                    };
+                                    let hit_xy = st.renderer.as_ref().and_then(|r| {
+                                        let (ro, rd) =
+                                            viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                        let p = intersect_z_plane(ro, rd, plane_z)?;
+                                        Some([
+                                            snap_to_grid(p.x, GRID_SNAP_STROKES),
+                                            snap_to_grid(p.y, GRID_SNAP_STROKES),
+                                        ])
+                                    });
+                                    if let Some(r) = st.renderer.as_mut() {
+                                        r.author_preview.hover_grid_xy = hit_xy;
+                                    }
+                                }
+                                ViewportTool::PlaceLock => {
+                                    let hit = st.renderer.as_ref().and_then(|r| {
+                                        let (ro, rd) =
+                                            viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                        let p = intersect_z_plane(ro, rd, 0.26)?;
+                                        find_nearest_crossing(st.world.spec(), [p.x, p.y], 1.35)
+                                    });
+                                    if let Some(r) = st.renderer.as_mut() {
+                                        r.author_preview.hover_crossing = hit;
+                                    }
+                                }
+                                ViewportTool::Orbit | ViewportTool::Poke => {}
+                            }
+                        }
+
+                        drop(st);
+                        if hud_dirty {
+                            ui.bump_hud();
                         }
                         EventResult::Consume
                     }
@@ -6253,8 +7758,123 @@ fn build_3d_viewport(
                         let mut st = state.borrow_mut();
                         let was_click = st.pointer_down && st.drag_distance < 5.0;
                         let was_right = st.right_button_down;
+                        let was_pan = st.pan_mode;
                         st.pointer_down = false;
                         st.right_button_down = false;
+
+                        // Release any active tactile Poke drag or Hand-Crank drag cleanly.
+                        if let Some((rod_idx, _, _)) = st.poke_drag.take() {
+                            if let Some(rod) = st.world.spec().rods.get(rod_idx)
+                                && rod.role == RodRole::Input
+                                && let Some(snap) = st.world.rod_snapshot(rod_idx)
+                            {
+                                let snapped = if snap.q >= 0.5 { 1.0 } else { 0.0 };
+                                st.world.set_constant_input(rod_idx, snapped);
+                            }
+                            st.world.clear_poke_handle();
+                            st.sync_author_preview();
+                            drop(st);
+                            ui.bump_hud();
+                            return EventResult::Release;
+                        }
+                        if st.crank_dragging {
+                            st.crank_dragging = false;
+                            drop(st);
+                            ui.bump_hud();
+                            return EventResult::Release;
+                        }
+
+                        // Commit a sketched rod on DrawRod release (require intentional drag >= 8 px).
+                        if !was_right
+                            && !was_pan
+                            && st.active_tool == ViewportTool::DrawRod
+                            && let Some(start) = st.draw_drag_start_xy.take()
+                        {
+                            if let Some(r) = st.renderer.as_mut() {
+                                r.author_preview.ghost_rod = None;
+                            }
+                            if st.drag_distance < 8.0 {
+                                drop(st);
+                                return EventResult::Release;
+                            }
+                            let end_xy = if e.view_width > 0.0 && e.view_height > 0.0 {
+                                let u = e.local_x / e.view_width;
+                                let v = e.local_y / e.view_height;
+                                let plane_z = match st.draw_axis {
+                                    Axis::Y => Y_PLANE_Z,
+                                    Axis::X | Axis::Z => X_PLANE_Z,
+                                };
+                                st.renderer
+                                    .as_ref()
+                                    .and_then(|r| {
+                                        let (ro, rd) =
+                                            viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                        let p = intersect_z_plane(ro, rd, plane_z)?;
+                                        Some([p.x, p.y])
+                                    })
+                                    .unwrap_or([start[0] + 3.5, start[1]])
+                            } else {
+                                [start[0] + 3.5, start[1]]
+                            };
+                            let mut spec = st.world.spec().clone();
+                            let (new_idx, action_lbl) = add_snapped_rod(
+                                &mut spec,
+                                st.draw_axis,
+                                start,
+                                end_xy,
+                                st.draw_role,
+                                st.draw_phase,
+                            );
+                            st.commit_authored_spec(action_lbl.clone(), spec, Some(new_idx));
+                            drop(st);
+                            ui.toasts.success(action_lbl);
+                            ui.bump_circuit();
+                            return EventResult::Release;
+                        }
+
+                        // Place or cycle a steric interlock on PlaceLock click.
+                        if !was_right
+                            && !was_pan
+                            && was_click
+                            && st.active_tool == ViewportTool::PlaceLock
+                            && e.view_width > 0.0
+                            && e.view_height > 0.0
+                        {
+                            let u = e.local_x / e.view_width;
+                            let v = e.local_y / e.view_height;
+                            let hit = st.renderer.as_ref().and_then(|r| {
+                                let (ro, rd) = viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                let p = intersect_z_plane(ro, rd, 0.26)?;
+                                find_nearest_crossing(st.world.spec(), [p.x, p.y], 1.35)
+                            });
+                            if let Some(hit) = hit {
+                                let pol_override = if hit.existing_interlock.is_some() {
+                                    None
+                                } else {
+                                    Some(st.lock_polarity)
+                                };
+                                let mut spec = st.world.spec().clone();
+                                if let Some(msg) = place_or_cycle_interlock(
+                                    &mut spec,
+                                    hit.rod_a,
+                                    hit.rod_b,
+                                    hit.world_xy,
+                                    pol_override,
+                                ) {
+                                    st.commit_authored_spec(msg.clone(), spec, Some(hit.rod_b));
+                                    drop(st);
+                                    ui.toasts.success(msg);
+                                    ui.bump_circuit();
+                                    return EventResult::Release;
+                                }
+                            } else {
+                                drop(st);
+                                ui.toasts
+                                    .info("Click near an X-rod / Y-rod crossing to place a lock");
+                                return EventResult::Release;
+                            }
+                        }
+
                         if was_click && e.view_width > 0.0 && e.view_height > 0.0 {
                             let u = e.local_x / e.view_width;
                             let v = e.local_y / e.view_height;
@@ -6421,18 +8041,87 @@ fn build_center_pane(
             let _tick = ui.hud_tick.get();
             let _dark = ui.dark_mode.get();
             let playbook_open = ui.playbook_open.get();
-            let (color_mode, material, iso_summary, ctx_menu, playbook_prog) = {
+            let (
+                color_mode,
+                material,
+                iso_summary,
+                ctx_menu,
+                playbook_prog,
+                tool_state,
+                poke_rod_name,
+                poke_readout,
+                crank_deg,
+            ) = {
                 let st = state.borrow();
+                let pr = st.world.poke_readout();
+                let pr_name = pr
+                    .and_then(|p| st.world.spec().rods.get(p.rod))
+                    .map(|r| r.name.clone());
+                let cdeg = st.crank_dragging.then(|| st.world.current_phase_degrees());
                 (
                     st.settings.color_mode,
                     st.material,
                     st.isolation_summary.clone(),
                     st.context_menu.clone(),
                     st.playbook,
+                    ToolStripState {
+                        tool: st.active_tool,
+                        draw_axis: st.draw_axis,
+                        draw_role: st.draw_role,
+                        draw_phase: st.draw_phase,
+                        num_phases: st.world.clock().num_phases().max(1),
+                        lock_polarity: st.lock_polarity,
+                        can_undo: st.undo_history.can_undo(),
+                        can_redo: st.undo_history.can_redo(),
+                        undo_label: st.undo_history.undo_label().map(str::to_owned),
+                        redo_label: st.undo_history.redo_label().map(str::to_owned),
+                    },
+                    pr_name,
+                    pr,
+                    cdeg,
                 )
             };
 
-            let mut layers: Vec<View> = Vec::with_capacity(4);
+            let mut layers: Vec<View> = Vec::with_capacity(6);
+            layers.push(build_viewport_tool_strip(
+                &tool_state,
+                ToolStripCallbacks {
+                    on_select_tool: Rc::new(clone!([state, ui], move |tool| {
+                        set_viewport_tool_action(&state, &ui, tool);
+                    })),
+                    on_select_axis: Rc::new(clone!([state, ui], move |axis| {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.draw_axis = axis;
+                            st.sync_author_preview();
+                        }
+                        ui.bump_hud();
+                    })),
+                    on_select_role: Rc::new(clone!([state, ui], move |role| {
+                        state.borrow_mut().draw_role = role;
+                        ui.bump_hud();
+                    })),
+                    on_select_phase: Rc::new(clone!([state, ui], move |ph| {
+                        state.borrow_mut().draw_phase = ph;
+                        ui.bump_hud();
+                    })),
+                    on_select_polarity: Rc::new(clone!([state, ui], move |pol| {
+                        state.borrow_mut().lock_polarity = pol;
+                        ui.bump_hud();
+                    })),
+                    on_undo: Rc::new(clone!([state, ui], move || {
+                        undo_edit_action(&state, &ui);
+                    })),
+                    on_redo: Rc::new(clone!([state, ui], move || {
+                        redo_edit_action(&state, &ui);
+                    })),
+                },
+            ));
+            if let Some(poke_banner) =
+                build_tactile_poke_banner(poke_rod_name.as_deref(), poke_readout, crank_deg)
+            {
+                layers.push(poke_banner);
+            }
             layers.push(build_color_legend_hud(
                 color_mode,
                 material,
@@ -6559,6 +8248,7 @@ fn build_center_pane(
 
 fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
     let _tick = ui.hud_tick.get();
+    let compact = ui.workbench_mode.get() == 1;
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
@@ -6628,51 +8318,70 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     };
     let gpu_ink = accessible_ink(tc.success, backing, 4.5);
 
-    let mut chip_items = vec![
-        label(format!("Clock {freq_str}"))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .build(),
-        label(format!("·  {temp_str}"))
-            .caption()
-            .monospace()
-            .secondary()
-            .build(),
-    ];
-    if let Some(rods_n) = gpu_rod_count {
-        chip_items.push(
-            label(format!("·  GPU ({} rods)", format_thousands(rods_n)))
+    let chip_items = if compact {
+        vec![
+            label(freq_str).caption().monospace().tabular_nums().build(),
+            label(format!("·  {} contacts", format_thousands(contacts_len)))
                 .caption()
                 .monospace()
                 .tabular_nums()
-                .color(gpu_ink)
+                .color(contact_ink)
+                .build(),
+            label(format!("·  {fps_smooth:.0} fps"))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .secondary()
+                .build(),
+        ]
+    } else {
+        let mut items = vec![
+            label(format!("Clock {freq_str}"))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .build(),
+            label(format!("·  {temp_str}"))
+                .caption()
+                .monospace()
+                .secondary()
+                .build(),
+        ];
+        if let Some(rods_n) = gpu_rod_count {
+            items.push(
+                label(format!("·  GPU ({} rods)", format_thousands(rods_n)))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .color(gpu_ink)
+                    .build(),
+            );
+        }
+        items.push(
+            label(format!("·  Heat {diss_short}"))
+                .caption()
+                .monospace()
+                .tabular_nums()
                 .build(),
         );
-    }
-    chip_items.push(
-        label(format!("·  Heat {diss_short}"))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .build(),
-    );
-    chip_items.push(
-        label(format!("·  Contacts {}", format_thousands(contacts_len)))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .color(contact_ink)
-            .build(),
-    );
-    chip_items.push(
-        label(format!("·  {fps_smooth:.0} fps"))
-            .caption()
-            .monospace()
-            .tabular_nums()
-            .secondary()
-            .build(),
-    );
+        items.push(
+            label(format!("·  Contacts {}", format_thousands(contacts_len)))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .color(contact_ink)
+                .build(),
+        );
+        items.push(
+            label(format!("·  {fps_smooth:.0} fps"))
+                .caption()
+                .monospace()
+                .tabular_nums()
+                .secondary()
+                .build(),
+        );
+        items
+    };
 
     hstack(chip_items)
         .align(AlignItems::Center)
@@ -6914,6 +8623,14 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         )
     };
 
+    let source_probe_for_sel = state.borrow().settings.selected_rod.and_then(|sel| {
+        let st = state.borrow();
+        st.source_map.as_ref().and_then(|m| {
+            m.entry_for_rod(sel)
+                .map(|e| (m.kind, e.line, e.label.clone()))
+        })
+    });
+
     if let Some((
         idx,
         name,
@@ -7088,6 +8805,51 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 })
                 .fill_width(),
         );
+
+        if let Some((src_kind, src_line, src_label)) = source_probe_for_sel {
+            rod_rows.push(with_control_size(ControlSize::Small, || {
+                hstack([
+                    badge(format!("{} L{src_line}", src_kind.label()))
+                        .variant(BadgeVariant::Info)
+                        .build()
+                        .with_style(|s| s.flex_shrink(0.0)),
+                    label(&src_label)
+                        .caption()
+                        .monospace()
+                        .truncate()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    button("Source")
+                        .variant(ButtonVariant::Secondary)
+                        .icon(icons::CODE)
+                        .build()
+                        .on_click(clone!([state, ui], move || {
+                            jump_to_rod_source_action(&state, &ui, idx);
+                        })),
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Xs)
+                .build()
+                .fill_width()
+            }));
+        }
+
+        // Keep inline rename field synced when the selected rod changes without clobbering edits.
+        {
+            let mut st = state.borrow_mut();
+            if st.last_rename_rod_idx != Some(idx) {
+                st.last_rename_rod_idx = Some(idx);
+                ui.rod_rename_field.set(&name);
+            }
+        }
+        rod_rows.push(build_rod_editor_section(
+            &spec_for_drc,
+            idx,
+            &ui.rod_rename_field,
+            Rc::new(clone!([state, ui], move |ridx, edit| {
+                apply_rod_edit_action(&state, &ui, ridx, edit);
+            })),
+        ));
 
         let rod_cell = RefCell::new(Some(vstack(rod_rows).gap(Space::Xs).build().fill_width()));
         items.push(
@@ -7379,6 +9141,341 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .fill_width()
 }
 
+fn build_verilog_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let on_compile: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+        compile_and_load_verilog(&state, &ui);
+    }));
+    build_verilog_tab(VerilogTabProps {
+        editor: &ui.verilog_editor,
+        template_idx: &ui.verilog_template_idx,
+        template_open: &ui.verilog_template_open,
+        pdk_idx: &ui.verilog_pdk_idx,
+        status: &ui.verilog_status,
+        on_select_template: Box::new(clone!([ui], move |idx| {
+            if let Some(tpl) = VERILOG_TEMPLATES.get(idx) {
+                ui.verilog_editor.set_text(tpl.source);
+                ui.verilog_editor.set_diagnostics(Vec::new());
+                ui.verilog_status.set(VerilogCompileStatus::Idle);
+            }
+        })),
+        on_compile,
+        on_open_file: Rc::new(clone!([ui], move || {
+            let ui_cb = ui.clone();
+            platform_io::open_source_file(
+                "Open Verilog RTL (.v)",
+                &["v", "sv", "txt"],
+                move |res| match res {
+                    Ok((fname, src)) => {
+                        ui_cb.verilog_editor.set_text(&src);
+                        ui_cb.verilog_editor.set_diagnostics(Vec::new());
+                        ui_cb.verilog_status.set(VerilogCompileStatus::Idle);
+                        ui_cb.toasts.success(format!("Loaded {fname}"));
+                    }
+                    Err(err) => {
+                        ui_cb.toasts.error(format!("Could not open Verilog: {err}"));
+                    }
+                },
+            );
+        })),
+        on_save_file: Rc::new(clone!([ui], move || {
+            let src = ui.verilog_editor.snapshot().to_string();
+            match platform_io::save_text_file(
+                "Save Verilog RTL",
+                "design.v",
+                "Verilog RTL",
+                "v",
+                "text/plain",
+                &src,
+            ) {
+                Ok(Some(name)) => {
+                    ui.toasts.success(format!("Saved {name}"));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ui.toasts.error(format!("Save failed: {err}"));
+                }
+            }
+        })),
+    })
+}
+
+fn build_pendulum_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let readout_view = component(
+        "pendulum-live-readout",
+        clone!([state, ui], move || {
+            let _tick = ui.hud_tick.get();
+            let want_dir = if ui.rev_dir_sig.get() == 1 { -1 } else { 1 };
+            let readout = {
+                let mut st = state.borrow_mut();
+                let st_ref = &mut *st;
+                if let Some(mut sess) = st_ref.pendulum.take() {
+                    if sess.state.dir != want_dir {
+                        sess.state.dir = want_dir;
+                        sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
+                    }
+                    let ro = sess.readout();
+                    st_ref.pendulum = Some(sess);
+                    ro
+                } else {
+                    PendulumLiveReadout::default()
+                }
+            };
+            build_pendulum_readout_strip(&readout)
+        }),
+    );
+    let on_assemble: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+        let _ = assemble_and_load_pendulum(&state, &ui);
+    }));
+    let on_load_autonomous: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+        let _ = load_autonomous_rom_computer(&state, &ui);
+    }));
+    let on_step_cycles: Rc<dyn Fn(usize)> = Rc::new(clone!([state, ui], move |n: usize| {
+        step_pendulum_cycles(&state, &ui, n);
+    }));
+    let on_reset_program: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
+        reset_pendulum_program(&state, &ui);
+    }));
+    build_pendulum_tab(PendulumTabProps {
+        editor: &ui.pendulum_editor,
+        lang_sig: &ui.pendulum_lang_sig,
+        template_idx: &ui.pendulum_template_idx,
+        template_open: &ui.pendulum_template_open,
+        rev_dir_sig: &ui.rev_dir_sig,
+        status: &ui.pendulum_status,
+        readout_view,
+        on_select_lang: Box::new(clone!([ui], move |lang_idx| {
+            if lang_idx == 1 {
+                install_janus_highlighter(&ui.pendulum_editor);
+                if let Some(tpl) = JANUS_TEMPLATES.first() {
+                    ui.pendulum_editor.set_text(tpl.source);
+                }
+            } else {
+                install_pendulum_highlighter(&ui.pendulum_editor);
+                if let Some(tpl) = PENDULUM_TEMPLATES.first() {
+                    ui.pendulum_editor.set_text(tpl.source);
+                }
+            }
+            ui.pendulum_template_idx.set(Some(0));
+            ui.pendulum_editor.set_diagnostics(Vec::new());
+            ui.pendulum_status.set(PendulumAsmStatus::Idle);
+        })),
+        on_select_template: Box::new(clone!([ui], move |idx| {
+            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
+            let src = if is_janus {
+                JANUS_TEMPLATES.get(idx).map(|t| t.source)
+            } else {
+                PENDULUM_TEMPLATES.get(idx).map(|t| t.source)
+            };
+            if let Some(source) = src {
+                ui.pendulum_editor.set_text(source);
+                ui.pendulum_editor.set_diagnostics(Vec::new());
+                ui.pendulum_status.set(PendulumAsmStatus::Idle);
+            }
+        })),
+        on_assemble,
+        on_load_autonomous,
+        on_step_cycles,
+        on_reset_program,
+        on_open_file: Rc::new(clone!([ui], move || {
+            let ui_cb = ui.clone();
+            platform_io::open_source_file(
+                "Open Pendulum ASM or Janus Source",
+                &["janus", "pasm", "asm", "txt"],
+                move |res| match res {
+                    Ok((fname, src)) => {
+                        let is_janus = fname.ends_with(".janus") || src.contains("procedure ");
+                        if is_janus {
+                            ui_cb.pendulum_lang_sig.set(1);
+                            install_janus_highlighter(&ui_cb.pendulum_editor);
+                        } else {
+                            ui_cb.pendulum_lang_sig.set(0);
+                            install_pendulum_highlighter(&ui_cb.pendulum_editor);
+                        }
+                        ui_cb.pendulum_editor.set_text(&src);
+                        ui_cb.pendulum_editor.set_diagnostics(Vec::new());
+                        ui_cb.pendulum_status.set(PendulumAsmStatus::Idle);
+                        ui_cb.toasts.success(format!("Loaded {fname}"));
+                    }
+                    Err(err) => {
+                        ui_cb.toasts.error(format!("Could not open source: {err}"));
+                    }
+                },
+            );
+        })),
+        on_save_file: Rc::new(clone!([ui], move || {
+            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
+            let (fname, ext) = if is_janus {
+                ("program.janus", "janus")
+            } else {
+                ("program.pasm", "pasm")
+            };
+            let src = ui.pendulum_editor.snapshot().to_string();
+            match platform_io::save_text_file(
+                "Save Reversible Source",
+                fname,
+                "Reversible Source",
+                ext,
+                "text/plain",
+                &src,
+            ) {
+                Ok(Some(name)) => {
+                    ui.toasts.success(format!("Saved {name}"));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ui.toasts.error(format!("Save failed: {err}"));
+                }
+            }
+        })),
+    })
+}
+
+/// Full-height side-by-side **Authoring Studio** pane rendered on the left half of `Author` mode.
+fn build_author_studio_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let theme = ThemeContext::current_theme();
+    let tc = theme.colors();
+
+    let header = with_control_size(ControlSize::Small, || {
+        hstack([
+            icon(icons::CODE).size(15.0).color(tc.primary).build(),
+            label("Authoring Studio").subheading().build(),
+            spacer().into(),
+            segmented_control(
+                &["Verilog RTL", "Pendulum / Janus", "Testbench"],
+                &ui.author_studio_tab,
+            )
+            .size(ControlSize::Small)
+            .build(),
+        ])
+        .align(AlignItems::Center)
+        .gap(Space::Sm)
+        .build()
+        .with_style(move |s| {
+            s.padding_inline(Space::Sm)
+                .padding_block(Space::Xs)
+                .background(tc.surface)
+                .border_bottom(1.0, tc.border)
+                .flex_shrink(0.0)
+        })
+        .fill_width()
+    });
+
+    let cross_probe_strip = component(
+        "author-cross-probe-bar",
+        clone!([state, ui], move || {
+            let _dark = ui.dark_mode.get();
+            let _rev = ui.circuit_rev.get();
+            let (smap, active_line) = {
+                let st = state.borrow();
+                (st.source_map.clone(), st.active_probe_line)
+            };
+            build_cross_probe_bar(
+                smap.as_ref(),
+                active_line,
+                Rc::new(clone!([state, ui], move |line| {
+                    isolate_source_line_action(&state, &ui, line);
+                })),
+                Rc::new(clone!([state, ui], move || {
+                    if state.borrow_mut().clear_isolation() {
+                        state.borrow_mut().active_probe_line = None;
+                        ui.toasts.info("Showing all rods");
+                        ui.bump_circuit();
+                    }
+                })),
+            )
+        }),
+    );
+
+    let body = component(
+        "author-studio-body",
+        clone!([state, ui], move || {
+            let tab = ui.author_studio_tab.get();
+            match tab {
+                0 => View::new()
+                    .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+                    .fill_width()
+                    .fill_height()
+                    .child(build_verilog_pane_view(&state, &ui)),
+                1 => {
+                    let editor_area = View::new()
+                        .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+                        .fill_width()
+                        .child(build_pendulum_pane_view(&state, &ui));
+                    let dbg_area = component(
+                        "author-time-travel-debugger",
+                        clone!([state, ui], move || {
+                            let _tick = ui.hud_tick.get();
+                            let _rev = ui.circuit_rev.get();
+                            let snap = build_debugger_snapshot(&state.borrow());
+                            build_time_travel_debugger_panel(
+                                &snap,
+                                &ui.debugger_scroll,
+                                DebuggerCallbacks {
+                                    on_step_back: Rc::new(clone!([state, ui], move || {
+                                        step_pendulum_signed(&state, &ui, -1, 1);
+                                    })),
+                                    on_step_forward: Rc::new(clone!([state, ui], move || {
+                                        step_pendulum_signed(&state, &ui, 1, 1);
+                                    })),
+                                    on_step_four: Rc::new(clone!([state, ui], move || {
+                                        step_pendulum_cycles(&state, &ui, 4);
+                                    })),
+                                    on_flip_dir: Rc::new(clone!([state, ui], move || {
+                                        let next = usize::from(ui.rev_dir_sig.get_untracked() == 0);
+                                        ui.rev_dir_sig.set(next);
+                                        ui.bump_hud();
+                                    })),
+                                    on_rewind_init: Rc::new(clone!([state, ui], move || {
+                                        reset_pendulum_program(&state, &ui);
+                                    })),
+                                    on_probe_line: Rc::new(clone!([state, ui], move |line| {
+                                        isolate_source_line_action(&state, &ui, line);
+                                    })),
+                                    on_focus_hot_rod: Rc::new(clone!([state, ui], move |ridx| {
+                                        state.borrow_mut().isolate_rod_and_neighbors(ridx);
+                                        ui.bump_hud();
+                                    })),
+                                },
+                            )
+                        }),
+                    );
+                    vstack([editor_area, dbg_area])
+                        .gap(Space::None)
+                        .build()
+                        .fill_width()
+                        .fill_height()
+                }
+                _ => component(
+                    "author-testbench-view",
+                    clone!([state, ui], move || {
+                        let _dark = ui.dark_mode.get();
+                        let _rev = ui.circuit_rev.get();
+                        let report = state.borrow().testbench_report.clone();
+                        build_testbench_panel(
+                            report.as_ref(),
+                            &ui.testbench_scroll,
+                            Rc::new(clone!([state, ui], move || {
+                                run_testbench_action(&state, &ui);
+                            })),
+                            Rc::new(clone!([state, ui], move |inputs| {
+                                drive_testbench_row_action(&state, &ui, inputs);
+                            })),
+                        )
+                    }),
+                ),
+            }
+        }),
+    );
+
+    vstack([header, cross_probe_strip, body])
+        .gap(Space::None)
+        .build()
+        .with_style(move |s| s.background(tc.background).overflow(Overflow::Hidden))
+        .key("steric-author-studio")
+        .fill_width()
+        .fill_height()
+}
+
 /// Builds the bottom drawer shell. Keeps the Verilog RTL tab completely isolated from 10 Hz
 /// `hud_tick` updates so typing in `CodeEditor` has zero rebuild churn.
 fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
@@ -7405,65 +9502,7 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width()
             .child(component(
                 "drawer-verilog-tab",
-                clone!([state, ui], move || {
-                    let on_compile: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
-                        compile_and_load_verilog(&state, &ui);
-                    }));
-                    build_verilog_tab(VerilogTabProps {
-                        editor: &ui.verilog_editor,
-                        template_idx: &ui.verilog_template_idx,
-                        template_open: &ui.verilog_template_open,
-                        pdk_idx: &ui.verilog_pdk_idx,
-                        status: &ui.verilog_status,
-                        on_select_template: Box::new(clone!([ui], move |idx| {
-                            if let Some(tpl) = VERILOG_TEMPLATES.get(idx) {
-                                ui.verilog_editor.set_text(tpl.source);
-                                ui.verilog_editor.set_diagnostics(Vec::new());
-                                ui.verilog_status.set(VerilogCompileStatus::Idle);
-                            }
-                        })),
-                        on_compile,
-                        on_open_file: Rc::new(clone!([ui], move || {
-                            let ui_cb = ui.clone();
-                            platform_io::open_source_file(
-                                "Open Verilog RTL (.v)",
-                                &["v", "sv", "txt"],
-                                move |res| match res {
-                                    Ok((fname, src)) => {
-                                        ui_cb.verilog_editor.set_text(&src);
-                                        ui_cb.verilog_editor.set_diagnostics(Vec::new());
-                                        ui_cb.verilog_status.set(VerilogCompileStatus::Idle);
-                                        ui_cb.toasts.success(format!("Loaded {fname}"));
-                                    }
-                                    Err(err) => {
-                                        ui_cb
-                                            .toasts
-                                            .error(format!("Could not open Verilog: {err}"));
-                                    }
-                                },
-                            );
-                        })),
-                        on_save_file: Rc::new(clone!([ui], move || {
-                            let src = ui.verilog_editor.snapshot().to_string();
-                            match platform_io::save_text_file(
-                                "Save Verilog RTL",
-                                "design.v",
-                                "Verilog RTL",
-                                "v",
-                                "text/plain",
-                                &src,
-                            ) {
-                                Ok(Some(name)) => {
-                                    ui.toasts.success(format!("Saved {name}"));
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    ui.toasts.error(format!("Save failed: {err}"));
-                                }
-                            }
-                        })),
-                    })
-                }),
+                clone!([state, ui], move || build_verilog_pane_view(&state, &ui)),
             ))
     } else if tab == 5 {
         // Pendulum ASM tab — editor NEVER tracks `hud_tick`; live registers stay inside a child component.
@@ -7472,139 +9511,27 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             .fill_width()
             .child(component(
                 "drawer-pendulum-tab",
-                clone!([state, ui], move || {
-                    let readout_view = component(
-                        "pendulum-live-readout",
-                        clone!([state, ui], move || {
-                            let _tick = ui.hud_tick.get();
-                            let want_dir = if ui.rev_dir_sig.get() == 1 { -1 } else { 1 };
-                            let readout = {
-                                let mut st = state.borrow_mut();
-                                let st_ref = &mut *st;
-                                if let Some(mut sess) = st_ref.pendulum.take() {
-                                    if sess.state.dir != want_dir {
-                                        sess.state.dir = want_dir;
-                                        sess.apply_inputs_live(&mut st_ref.pins, &mut st_ref.world);
-                                    }
-                                    let ro = sess.readout();
-                                    st_ref.pendulum = Some(sess);
-                                    ro
-                                } else {
-                                    PendulumLiveReadout::default()
-                                }
-                            };
-                            build_pendulum_readout_strip(&readout)
-                        }),
-                    );
-                    let on_assemble: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
-                        let _ = assemble_and_load_pendulum(&state, &ui);
-                    }));
-                    let on_load_autonomous: Rc<dyn Fn()> =
-                        Rc::new(clone!([state, ui], move || {
-                            let _ = load_autonomous_rom_computer(&state, &ui);
-                        }));
-                    let on_step_cycles: Rc<dyn Fn(usize)> =
-                        Rc::new(clone!([state, ui], move |n: usize| {
-                            step_pendulum_cycles(&state, &ui, n);
-                        }));
-                    let on_reset_program: Rc<dyn Fn()> = Rc::new(clone!([state, ui], move || {
-                        reset_pendulum_program(&state, &ui);
-                    }));
-                    build_pendulum_tab(PendulumTabProps {
-                        editor: &ui.pendulum_editor,
-                        lang_sig: &ui.pendulum_lang_sig,
-                        template_idx: &ui.pendulum_template_idx,
-                        template_open: &ui.pendulum_template_open,
-                        rev_dir_sig: &ui.rev_dir_sig,
-                        status: &ui.pendulum_status,
-                        readout_view,
-                        on_select_lang: Box::new(clone!([ui], move |lang_idx| {
-                            if lang_idx == 1 {
-                                install_janus_highlighter(&ui.pendulum_editor);
-                                if let Some(tpl) = JANUS_TEMPLATES.first() {
-                                    ui.pendulum_editor.set_text(tpl.source);
-                                }
-                            } else {
-                                install_pendulum_highlighter(&ui.pendulum_editor);
-                                if let Some(tpl) = PENDULUM_TEMPLATES.first() {
-                                    ui.pendulum_editor.set_text(tpl.source);
-                                }
-                            }
-                            ui.pendulum_template_idx.set(Some(0));
-                            ui.pendulum_editor.set_diagnostics(Vec::new());
-                            ui.pendulum_status.set(PendulumAsmStatus::Idle);
-                        })),
-                        on_select_template: Box::new(clone!([ui], move |idx| {
-                            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
-                            let src = if is_janus {
-                                JANUS_TEMPLATES.get(idx).map(|t| t.source)
-                            } else {
-                                PENDULUM_TEMPLATES.get(idx).map(|t| t.source)
-                            };
-                            if let Some(source) = src {
-                                ui.pendulum_editor.set_text(source);
-                                ui.pendulum_editor.set_diagnostics(Vec::new());
-                                ui.pendulum_status.set(PendulumAsmStatus::Idle);
-                            }
-                        })),
-                        on_assemble,
-                        on_load_autonomous,
-                        on_step_cycles,
-                        on_reset_program,
-                        on_open_file: Rc::new(clone!([ui], move || {
-                            let ui_cb = ui.clone();
-                            platform_io::open_source_file(
-                                "Open Pendulum ASM or Janus Source",
-                                &["janus", "pasm", "asm", "txt"],
-                                move |res| match res {
-                                    Ok((fname, src)) => {
-                                        let is_janus =
-                                            fname.ends_with(".janus") || src.contains("procedure ");
-                                        if is_janus {
-                                            ui_cb.pendulum_lang_sig.set(1);
-                                            install_janus_highlighter(&ui_cb.pendulum_editor);
-                                        } else {
-                                            ui_cb.pendulum_lang_sig.set(0);
-                                            install_pendulum_highlighter(&ui_cb.pendulum_editor);
-                                        }
-                                        ui_cb.pendulum_editor.set_text(&src);
-                                        ui_cb.pendulum_editor.set_diagnostics(Vec::new());
-                                        ui_cb.pendulum_status.set(PendulumAsmStatus::Idle);
-                                        ui_cb.toasts.success(format!("Loaded {fname}"));
-                                    }
-                                    Err(err) => {
-                                        ui_cb.toasts.error(format!("Could not open source: {err}"));
-                                    }
-                                },
-                            );
-                        })),
-                        on_save_file: Rc::new(clone!([ui], move || {
-                            let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
-                            let (fname, ext) = if is_janus {
-                                ("program.janus", "janus")
-                            } else {
-                                ("program.pasm", "pasm")
-                            };
-                            let src = ui.pendulum_editor.snapshot().to_string();
-                            match platform_io::save_text_file(
-                                "Save Reversible Source",
-                                fname,
-                                "Reversible Source",
-                                ext,
-                                "text/plain",
-                                &src,
-                            ) {
-                                Ok(Some(name)) => {
-                                    ui.toasts.success(format!("Saved {name}"));
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    ui.toasts.error(format!("Save failed: {err}"));
-                                }
-                            }
-                        })),
-                    })
-                }),
+                clone!([state, ui], move || build_pendulum_pane_view(&state, &ui)),
+            ))
+    } else if tab == 6 {
+        // Maker Fab Studio tab — isolated from 10 Hz `hud_tick` churn for reliable calibration typing & clicks.
+        View::new()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+            .fill_width()
+            .child(component(
+                "drawer-fab-tab",
+                clone!([state, ui], move || build_fab_maker_pane_view(&state, &ui)),
+            ))
+    } else if tab == 7 {
+        // Side-by-Side A/B Experiment Bench & Shareable WebGPU Stories — isolated from 10 Hz `hud_tick`.
+        View::new()
+            .with_style(|s| s.flex_grow(1.0).min_height(0.0).overflow(Overflow::Hidden))
+            .fill_width()
+            .child(component(
+                "drawer-ab-stories-tab",
+                clone!([state, ui], move || build_research_bench_pane_view(
+                    &state, &ui
+                )),
             ))
     } else {
         View::new()
@@ -7623,6 +9550,189 @@ fn build_drawer_container(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         mode_badge,
         clone!([ui], move || ui.drawer_open.set(false)),
         body,
+    )
+}
+
+fn build_fab_maker_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let _rev = ui.circuit_rev.get();
+    let _dark = ui.dark_mode.get();
+    let _sub = ui.fab_subtab.get();
+    let cur_plate = ui.build_plate_preview.get();
+    let cur_explode = ui.explode_factor.get();
+    let mm = ui.export_dialog.stl_mm_per_stroke.get().clamp(2.0, 12.0);
+    let clr = ui.export_dialog.stl_clearance_mm.get().clamp(0.05, 1.0);
+    let emboss = ui.export_dialog.emboss_pin_labels.get();
+
+    let snap = {
+        let st = state.borrow();
+        let stl_opts = StlExportOptions {
+            mm_per_stroke: mm,
+            clearance_mm: clr,
+            emboss_pin_labels: emboss,
+            ..StlExportOptions::default()
+        };
+        let plates = compute_split_plate_bom(st.world.spec(), stl_opts);
+        let assembly_steps = build_assembly_guide(st.world.spec(), stl_opts);
+        let mut gds_opts = GdsiiExportOptions::for_spec(st.world.spec());
+        gds_opts.stack = st.pdk2_stack;
+        let pdk2_overlap = audit_pdk2_2d_overlaps(st.world.spec(), &gds_opts);
+        let mems_report = analyze_mems_reliability(st.world.spec(), st.mems_coating);
+        FabMakerSnapshot {
+            build_plate_preview: cur_plate,
+            explode_factor: cur_explode,
+            color_mode: st.settings.color_mode,
+            is_mems_scale: st.material == MaterialPreset::SiliconMemsUm,
+            plates,
+            clearance_mm: clr,
+            mm_per_stroke: mm,
+            emboss_pin_labels: emboss,
+            jam_report: st.jam_margin_report.clone(),
+            jam_clearance_offset_mm: st.jam_clearance_offset_mm,
+            cal_clearance_mm: st.cal_clearance_mm,
+            cal_slip_angle_deg: st.cal_slip_angle_deg,
+            active_calibrated_label: st
+                .active_calibrated_material
+                .as_ref()
+                .map(|m| m.name.clone()),
+            assembly_steps,
+            active_assembly_step: st.active_assembly_step,
+            pdk2_stack: st.pdk2_stack,
+            pdk2_overlap,
+            mems_coating: st.mems_coating,
+            mems_report,
+        }
+    };
+
+    build_fab_maker_panel(
+        &snap,
+        &ui.fab_subtab,
+        &ui.cal_profile_field,
+        FabMakerCallbacks {
+            on_toggle_build_plate: Rc::new(clone!([state, ui], move || {
+                let next = !ui.build_plate_preview.get_untracked();
+                set_build_plate_preview(&state, &ui, next);
+                state.borrow_mut().playbook.explored_fab_or_export = true;
+                ui.bump_circuit();
+            })),
+            on_set_explode: Rc::new(clone!([state, ui], move |val| {
+                ui.explode_factor.set(val);
+                state.borrow_mut().settings.explode_factor = val;
+                ui.bump_circuit();
+            })),
+            on_run_jam_sweep: Rc::new(clone!([state, ui], move || {
+                run_jam_margin_sweep_action(&state, &ui, true);
+            })),
+            on_set_jam_offset: Rc::new(clone!([state, ui], move |off| {
+                state.borrow_mut().jam_clearance_offset_mm = off;
+                run_jam_margin_sweep_action(&state, &ui, true);
+            })),
+            on_toggle_jam_heatmap: Rc::new(clone!([state, ui], move || {
+                toggle_jam_heatmap_action(&state, &ui, false);
+            })),
+            on_focus_rod: Rc::new(clone!([state, ui], move |ridx| {
+                state.borrow_mut().isolate_rod_and_neighbors(ridx);
+                ui.bump_hud();
+            })),
+            on_export_coupon_stl: Rc::new(clone!([state, ui], move || {
+                export_clearance_coupon_action(&state, &ui);
+            })),
+            on_set_cal_clearance: Rc::new(clone!([state, ui], move |clr_val| {
+                state.borrow_mut().cal_clearance_mm = clr_val;
+                ui.export_dialog.stl_clearance_mm.set(clr_val);
+                ui.bump_circuit();
+            })),
+            on_set_cal_angle: Rc::new(clone!([state, ui], move |deg| {
+                state.borrow_mut().cal_slip_angle_deg = deg;
+                ui.bump_circuit();
+            })),
+            on_apply_calibration: Rc::new(clone!([state, ui], move |profile| {
+                apply_maker_calibration_action(&state, &ui, profile);
+            })),
+            on_select_assembly_step: Rc::new(clone!([state, ui], move |idx| {
+                select_assembly_step_action(&state, &ui, idx);
+            })),
+            on_export_assembly_guide: Rc::new(clone!([state, ui], move || {
+                export_assembly_guide_action(&state, &ui);
+            })),
+            on_select_pdk2_stack: Rc::new(clone!([state, ui], move |stack| {
+                state.borrow_mut().pdk2_stack = stack;
+                ui.toasts.info(format!("PDK-2 stack: {}", stack.label()));
+                ui.bump_circuit();
+            })),
+            on_select_mems_coating: Rc::new(clone!([state, ui], move |coating| {
+                state.borrow_mut().mems_coating = coating;
+                ui.bump_circuit();
+            })),
+            on_export_gdsii: Rc::new(clone!([state, ui], move || {
+                export_gdsii_dialog(&state, &ui);
+            })),
+            on_export_svg_masks: Rc::new(clone!([state, ui], move || {
+                export_svg_mask_dialog(&state, &ui);
+            })),
+            on_switch_mems: Rc::new(clone!([state, ui], move || {
+                execute_palette_command(&state, &ui, CommandId::ScaleSiliconMems);
+            })),
+            on_open_export: Rc::new(clone!([ui], move || {
+                ui.close_all_modals();
+                ui.export_dialog.open.set(true);
+            })),
+            on_export_review: Rc::new(clone!([state, ui], move || {
+                export_review_package_action(&state, &ui);
+            })),
+        },
+    )
+}
+
+fn build_research_bench_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {
+    let _rev = ui.circuit_rev.get();
+    let _dark = ui.dark_mode.get();
+    let snap = {
+        let st = state.borrow();
+        ResearchBenchSnapshot {
+            run_a: st.ab_run_a.clone(),
+            run_b: st.ab_run_b.clone(),
+            stories: st.story_slides.clone(),
+            active_story_idx: st.active_story_idx,
+            circuit_name: st.world.spec().name.clone(),
+        }
+    };
+
+    build_research_bench_panel(
+        &snap,
+        &ui.story_title_field,
+        &ui.story_caption_field,
+        ResearchBenchCallbacks {
+            on_capture_a: Rc::new(clone!([state, ui], move || {
+                capture_ab_run_action(&state, &ui, false);
+            })),
+            on_capture_b: Rc::new(clone!([state, ui], move || {
+                capture_ab_run_action(&state, &ui, true);
+            })),
+            on_auto_ab_adiabatic: Rc::new(clone!([state, ui], move || {
+                run_auto_ab_adiabatic_action(&state, &ui);
+            })),
+            on_load_a: Rc::new(clone!([state, ui], move || {
+                load_ab_run_action(&state, &ui, false);
+            })),
+            on_load_b: Rc::new(clone!([state, ui], move || {
+                load_ab_run_action(&state, &ui, true);
+            })),
+            on_add_story_slide: Rc::new(clone!([state, ui], move |title, caption| {
+                add_story_slide_action(&state, &ui, title, caption);
+            })),
+            on_auto_story_tour: Rc::new(clone!([state, ui], move || {
+                auto_story_tour_action(&state, &ui);
+            })),
+            on_play_story_slide: Rc::new(clone!([state, ui], move |idx| {
+                play_story_slide_action(&state, &ui, idx);
+            })),
+            on_delete_story_slide: Rc::new(clone!([state, ui], move |idx| {
+                delete_story_slide_action(&state, &ui, idx);
+            })),
+            on_save_story_bundle: Rc::new(clone!([state, ui], move || {
+                save_project_action(&state, &ui, true);
+            })),
+        },
     )
 }
 
@@ -9047,5 +11157,341 @@ mod tests {
         let mech_id = state.borrow().world.spec().mechanisms[0].id().to_owned();
         detach_mechanism_action(&state, &ui, &mech_id);
         assert!(state.borrow().world.spec().mechanisms.is_empty());
+    }
+
+    #[cfg(feature = "headless")]
+    #[test]
+    fn workbench_phase1_tactile_authoring_blank_grid_edit_undo_and_cells() {
+        use lumina::ViewTree;
+        use lumina_ui::theme::{with_dark_theme, with_light_theme};
+
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // 1. Start a Blank Mechanical Grid and verify 0-rod clean layout + DrawRod tool active.
+        start_blank_grid_action(&state, &ui);
+        assert_eq!(state.borrow().world.spec().rods.len(), 0);
+        assert_eq!(state.borrow().active_tool, ViewportTool::DrawRod);
+
+        // 2. Draw an X input rod and a Y output rod, then place a NOT steric lock at their crossing.
+        {
+            let mut st = state.borrow_mut();
+            let mut spec = st.world.spec().clone();
+            let (a, lbl_a) = add_snapped_rod(
+                &mut spec,
+                Axis::X,
+                [0.0, 2.0],
+                [3.5, 2.0],
+                RodRole::Input,
+                0,
+            );
+            st.commit_authored_spec(lbl_a, spec, Some(a));
+
+            let mut spec2 = st.world.spec().clone();
+            let (y, lbl_y) = add_snapped_rod(
+                &mut spec2,
+                Axis::Y,
+                [2.0, 0.0],
+                [2.0, 4.0],
+                RodRole::Output,
+                0,
+            );
+            st.commit_authored_spec(lbl_y, spec2, Some(y));
+
+            let hit = find_nearest_crossing(st.world.spec(), [2.0, 2.0], 1.0)
+                .expect("crossing between sketched X and Y rods");
+            let mut spec3 = st.world.spec().clone();
+            let lock_msg = place_or_cycle_interlock(
+                &mut spec3,
+                hit.rod_a,
+                hit.rod_b,
+                hit.world_xy,
+                Some(LockPolarity::BlockOnOne),
+            )
+            .expect("interlock placed");
+            st.commit_authored_spec(lock_msg, spec3, Some(hit.rod_b));
+        }
+        assert_eq!(state.borrow().world.spec().rods.len(), 2);
+        assert_eq!(state.borrow().world.spec().interlocks.len(), 1);
+        assert!(state.borrow().undo_history.can_undo());
+
+        // 3. Edit selected rod properties live (rename, phase, detent, duplicate) and verify Undo/Redo.
+        apply_rod_edit_action(&state, &ui, 1, RodEdit::Rename("inv_out".to_owned()));
+        assert_eq!(state.borrow().world.spec().rods[1].name, "inv_out");
+        apply_rod_edit_action(&state, &ui, 1, RodEdit::SetPhase(2));
+        assert_eq!(state.borrow().world.spec().rods[1].phase, 2);
+        apply_rod_edit_action(&state, &ui, 1, RodEdit::SetDetentKt(20.0));
+        assert!(state.borrow().world.spec().rods[1].detent_barrier_j > 0.0);
+
+        undo_edit_action(&state, &ui);
+        assert_eq!(state.borrow().world.spec().rods[1].detent_barrier_j, 0.0);
+        redo_edit_action(&state, &ui);
+        assert!(state.borrow().world.spec().rods[1].detent_barrier_j > 0.0);
+
+        // 4. Stamp a built-in NOR2 cell onto the canvas and engage a tactile Poke handle.
+        stamp_builtin_cell_action(&state, &ui, BuiltinCellKind::Nor2Gate);
+        assert_eq!(state.borrow().world.spec().rods.len(), 5);
+        set_viewport_tool_action(&state, &ui, ViewportTool::Poke);
+        {
+            let mut st = state.borrow_mut();
+            let k_poke = 45.0 * st.world.scale().stiffness_npm();
+            st.world.set_poke_handle(1, 0.85, k_poke);
+            st.world.step_n(400);
+        }
+
+        // 5. Verify full headless UI layout across viewport sizes & themes with tool strip + poke banner.
+        ui.cell_palette_open.set(true);
+        ui.insp_rod_open.set(true);
+        for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+            let res = tree.compute_layout(w, h);
+            assert!(res.is_ok(), "phase-1 layout failed at {w}x{h}: {res:?}");
+            assert!(
+                tree.find_view_by_key("steric-viewport-tool-strip")
+                    .is_some(),
+                "Viewport Authoring Tool Strip missing"
+            );
+            assert!(
+                tree.find_view_by_key("steric-tactile-poke-banner")
+                    .is_some(),
+                "Tactile Poke Force Banner missing"
+            );
+        }
+    }
+
+    #[cfg(feature = "headless")]
+    #[test]
+    fn workbench_phase2_split_author_cross_probe_testbench_and_debugger() {
+        use lumina::ViewTree;
+        use lumina_ui::theme::{with_dark_theme, with_light_theme};
+
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // 1. Compile Verilog Full Adder -> verify SourceMap cross-probe & 8/8 PASS physics testbench.
+        ui.open_verilog_editor();
+        ui.verilog_editor.set_text(VERILOG_TEMPLATES[1].source);
+        compile_and_load_verilog(&state, &ui);
+        assert!(state.borrow().source_map.is_some());
+        let first_line = state
+            .borrow()
+            .source_map
+            .as_ref()
+            .expect("source_map")
+            .entries[0]
+            .line;
+        isolate_source_line_action(&state, &ui, first_line);
+        assert!(state.borrow().has_active_isolation());
+        assert_eq!(state.borrow().active_probe_line, Some(first_line));
+
+        ui.open_testbench();
+        run_testbench_action(&state, &ui);
+        {
+            let st = state.borrow();
+            let rep = st.testbench_report.as_ref().expect("testbench report");
+            assert!(rep.has_oracle);
+            assert_eq!(rep.passed_count(), 8);
+            assert_eq!(rep.total_count(), 8);
+        }
+
+        // 2. Compile Janus Fibonacci -> step forward +2, verify prev_state diff, step back -2 -> exact reset.
+        ui.open_pendulum_editor();
+        ui.pendulum_lang_sig.set(1);
+        ui.pendulum_editor.set_text(JANUS_TEMPLATES[0].source);
+        assert!(assemble_and_load_pendulum(&state, &ui));
+        step_pendulum_signed(&state, &ui, 1, 2);
+        {
+            let snap = build_debugger_snapshot(&state.borrow());
+            assert!(snap.active);
+            assert!(snap.prev_state.is_some());
+            assert_eq!(snap.net_steps, 2);
+        }
+        step_pendulum_signed(&state, &ui, -1, 2);
+        {
+            let snap = build_debugger_snapshot(&state.borrow());
+            assert!(snap.exact_reset_verified);
+            assert_eq!(snap.net_steps, 0);
+        }
+
+        // 3. Verify true split Author workspace layout across all 3 studio tabs at 960x600 & 1360x840.
+        for studio_tab in [0, 1, 2] {
+            ui.workbench_mode.set(1);
+            ui.author_studio_tab.set(studio_tab);
+            for (w, h, dark) in [(960.0, 600.0, true), (1360.0, 840.0, false)] {
+                let build = || {
+                    let placeholder = View::new().fill_width().fill_height();
+                    build_workbench_shell(&state, &ui, placeholder)
+                };
+                let root = if dark {
+                    with_dark_theme(build)
+                } else {
+                    with_light_theme(build)
+                };
+                let mut tree =
+                    ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+                let res = tree.compute_layout(w, h);
+                assert!(
+                    res.is_ok(),
+                    "split Author tab {studio_tab} failed at {w}x{h}: {res:?}"
+                );
+                assert!(
+                    tree.find_view_by_key("steric-author-studio").is_some(),
+                    "Split Authoring Studio missing in Author mode"
+                );
+                assert!(
+                    tree.find_view_by_key("author-cross-probe-bar").is_some(),
+                    "Cross-Probe Bar missing in Author mode"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "headless")]
+    #[test]
+    fn workbench_phase3_maker_fab_jam_margin_calibration_and_assembly_guide() {
+        use lumina::ViewTree;
+        use lumina_ui::theme::{with_dark_theme, with_light_theme};
+
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+        switch_workbench_mode(&state, &ui, 3);
+        assert_eq!(ui.drawer_tab.get_untracked(), 6);
+
+        // 1. Run Jam-Margin Sweep & verify 3D Jam Margin Heatmap lens activates.
+        run_jam_margin_sweep_action(&state, &ui, true);
+        {
+            let st = state.borrow();
+            let rep = st.jam_margin_report.as_ref().expect("jam margin report");
+            assert_eq!(rep.points.len(), 5);
+            assert_eq!(rep.rods.len(), st.world.spec().rods.len());
+            assert_eq!(st.settings.color_mode, ColorMode::JamMargin);
+        }
+
+        // 2. Apply 30-second Printer Calibration Wizard profile -> switches to PolymerMm + updates clearance.
+        state.borrow_mut().cal_clearance_mm = 0.35;
+        state.borrow_mut().cal_slip_angle_deg = 16.0;
+        apply_maker_calibration_action(&state, &ui, "Bambu X1C · Silk PLA".to_owned());
+        {
+            let st = state.borrow();
+            assert_eq!(st.material, MaterialPreset::PolymerMm);
+            assert_eq!(
+                st.active_calibrated_material
+                    .as_ref()
+                    .map(|m| m.name.as_str()),
+                Some("Bambu X1C · Silk PLA")
+            );
+            assert!((ui.export_dialog.stl_clearance_mm.get_untracked() - 0.35).abs() < 1e-4);
+            assert!(st.jam_margin_report.is_some());
+        }
+
+        // 3. Step Assembly Guide (Step 3 -> Explode 65%) and render all 3 Fab sub-tabs cleanly.
+        select_assembly_step_action(&state, &ui, 2);
+        assert!((ui.explode_factor.get_untracked() - 0.65).abs() < 1e-4);
+
+        for subtab in [0, 1, 2] {
+            ui.fab_subtab.set(subtab);
+            for (w, h, dark) in [(1280.0, 820.0, true), (1360.0, 840.0, false)] {
+                let build = || {
+                    let placeholder = View::new().fill_width().fill_height();
+                    build_workbench_shell(&state, &ui, placeholder)
+                };
+                let root = if dark {
+                    with_dark_theme(build)
+                } else {
+                    with_light_theme(build)
+                };
+                let mut tree =
+                    ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+                let res = tree.compute_layout(w, h);
+                assert!(
+                    res.is_ok(),
+                    "Fab Maker subtab {subtab} failed layout at {w}x{h}: {res:?}"
+                );
+                assert!(
+                    tree.find_view_by_key("drawer-fab-tab").is_some(),
+                    "Fab Maker Studio missing on subtab {subtab}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "headless")]
+    #[test]
+    fn workbench_phase4_mems_tribology_ab_bench_and_stories() {
+        use lumina::ViewTree;
+        use lumina_ui::theme::{with_dark_theme, with_light_theme};
+
+        let state = Rc::new(RefCell::new(
+            WorkbenchState::new(None, None).unwrap_or_else(|e| unreachable!("init: {e}")),
+        ));
+        let ui = WorkbenchUi::new(0, Some(0));
+
+        // 1. Verify PDK-2 MEMS & Tribology subtab across Multi-Poly vs Planar SOI and coatings.
+        switch_workbench_mode(&state, &ui, 3);
+        ui.fab_subtab.set(3);
+        state.borrow_mut().pdk2_stack = Pdk2ProcessStack::PlanarSoi;
+        state.borrow_mut().mems_coating = MemsCoating::BareSilicon;
+        {
+            let root = with_dark_theme(|| {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            });
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+            assert!(tree.compute_layout(1360.0, 840.0).is_ok());
+            assert!(tree.find_view_by_key("drawer-fab-tab").is_some());
+        }
+
+        // 2. Run Auto A/B Adiabatic benchmark + Auto 3-Slide WebGPU Story tour & bundle round-trip.
+        switch_workbench_mode(&state, &ui, 2);
+        ui.open_drawer_tab(7);
+        run_auto_ab_adiabatic_action(&state, &ui);
+        {
+            let st = state.borrow();
+            assert!(st.ab_run_a.is_some());
+            assert!(st.ab_run_b.is_some());
+        }
+        auto_story_tour_action(&state, &ui);
+        assert_eq!(state.borrow().story_slides.len(), 3);
+        play_story_slide_action(&state, &ui, 2);
+        assert!((ui.explode_factor.get_untracked() - 0.65).abs() < 1e-4);
+
+        let bundle = build_project_bundle_snapshot(&state.borrow(), &ui);
+        assert_eq!(bundle.stories.len(), 3);
+
+        for (w, h, dark) in [(1280.0, 820.0, true), (1360.0, 840.0, false)] {
+            let build = || {
+                let placeholder = View::new().fill_width().fill_height();
+                build_workbench_shell(&state, &ui, placeholder)
+            };
+            let root = if dark {
+                with_dark_theme(build)
+            } else {
+                with_light_theme(build)
+            };
+            let mut tree =
+                ViewTree::new(root).unwrap_or_else(|e| unreachable!("ViewTree failed: {e:?}"));
+            assert!(
+                tree.compute_layout(w, h).is_ok(),
+                "A/B & Stories tab failed layout at {w}x{h}"
+            );
+            assert!(tree.find_view_by_key("drawer-ab-stories-tab").is_some());
+        }
     }
 }

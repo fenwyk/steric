@@ -353,6 +353,34 @@ struct CsrInterlockEntry {
     cubic_stiffness: f64,
 }
 
+/// Active tactile virtual-spring handle pulling a grabbed rod toward a user cursor target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PokeHandle {
+    /// Grabbed rod index inside `CircuitSpec::rods`.
+    pub rod: usize,
+    /// Desired target displacement along the rod's axis in reduced stroke units.
+    pub target_q: f64,
+    /// Virtual mouse spring stiffness in reduced units.
+    pub stiffness_reduced: f64,
+}
+
+/// Live physical force & blocking telemetry for an active [`PokeHandle`] drag.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PokeReadout {
+    /// Grabbed rod index.
+    pub rod: usize,
+    /// Requested target displacement in stroke units.
+    pub target_q: f64,
+    /// Actual physical displacement of the rod in stroke units.
+    pub actual_q: f64,
+    /// Applied virtual-spring pull force in SI newtons (signed along rod axis).
+    pub poke_force_si: f64,
+    /// Magnitude of opposing steric interlock contact force in SI newtons.
+    pub steric_force_si: f64,
+    /// `true` when the rod is physically held back from `target_q` by a steric interlock wall.
+    pub blocked: bool,
+}
+
 /// Live reduced-order physical simulation world.
 #[derive(Debug, Clone)]
 pub struct SimWorld {
@@ -362,6 +390,8 @@ pub struct SimWorld {
     clock: ClockSchedule,
     dt: f64,
     time: f64,
+    /// Manual hand-crank phase offset added to `time` in kinematic clock evaluation (reduced units).
+    clock_phase_offset: f64,
     step_count: u64,
     rng: FastRng,
 
@@ -403,6 +433,9 @@ pub struct SimWorld {
     saved_input_detents: Vec<(usize, f64)>,
     // Coupled external mechanisms (sorting rotors, valves, articulated arms, custom visual rigs).
     mechanisms: Vec<MechanismRuntime>,
+
+    // Optional tactile virtual-spring mouse handle ("Poke" tool).
+    poke_handle: Option<PokeHandle>,
 
     trace: VecDeque<TraceFrame>,
     trace_capacity: usize,
@@ -622,6 +655,7 @@ impl SimWorld {
             clock,
             dt,
             time: 0.0,
+            clock_phase_offset: 0.0,
             step_count: 0,
             rng: FastRng::seed_from_u64(seed),
             rods,
@@ -652,6 +686,7 @@ impl SimWorld {
             saved_input_drives: Vec::new(),
             saved_input_detents: Vec::new(),
             mechanisms: Vec::new(),
+            poke_handle: None,
             trace: VecDeque::with_capacity(512),
             trace_capacity: 512,
             trace_stride: 10,
@@ -1059,9 +1094,191 @@ impl SimWorld {
     #[must_use]
     pub fn current_phase_degrees(&self) -> f64 {
         match self.clock.drive_mode {
-            ClockDriveMode::Kinematic => self.clock.phase_degrees(self.time),
+            ClockDriveMode::Kinematic => self
+                .clock
+                .phase_degrees(self.time + self.clock_phase_offset),
             ClockDriveMode::ResonantFlywheel { .. } => {
                 (self.fw_theta / TAU).rem_euclid(1.0) * 360.0
+            }
+        }
+    }
+
+    /// Engages or updates a compliant tactile virtual-spring handle pulling `rod` toward `target_q`.
+    ///
+    /// Unlike teleporting displacement, the handle exerts a physical spring force
+    /// $F = k_{\text{poke}}(q_{\text{target}} - q)$ so steric interlocks genuinely block, deflect,
+    /// and transmit Newton's 3rd-law reaction loads to neighboring rods while keeping First-Law
+    /// energy accounting closed.
+    pub fn set_poke_handle(&mut self, rod: usize, target_q: f64, stiffness_npm: f64) {
+        if rod >= self.rods.len() || !target_q.is_finite() || !stiffness_npm.is_finite() {
+            return;
+        }
+        let clamped_q = target_q.clamp(-0.12, 1.12);
+        let k_red = self.scale.stiffness_to_reduced(stiffness_npm.max(0.0));
+        let u_before = self.poke_potential_energy();
+        self.poke_handle = Some(PokeHandle {
+            rod,
+            target_q: clamped_q,
+            stiffness_reduced: k_red,
+        });
+        let u_after = self.poke_potential_energy();
+        self.energy.external_drive_work += u_after - u_before;
+        self.evaluate_forces_and_potentials(self.time);
+    }
+
+    /// Releases any active tactile [`PokeHandle`], updating external work cleanly.
+    pub fn clear_poke_handle(&mut self) {
+        if self.poke_handle.is_none() {
+            return;
+        }
+        let u_before = self.poke_potential_energy();
+        self.poke_handle = None;
+        self.energy.external_drive_work -= u_before;
+        self.evaluate_forces_and_potentials(self.time);
+    }
+
+    /// Returns the active tactile [`PokeHandle`], if any.
+    #[must_use]
+    pub const fn poke_handle(&self) -> Option<PokeHandle> {
+        self.poke_handle
+    }
+
+    /// Returns live tactile force & blocking telemetry for the currently grabbed rod.
+    #[must_use]
+    pub fn poke_readout(&self) -> Option<PokeReadout> {
+        let poke = self.poke_handle?;
+        let snap = self.rod_snapshot(poke.rod)?;
+        let diff = poke.target_q - snap.q;
+        let poke_force_red = poke.stiffness_reduced * diff;
+        let steric_force_red = snap.steric_force;
+        Some(PokeReadout {
+            rod: poke.rod,
+            target_q: poke.target_q,
+            actual_q: snap.q,
+            poke_force_si: self.scale.force_to_si(poke_force_red),
+            steric_force_si: self.scale.force_to_si(steric_force_red),
+            blocked: diff.abs() > 0.08 && steric_force_red > 0.15,
+        })
+    }
+
+    /// Manually cranks the clock camshaft forward (`delta_turns > 0`) or backward
+    /// (`delta_turns < 0`) by `delta_turns` full clock cycles while integrating real forward-time
+    /// dissipative physics so interlocks engage, slide, and wedge honestly in both directions.
+    pub fn step_crank_turns(&mut self, delta_turns: f64) {
+        if !delta_turns.is_finite() || delta_turns.abs() < 1.0e-7 {
+            return;
+        }
+        let clamped_turns = delta_turns.clamp(-0.5, 0.5);
+        match self.clock.drive_mode {
+            ClockDriveMode::Kinematic => {
+                let period = self.clock.period_reduced.max(1.0);
+                let delta_phase_t = clamped_turns * period;
+                let substeps = ((delta_phase_t.abs() / self.dt).ceil() as u64).clamp(2, 180);
+                let per_step_phase = delta_phase_t / (substeps as f64);
+                let track_trace = self.trace_capacity > 0;
+                for s in 0..substeps {
+                    let is_last = s + 1 == substeps;
+                    let need_trace =
+                        track_trace && (self.step_count + 1).is_multiple_of(self.trace_stride);
+                    self.step_kinematic_with_phase_delta(per_step_phase, is_last || need_trace);
+                }
+            }
+            ClockDriveMode::ResonantFlywheel { .. } => {
+                let substeps = ((clamped_turns.abs() * 240.0).ceil() as u64).clamp(4, 120);
+                let dtheta = clamped_turns * TAU / (substeps as f64);
+                let track_trace = self.trace_capacity > 0;
+                for s in 0..substeps {
+                    let u_prev = self.evaluate_clock_energy_only(self.time);
+                    self.fw_theta += dtheta;
+                    let u_next = self.evaluate_clock_energy_only(self.time);
+                    self.energy.external_drive_work += u_next - u_prev;
+                    let is_last = s + 1 == substeps;
+                    let need_trace =
+                        track_trace && (self.step_count + 1).is_multiple_of(self.trace_stride);
+                    self.step_inner(is_last || need_trace);
+                }
+            }
+        }
+    }
+
+    fn poke_potential_energy(&self) -> f64 {
+        let Some(poke) = self.poke_handle else {
+            return 0.0;
+        };
+        let Some(r) = self.rods.get(poke.rod) else {
+            return 0.0;
+        };
+        let k_seg = poke.stiffness_reduced / (r.seg_count.max(1) as f64);
+        let mut u = 0.0;
+        for &qi in self.q.iter().skip(r.seg_start).take(r.seg_count) {
+            let diff = qi - poke.target_q;
+            u += 0.5 * k_seg * diff * diff;
+        }
+        u
+    }
+
+    fn step_kinematic_with_phase_delta(&mut self, delta_phase_t: f64, record_telemetry: bool) {
+        let dt = self.dt;
+        let half_dt = 0.5 * dt;
+        let n = self.q.len();
+
+        for i in 0..n {
+            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+            self.q[i] += half_dt * self.v[i];
+        }
+        if let Some(hex) = &mut self.hexapod {
+            for a in 0..3 {
+                hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+                hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+            }
+        }
+        for mech in &mut self.mechanisms {
+            mech.step_b_a1(half_dt);
+        }
+
+        let dq_step = self.apply_o_step(dt, record_telemetry);
+        self.energy.cumulative_dissipation += dq_step;
+
+        let t_eff_prev = self.time + self.clock_phase_offset;
+        let t_eff_next = t_eff_prev + delta_phase_t;
+        let clk_prev = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_eff_prev));
+        let clk_next = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_eff_next));
+        self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
+        self.advance_hexapod_command_midpoint(dt);
+        self.step_mechanisms_midpoint(dt);
+        self.time += dt;
+        self.clock_phase_offset += delta_phase_t - dt;
+
+        for i in 0..n {
+            self.q[i] += half_dt * self.v[i];
+        }
+        if let Some(hex) = &mut self.hexapod {
+            for a in 0..3 {
+                hex.tip_pos[a] += half_dt * hex.tip_vel[a];
+            }
+        }
+        for mech in &mut self.mechanisms {
+            mech.step_a2(half_dt);
+        }
+
+        self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
+        for i in 0..n {
+            self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
+        }
+        if let Some(hex) = &mut self.hexapod {
+            for a in 0..3 {
+                hex.tip_vel[a] += half_dt * hex.tip_force[a] * hex.tip_inv_mass;
+            }
+        }
+        for mech in &mut self.mechanisms {
+            mech.step_b2(half_dt);
+        }
+        self.energy.actuator_kinetic = self.compute_actuator_kinetic();
+        self.step_count += 1;
+        if record_telemetry {
+            self.energy.kinetic = self.compute_kinetic();
+            if self.trace_capacity > 0 && self.step_count.is_multiple_of(self.trace_stride) {
+                self.record_trace_frame();
             }
         }
     }
@@ -1311,8 +1528,13 @@ impl SimWorld {
                 // 3. Exact clock, hexapod, and external mechanism midpoint advance at frozen q_1:
                 //    dW = U(q_1, t + dt) - U(q_1, t) guarantees exact First-Law energy balance.
                 let t_next = self.time + dt;
-                let clk_prev = self.sample_clock_table_at_u(self.clock.cycle_fraction(self.time));
-                let clk_next = self.sample_clock_table_at_u(self.clock.cycle_fraction(t_next));
+                let clk_prev = self.sample_clock_table_at_u(
+                    self.clock
+                        .cycle_fraction(self.time + self.clock_phase_offset),
+                );
+                let clk_next = self.sample_clock_table_at_u(
+                    self.clock.cycle_fraction(t_next + self.clock_phase_offset),
+                );
                 self.energy.cumulative_clock_work += self.clock_work_delta(&clk_prev, &clk_next);
                 self.advance_hexapod_command_midpoint(dt);
                 self.step_mechanisms_midpoint(dt);
@@ -1599,6 +1821,28 @@ impl SimWorld {
             }
         }
 
+        // Tactile virtual-hand critical damping on the grabbed rod so high-Q nanoscale/MEMS
+        // rods track the cursor smoothly without ringing while conserving First-Law energy.
+        if let Some(poke) = self.poke_handle
+            && let Some(r) = self.rods.get(poke.rod)
+            && poke.stiffness_reduced > 0.0
+        {
+            let k_seg = poke.stiffness_reduced / (r.seg_count.max(1) as f64);
+            for i in r.seg_start..(r.seg_start + r.seg_count) {
+                let m = self.seg_mass[i];
+                let gamma_hand = 1.8 * (k_seg * m).sqrt();
+                let c_hand = (-gamma_hand * dt / m).exp();
+                let v_old = self.v[i];
+                let v_new = v_old * c_hand;
+                let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
+                self.v[i] = v_new;
+                if record_telemetry {
+                    self.seg_diss_step[i] += dq;
+                }
+                total_dq += dq;
+            }
+        }
+
         if let Some(hex) = &mut self.hexapod {
             let c = hex.ou_c;
             let sigma = hex.ou_sigma;
@@ -1693,7 +1937,7 @@ impl SimWorld {
 
     fn current_cycle_fraction(&self, t: f64) -> f64 {
         match self.clock.drive_mode {
-            ClockDriveMode::Kinematic => self.clock.cycle_fraction(t),
+            ClockDriveMode::Kinematic => self.clock.cycle_fraction(t + self.clock_phase_offset),
             ClockDriveMode::ResonantFlywheel { .. } => (self.fw_theta / TAU).rem_euclid(1.0),
         }
     }
@@ -1959,6 +2203,18 @@ impl SimWorld {
                     u_clock += 0.5 * d.stiffness * diff * diff;
                     self.f_cons[d.seg_idx] -= d.stiffness * diff;
                 }
+            }
+        }
+
+        // 2b. Optional compliant tactile virtual-spring handle ("Poke" tool).
+        if let Some(poke) = self.poke_handle
+            && let Some(r) = self.rods.get(poke.rod)
+        {
+            let k_seg = poke.stiffness_reduced / (r.seg_count.max(1) as f64);
+            for idx in r.seg_start..(r.seg_start + r.seg_count) {
+                let diff = self.q[idx] - poke.target_q;
+                u_clock += 0.5 * k_seg * diff * diff;
+                self.f_cons[idx] -= k_seg * diff;
             }
         }
 
@@ -2405,5 +2661,97 @@ mod tests {
             rel_err < 0.05,
             "Equipartition failed: mean_ke={mean_ke:.6e}, target={target_ke:.6e}, rel_err={rel_err:.4}"
         );
+    }
+
+    #[test]
+    fn poke_handle_moves_free_rod_and_blocks_on_steric_interlock() {
+        // 1. Input A = 0 -> Output Y is unblocked and slides cleanly toward target_q = 0.85.
+        let spec_free = crate::pdk0::build_adiabatic_inverter(
+            crate::pdk0::MaterialPreset::DiamondNm,
+            false,
+            200.0,
+        );
+        let k_poke = 45.0 * spec_free.scale.stiffness_npm();
+        let mut world_free = SimWorld::new(spec_free, 7).unwrap();
+        world_free.set_poke_handle(1, 0.85, k_poke);
+        world_free.step_n(2_500);
+        let r_free = world_free.poke_readout().expect("active poke readout");
+        assert!(
+            r_free.actual_q > 0.65 && !r_free.blocked,
+            "unblocked rod should slide freely under poke spring: {r_free:?}"
+        );
+        world_free.clear_poke_handle();
+        assert!(world_free.poke_handle().is_none());
+
+        // 2. Input A = 1 -> Output Y hits the steric interlock wall and reports blocked == true.
+        let spec_blocked = crate::pdk0::build_adiabatic_inverter(
+            crate::pdk0::MaterialPreset::DiamondNm,
+            true,
+            200.0,
+        );
+        let mut world_blocked = SimWorld::new(spec_blocked, 7).unwrap();
+        world_blocked.set_poke_handle(1, 0.90, k_poke);
+        world_blocked.step_n(2_500);
+        let r_blocked = world_blocked.poke_readout().expect("active poke readout");
+        assert!(
+            r_blocked.actual_q < 0.35 && r_blocked.blocked && r_blocked.steric_force_si > 0.0,
+            "steric interlock must physically block poke spring: {r_blocked:?}"
+        );
+    }
+
+    #[test]
+    fn crank_turns_advance_and_reverse_phase_with_dissipative_physics() {
+        let spec = crate::pdk0::build_adiabatic_inverter(
+            crate::pdk0::MaterialPreset::PolymerMm,
+            false,
+            120.0,
+        );
+        let mut world = SimWorld::new(spec, 11).unwrap();
+        let p0 = world.current_phase_degrees();
+        world.step_crank_turns(0.25);
+        let p1 = world.current_phase_degrees();
+        let d_fwd = (p1 - p0).rem_euclid(360.0);
+        assert!(
+            (d_fwd - 90.0).abs() < 2.0,
+            "expected +90 deg crank advance, got {d_fwd:.2}"
+        );
+        let diss_mid = world.energy().cumulative_dissipation;
+        world.step_crank_turns(-0.25);
+        let p2 = world.current_phase_degrees();
+        let d_back = (p2 - p0).rem_euclid(360.0).min((p0 - p2).rem_euclid(360.0));
+        assert!(
+            d_back < 2.0,
+            "expected reverse crank to return near start phase, got delta={d_back:.2}"
+        );
+        assert!(
+            world.energy().cumulative_dissipation >= diss_mid,
+            "reverse hand-cranking must remain physically dissipative"
+        );
+    }
+
+    #[test]
+    fn blank_zero_rod_world_steps_cleanly() {
+        let scale = UnitScale::diamond_nm();
+        let spec = CircuitSpec {
+            name: "Blank Grid".to_owned(),
+            description: "Empty mechanical grid".to_owned(),
+            scale,
+            regime: Regime::diamond_300k(),
+            clock: ClockSchedule::new(ClockTopology::FourPhasePipelined, 120.0),
+            dt_reduced: 0.004,
+            rods: Vec::new(),
+            knobs: Vec::new(),
+            drives: Vec::new(),
+            interlocks: Vec::new(),
+            guides: Vec::new(),
+            steric_wall_law: crate::steric::StericWallLaw::Linear,
+            io_metadata: Vec::new(),
+            hexapod_actuator: None,
+            mechanisms: Vec::new(),
+        };
+        let mut world = SimWorld::new(spec, 42).unwrap();
+        world.step_n(20);
+        assert!(world.energy().first_law_residual().is_finite());
+        assert_eq!(world.spec().rods.len(), 0);
     }
 }

@@ -21,6 +21,24 @@ use crate::icons;
 pub enum CommandId {
     /// Open the categorized New Circuit / Program wizard (`⌘N`).
     NewCircuitWizard,
+    /// Start a blank 2.5D mechanical authoring grid.
+    NewBlankGrid,
+    /// Switch viewport tool to Orbit (`1`).
+    ToolOrbit,
+    /// Switch viewport tool to Tactile Poke / Hand Crank (`2`).
+    ToolPoke,
+    /// Switch viewport tool to Draw Rod (`3`).
+    ToolDrawRod,
+    /// Switch viewport tool to Place Steric Lock (`4`).
+    ToolPlaceLock,
+    /// Undo last direct circuit edit (`⌘Z`).
+    UndoEdit,
+    /// Redo last undone circuit edit (`⇧⌘Z`).
+    RedoEdit,
+    /// Save current circuit as a reusable `.steric-cell` file.
+    SaveCellFile,
+    /// Load and stamp a `.steric-cell` file onto the current grid.
+    LoadCellFile,
     /// Load Autonomous Stored-Program Janus CPU.
     LoadAutonomousJanus,
     /// Load Streaming Computer + Mechanical SRAM.
@@ -45,6 +63,8 @@ pub enum CommandId {
     LensStress,
     /// Switch 3D color mode to Dissipation Heat heatmap.
     LensHeat,
+    /// Switch 3D color mode to Desktop 3D-Print Jam Margin heatmap.
+    LensJamMargin,
     /// Frame circuit at standard Isometric CAD angle.
     CameraIso,
     /// Frame circuit from Top-Down XY plan view.
@@ -85,10 +105,32 @@ pub enum CommandId {
     ModeAnalyze,
     /// Switch to `Fab` workflow mode (Build-Plate & PDK-2 MEMS Tapeout).
     ModeFab,
+    /// Open the interactive Truth-Table & Vector Testbench in Author Mode.
+    OpenTestbench,
+    /// Run the real physics Truth-Table Testbench on the active circuit.
+    RunTestbench,
+    /// Step the Janus / Pendulum Time-Travel Debugger forward 1 instruction.
+    DebugStepForward,
+    /// Step the Janus / Pendulum Time-Travel Debugger backward 1 instruction.
+    DebugStepBack,
     /// Run off-thread Adiabatic Dissipation Sweep.
     RunAdiabaticSweep,
     /// Run off-thread Langevin Thermal Stability Sweep.
     RunThermalSweep,
+    /// Run desktop 3D-print Jam-Margin & Tolerance Envelope Sweep.
+    RunJamMarginSweep,
+    /// Open the 30-Second Printer Calibration Wizard inside Fab mode.
+    OpenPrinterCalibration,
+    /// Open the Step-by-Step Assembly Guide inside Fab mode.
+    OpenAssemblyGuide,
+    /// Export standalone `plate_clearance_coupon.stl` gauge block.
+    ExportClearanceCoupon,
+    /// Open PDK-2 MEMS Stack & Tribology Reliability Analyzer in Fab mode.
+    OpenMemsReliability,
+    /// Open Side-by-Side A/B Experiment Bench & WebGPU Stories.
+    OpenAbBench,
+    /// Run a synchronized 1× vs 4× Adiabatic A/B Experiment Benchmark.
+    RunAutoAbBenchmark,
     /// Open unified Export & Tapeout modal (`⌘E`).
     OpenExportModal,
     /// Export full Engineering Review Package (`⇧⌘P`).
@@ -133,6 +175,78 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         keywords: "new circuit wizard preset gallery starter template create",
     },
     PaletteCommand {
+        id: CommandId::NewBlankGrid,
+        title: "New Blank Mechanical Grid (Sandbox)",
+        subtitle: "Open an empty 2.5D snapped grid for direct rod drawing, steric lock placement, and cell stamping",
+        category: "Create",
+        shortcut: "",
+        keywords: "blank grid empty sandbox sketch draw rod canvas create",
+    },
+    PaletteCommand {
+        id: CommandId::ToolOrbit,
+        title: "Viewport Tool: Orbit & Inspect",
+        subtitle: "Navigate the 3D CAD camera and click rods to inspect telemetry",
+        category: "Tool",
+        shortcut: "1",
+        keywords: "tool orbit camera navigate inspect select",
+    },
+    PaletteCommand {
+        id: CommandId::ToolPoke,
+        title: "Viewport Tool: Poke Rod / Hand Crank",
+        subtitle: "Grab and drag any rod through live physics or turn the camshaft hand-crank",
+        category: "Tool",
+        shortcut: "2",
+        keywords: "tool poke drag grab pull push crank tactile physics test",
+    },
+    PaletteCommand {
+        id: CommandId::ToolDrawRod,
+        title: "Viewport Tool: Draw Rod on 2.5D Grid",
+        subtitle: "Click-drag on the snapped X (z=0) or Y (z=0.52) plane to sketch new rods",
+        category: "Tool",
+        shortcut: "3",
+        keywords: "tool draw sketch rod add create plane grid",
+    },
+    PaletteCommand {
+        id: CommandId::ToolPlaceLock,
+        title: "Viewport Tool: Place / Cycle Steric Lock",
+        subtitle: "Click any X/Y rod crossing to place or cycle NOT / BUF / Symmetric interlocks",
+        category: "Tool",
+        shortcut: "4",
+        keywords: "tool lock interlock knob crossing gate not buf symmetric",
+    },
+    PaletteCommand {
+        id: CommandId::UndoEdit,
+        title: "Undo Circuit Edit",
+        subtitle: "Revert the most recent direct rod, interlock, or cell authoring edit",
+        category: "Edit",
+        shortcut: "⌘Z",
+        keywords: "undo revert back edit history",
+    },
+    PaletteCommand {
+        id: CommandId::RedoEdit,
+        title: "Redo Circuit Edit",
+        subtitle: "Reapply the last undone mechanical authoring edit",
+        category: "Edit",
+        shortcut: "⇧⌘Z",
+        keywords: "redo forward edit history",
+    },
+    PaletteCommand {
+        id: CommandId::SaveCellFile,
+        title: "Save Reusable Cell (.steric-cell)…",
+        subtitle: "Export the current circuit as a normalized reusable mechanical standard cell",
+        category: "Create",
+        shortcut: "",
+        keywords: "save export cell template steric-cell library reusable",
+    },
+    PaletteCommand {
+        id: CommandId::LoadCellFile,
+        title: "Stamp Saved Cell (.steric-cell)…",
+        subtitle: "Load a saved .steric-cell file and stamp it onto the next open grid slot",
+        category: "Create",
+        shortcut: "",
+        keywords: "load import stamp cell template steric-cell library",
+    },
+    PaletteCommand {
         id: CommandId::ModeSimulate,
         title: "Switch to Simulate Mode",
         subtitle: "Live 3D mechanics, I/O controls, Signal Analyzer, and Flywheel Scope",
@@ -163,6 +277,38 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "Mode",
         shortcut: "",
         keywords: "fab tapeout print stl gdsii svg mems mask build plate exploded",
+    },
+    PaletteCommand {
+        id: CommandId::OpenTestbench,
+        title: "Open Truth-Table & Vector Testbench",
+        subtitle: "Verify physical outputs against Boolean oracles and drive any test row into 3D",
+        category: "Verify",
+        shortcut: "",
+        keywords: "testbench truth table verify test vectors oracle pass fail",
+    },
+    PaletteCommand {
+        id: CommandId::RunTestbench,
+        title: "Run Physics Truth-Table Testbench",
+        subtitle: "Simulate exhaustive input combinations in SimWorld and audit physical outputs",
+        category: "Verify",
+        shortcut: "",
+        keywords: "run testbench verify physics truth table simulation check",
+    },
+    PaletteCommand {
+        id: CommandId::DebugStepForward,
+        title: "Time-Travel Debugger: Step Forward (+1)",
+        subtitle: "Execute 1 reversible instruction forward with live register diff and 3D update",
+        category: "Debug",
+        shortcut: "",
+        keywords: "debug debugger step forward pendulum janus time travel",
+    },
+    PaletteCommand {
+        id: CommandId::DebugStepBack,
+        title: "Time-Travel Debugger: Step Back (−1)",
+        subtitle: "Un-execute 1 reversible instruction backward toward exact initial state",
+        category: "Debug",
+        shortcut: "",
+        keywords: "debug debugger step back reverse undo pendulum janus time travel",
     },
     PaletteCommand {
         id: CommandId::IsolateRodNeighbors,
@@ -427,6 +573,70 @@ pub const PALETTE_COMMANDS: &[PaletteCommand] = &[
         category: "Export",
         shortcut: "⌘E",
         keywords: "export stl split plate gdsii gds svg json tapeout",
+    },
+    PaletteCommand {
+        id: CommandId::LensJamMargin,
+        title: "3D Lens: Jam Margin Heatmap",
+        subtitle: "Color every rod by desktop 3D-print friction safety margin (Emerald safe → Coral jam risk)",
+        category: "View",
+        shortcut: "",
+        keywords: "lens view jam margin heatmap friction print pla",
+    },
+    PaletteCommand {
+        id: CommandId::RunJamMarginSweep,
+        title: "Run Desktop-Print Jam-Margin Sweep",
+        subtitle: "Sweep μs = 0.15..0.45 in Stribeck–Coulomb PLA physics and flag binding rods",
+        category: "Fab",
+        shortcut: "",
+        keywords: "fab print jam margin sweep friction tolerance pla clearance",
+    },
+    PaletteCommand {
+        id: CommandId::OpenPrinterCalibration,
+        title: "30-Second Printer Calibration Wizard",
+        subtitle: "Calibrate your FDM printer's slot clearance and tilt-slip friction angle in-app",
+        category: "Fab",
+        shortcut: "",
+        keywords: "fab printer calibration wizard incline coupon clearance pla",
+    },
+    PaletteCommand {
+        id: CommandId::OpenAssemblyGuide,
+        title: "Step-by-Step Mechanical Assembly Guide",
+        subtitle: "Interactive 5-step exploded assembly walkthrough for printed parts",
+        category: "Fab",
+        shortcut: "",
+        keywords: "fab assembly guide steps explode instructions print build",
+    },
+    PaletteCommand {
+        id: CommandId::ExportClearanceCoupon,
+        title: "Export 0.15 / 0.25 / 0.35 mm Clearance Coupon STL…",
+        subtitle: "Export the standalone 15-minute printer calibration gauge block & test slider",
+        category: "Export",
+        shortcut: "",
+        keywords: "export clearance coupon stl calibration gauge printer",
+    },
+    PaletteCommand {
+        id: CommandId::OpenMemsReliability,
+        title: "PDK-2 MEMS Stack & Tribology Reliability Analyzer",
+        subtitle: "Inspect Multi-Poly vs Planar SOI 2D overlaps, flexure strain, stiction margin, and Archard wear",
+        category: "Fab",
+        shortcut: "",
+        keywords: "mems pdk2 multipoly soi tribology stiction wear archard uncd fdts coating",
+    },
+    PaletteCommand {
+        id: CommandId::OpenAbBench,
+        title: "Side-by-Side A/B Experiment Bench & WebGPU Stories",
+        subtitle: "Compare two runs side-by-side and record shareable camera/lens Story slides",
+        category: "Analyze",
+        shortcut: "",
+        keywords: "ab experiment bench compare delta stories webgpu tour slides",
+    },
+    PaletteCommand {
+        id: CommandId::RunAutoAbBenchmark,
+        title: "Run Auto A/B Benchmark (1× vs 4× Adiabatic)",
+        subtitle: "Compare nominal clock vs 4× slower adiabatic clocking in synchronized 1-cycle physics",
+        category: "Analyze",
+        shortcut: "",
+        keywords: "auto ab benchmark compare adiabatic heat landauer delta",
     },
     PaletteCommand {
         id: CommandId::ExportReviewPackage,

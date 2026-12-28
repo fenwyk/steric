@@ -15,6 +15,7 @@ use steric_sim::{
     rod_actuator_lug_base,
 };
 
+use crate::authoring::AuthorPreview;
 use crate::camera::{OrbitCamera, circuit_bounds};
 use crate::mesh::{
     MeshData, MeshVertex, build_chamfered_box, build_cylinder, build_cylinder_y,
@@ -71,6 +72,8 @@ pub enum ColorMode {
     Stress = 2,
     /// Instantaneous dissipation rate heatmap.
     Heat = 3,
+    /// Desktop 3D-print Jam Margin heatmap (`0.0` safe emerald -> `1.0` jam risk coral).
+    JamMargin = 4,
 }
 
 impl ColorMode {
@@ -81,6 +84,7 @@ impl ColorMode {
             1 => Self::Phase,
             2 => Self::Stress,
             3 => Self::Heat,
+            4 => Self::JamMargin,
             _ => Self::Logic,
         }
     }
@@ -264,6 +268,7 @@ pub struct StericRenderer {
     gpu_omega_history: Vec<f32>,
     gpu_rod_q_history: Vec<f32>,
     gpu_last_hist_step: u32,
+    jam_risk_by_rod: Vec<f32>,
     gpu_last_hist_rod: Option<usize>,
 
     opaque_instances: wgpu::Buffer,
@@ -315,6 +320,9 @@ pub struct StericRenderer {
 
     bounds_min: Vec3,
     bounds_max: Vec3,
+
+    /// Live 3D authoring overlay state (grid, ghost rod, lock reticle, poke target marker).
+    pub author_preview: AuthorPreview,
 
     /// Interactive CAD orbit camera.
     pub camera: OrbitCamera,
@@ -764,6 +772,7 @@ impl StericRenderer {
             gpu_omega_history: Vec::with_capacity(64),
             gpu_rod_q_history: Vec::with_capacity(36),
             gpu_last_hist_step: 0,
+            jam_risk_by_rod: Vec::new(),
             gpu_last_hist_rod: None,
             opaque_instances: dummy_buf,
             opaque_count: 0,
@@ -813,10 +822,17 @@ impl StericRenderer {
             contact_scratch: Vec::with_capacity(64),
             bounds_min: Vec3::splat(-4.0),
             bounds_max: Vec3::splat(4.0),
+            author_preview: AuthorPreview::default(),
             camera: OrbitCamera::frame_circuit(spec),
         };
         renderer.load_circuit(spec, true);
         renderer
+    }
+
+    /// Current viewport aspect ratio (`width / height`).
+    #[must_use]
+    pub fn viewport_aspect(&self) -> f32 {
+        (self.width as f32) / (self.height.max(1) as f32)
     }
 
     /// Returns the `Arc<wgpu::TextureView>` registered with `lumina-ui`'s `foreign_viewport`.
@@ -1007,6 +1023,7 @@ impl StericRenderer {
             None
         };
 
+        self.jam_risk_by_rod.clear();
         if let Some(gpu) = &self.gpu_sim {
             self.bind_group = create_bind_group(
                 &self.device,
@@ -1313,6 +1330,13 @@ impl StericRenderer {
         );
     }
 
+    /// Stores per-rod Jam-Margin risk values (`0.0` safe .. `1.0` jam risk) rendered when
+    /// [`ColorMode::JamMargin`] is active.
+    pub fn set_jam_margin_risks(&mut self, risks: &[f32]) {
+        self.jam_risk_by_rod.clear();
+        self.jam_risk_by_rod.extend_from_slice(risks);
+    }
+
     /// Stamps `FLAG_ISOLATED` on static rod/knob/pin instances matching `isolated` and updates
     /// GPU buffers in-place without rebuilding meshes or resetting GPU compute state.
     pub fn set_isolated_rods(&mut self, isolated: Option<&std::collections::HashSet<usize>>) {
@@ -1609,12 +1633,22 @@ impl StericRenderer {
         Some(idx)
     }
 
+    fn has_author_preview(&self) -> bool {
+        let p = &self.author_preview;
+        p.show_grid
+            || p.hover_grid_xy.is_some()
+            || p.ghost_rod.is_some()
+            || p.hover_crossing.is_some()
+            || p.poke_marker.is_some()
+    }
+
     fn upload_coupled_mechanisms(
         &mut self,
+        world: &SimWorld,
         hex_snap: Option<&HexapodSnapshot>,
         mechs: &[MechanismSnapshot],
     ) {
-        if hex_snap.is_none() && mechs.is_empty() {
+        if hex_snap.is_none() && mechs.is_empty() && !self.has_author_preview() {
             self.hexapod_box_count = 0;
             self.hexapod_cyl_count = 0;
             self.hexapod_cyl_y_count = 0;
@@ -1636,6 +1670,9 @@ impl StericRenderer {
         }
         for mech in mechs {
             self.append_mechanism_instances(mech);
+        }
+        if self.has_author_preview() {
+            self.append_author_preview_instances(world);
         }
 
         if !self.hexapod_xforms_scratch.is_empty() {
@@ -1700,6 +1737,186 @@ impl StericRenderer {
                 0,
                 bytemuck::cast_slice(&self.hexapod_octa_scratch[..octa_n]),
             );
+        }
+    }
+
+    /// Appends 3D visual feedback for Phase-1 authoring tools: snapped 2.5D grid, hovered grid
+    /// crosshair, live ghost rod preview, crossing lock reticle, and tactile poke target marker.
+    fn append_author_preview_instances(&mut self, world: &SimWorld) {
+        let preview = self.author_preview.clone();
+        let meta_custom = 3 | (KIND_HEXAPOD_FRAME << 4) | FLAG_CUSTOM_RIGID_MAT;
+
+        if preview.show_grid {
+            let gz = preview.grid_z - 0.22;
+            let span = 12.0_f32;
+            let line_t = 0.045_f32;
+            let axis_t = 0.075_f32;
+            if let Some(xf_grid) = self.push_rigid_xform(Mat4::IDENTITY, [0.24, 0.30, 0.38, 0.12]) {
+                let mut v = -span;
+                while v <= span + 0.01 {
+                    if v.abs() > 0.1 {
+                        self.hexapod_box_scratch.push(BoxInstance {
+                            base_center: [0.0, v, gz],
+                            size: [span * 2.0, line_t, line_t],
+                            meta: meta_custom,
+                            rod_id: xf_grid,
+                            extra: 0.0,
+                        });
+                        self.hexapod_box_scratch.push(BoxInstance {
+                            base_center: [v, 0.0, gz],
+                            size: [line_t, span * 2.0, line_t],
+                            meta: meta_custom,
+                            rod_id: xf_grid,
+                            extra: 0.0,
+                        });
+                    }
+                    v += 2.0;
+                }
+            }
+            if let Some(xf_axis) = self.push_rigid_xform(Mat4::IDENTITY, [0.30, 0.54, 0.80, 0.35]) {
+                self.hexapod_box_scratch.push(BoxInstance {
+                    base_center: [0.0, 0.0, gz + 0.01],
+                    size: [span * 2.0, axis_t, axis_t],
+                    meta: meta_custom,
+                    rod_id: xf_axis,
+                    extra: 0.0,
+                });
+                self.hexapod_box_scratch.push(BoxInstance {
+                    base_center: [0.0, 0.0, gz + 0.01],
+                    size: [axis_t, span * 2.0, axis_t],
+                    meta: meta_custom,
+                    rod_id: xf_axis,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        if let Some([hx, hy]) = preview.hover_grid_xy
+            && let Some(xf_cur) = self.push_rigid_xform(Mat4::IDENTITY, [0.22, 0.84, 0.72, 0.75])
+        {
+            let gz = preview.grid_z;
+            self.hexapod_box_scratch.push(BoxInstance {
+                base_center: [hx, hy, gz],
+                size: [0.70, 0.08, 0.08],
+                meta: meta_custom,
+                rod_id: xf_cur,
+                extra: 0.0,
+            });
+            self.hexapod_box_scratch.push(BoxInstance {
+                base_center: [hx, hy, gz],
+                size: [0.08, 0.70, 0.08],
+                meta: meta_custom,
+                rod_id: xf_cur,
+                extra: 0.0,
+            });
+        }
+
+        if let Some(ghost) = preview.ghost_rod {
+            let tint = match ghost.role {
+                RodRole::Input => [0.28, 0.64, 0.98, 0.72],
+                RodRole::Output => [0.20, 0.82, 0.64, 0.72],
+                RodRole::Logic | RodRole::ClockBar => [0.92, 0.72, 0.28, 0.72],
+            };
+            if let Some(xf_ghost) = self.push_rigid_xform(Mat4::IDENTITY, tint) {
+                let (center, size) = match ghost.axis {
+                    Axis::X => (
+                        [
+                            ghost.origin[0] + 0.5 * ghost.length,
+                            ghost.origin[1],
+                            ghost.origin[2],
+                        ],
+                        [ghost.length, ghost.cross_section[0], ghost.cross_section[1]],
+                    ),
+                    Axis::Y => (
+                        [
+                            ghost.origin[0],
+                            ghost.origin[1] + 0.5 * ghost.length,
+                            ghost.origin[2],
+                        ],
+                        [ghost.cross_section[0], ghost.length, ghost.cross_section[1]],
+                    ),
+                    Axis::Z => (
+                        [
+                            ghost.origin[0],
+                            ghost.origin[1],
+                            ghost.origin[2] + 0.5 * ghost.length,
+                        ],
+                        [ghost.cross_section[0], ghost.cross_section[1], ghost.length],
+                    ),
+                };
+                self.hexapod_box_scratch.push(BoxInstance {
+                    base_center: center,
+                    size,
+                    meta: meta_custom,
+                    rod_id: xf_ghost,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        if let Some(hit) = preview.hover_crossing {
+            let col = if hit.existing_interlock.is_some() {
+                [0.24, 0.82, 0.95, 0.88]
+            } else {
+                [0.96, 0.74, 0.24, 0.88]
+            };
+            if let Some(xf_hit) = self.push_rigid_xform(Mat4::IDENTITY, col) {
+                self.hexapod_octa_scratch.push(BoxInstance {
+                    base_center: [hit.world_xy[0], hit.world_xy[1], 0.26],
+                    size: [0.64, 0.64, 0.72],
+                    meta: meta_custom,
+                    rod_id: xf_hit,
+                    extra: 0.0,
+                });
+                self.hexapod_cyl_scratch.push(BoxInstance {
+                    base_center: [hit.world_xy[0], hit.world_xy[1], 0.26],
+                    size: [0.95, 0.95, 0.10],
+                    meta: meta_custom,
+                    rod_id: xf_hit,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        if let Some((rod_idx, target_q, blocked)) = preview.poke_marker
+            && let Some(rod) = world.spec().rods.get(rod_idx)
+        {
+            let actual_q = world.rod_snapshot(rod_idx).map_or(0.0, |s| s.q as f32);
+            let dir = Vec3::from_array(rod.axis.unit_vec());
+            let base_mid = Vec3::from_array(rod.origin) + dir * (0.5 * rod.length);
+            let cur_pos = base_mid + dir * actual_q;
+            let tgt_pos = base_mid + dir * target_q;
+            let col = if blocked {
+                [0.96, 0.36, 0.34, 0.95]
+            } else {
+                [0.20, 0.88, 0.72, 0.85]
+            };
+            if let Some(xf_poke) = self.push_rigid_xform(Mat4::IDENTITY, col) {
+                self.hexapod_octa_scratch.push(BoxInstance {
+                    base_center: [tgt_pos.x, tgt_pos.y, tgt_pos.z + 0.42],
+                    size: [0.46, 0.46, 0.56],
+                    meta: meta_custom,
+                    rod_id: xf_poke,
+                    extra: 0.0,
+                });
+                let delta = tgt_pos - cur_pos;
+                let dist = delta.length();
+                if dist > 0.04 {
+                    let mid = 0.5 * (cur_pos + tgt_pos);
+                    let bar_sz = match rod.axis {
+                        Axis::X => [dist, 0.10, 0.10],
+                        Axis::Y => [0.10, dist, 0.10],
+                        Axis::Z => [0.10, 0.10, dist],
+                    };
+                    self.hexapod_box_scratch.push(BoxInstance {
+                        base_center: [mid.x, mid.y, mid.z + 0.42],
+                        size: bar_sz,
+                        meta: meta_custom,
+                        rod_id: xf_poke,
+                        extra: 0.0,
+                    });
+                }
+            }
         }
     }
 
@@ -2480,10 +2697,15 @@ impl StericRenderer {
             } else {
                 (0.0, 0.0, 0.0)
             };
+            let diss_out = if settings.color_mode == ColorMode::JamMargin {
+                self.jam_risk_by_rod.get(i).copied().unwrap_or(-1.0)
+            } else {
+                diss_rate
+            };
             self.rod_states_scratch.push(RodGpuState {
                 q,
                 steric_force,
-                diss_rate,
+                diss_rate: diss_out,
                 angle_start,
                 pivot_x: pivot[0],
                 pivot_y: pivot[1],
@@ -2539,17 +2761,25 @@ impl StericRenderer {
 
         // Compute world clip bounds from normalized [0, 1] slice sliders (tight Z bounds when
         // isolating 2-Tier 3D Mirror decks, generous padding when showing the full stack).
-        let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
+        let (eff_bmin, eff_bmax) = if self.author_preview.show_grid {
+            (
+                self.bounds_min.min(Vec3::new(-14.0, -14.0, -2.0)),
+                self.bounds_max.max(Vec3::new(14.0, 14.0, 3.0)),
+            )
+        } else {
+            (self.bounds_min, self.bounds_max)
+        };
+        let (clip_min, clip_max) = compute_clip_bounds(eff_bmin, eff_bmax, settings);
 
-        // Update animated 3D overhead XY gantry, 6-DOF Stewart hexapod, and all coupled external
-        // nanomechanical assemblies (sorting rotors, valves, articulated arms, custom visual rigs).
+        // Update animated 3D overhead XY gantry, 6-DOF Stewart hexapod, coupled external
+        // nanomechanical assemblies, and active 3D authoring overlays.
         let hex_snap = scrub_frame
             .and_then(|tf| tf.hexapod.as_ref())
             .cloned()
             .or_else(|| world.hexapod_snapshot());
         let mech_snaps =
             scrub_frame.map_or_else(|| world.mechanism_snapshots(), |tf| tf.mechanisms.clone());
-        self.upload_coupled_mechanisms(hex_snap.as_ref(), &mech_snaps);
+        self.upload_coupled_mechanisms(world, hex_snap.as_ref(), &mech_snaps);
 
         // Update animated 3D flywheel & camshaft rotation angle and normalized speed deviation
         // directly in uniforms (zero per-frame instance buffer reallocations).
@@ -2697,8 +2927,10 @@ impl StericRenderer {
                 label: Some("steric_cad_encoder"),
             });
 
-        let use_gpu_zero_copy =
-            self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators();
+        let use_gpu_zero_copy = self.gpu_sim.is_some()
+            && scrub_frame.is_none()
+            && !world.has_coupled_actuators()
+            && settings.color_mode != ColorMode::JamMargin;
         if use_gpu_zero_copy {
             if !self.using_gpu_rod_binding
                 && let Some(gpu) = &self.gpu_sim
@@ -2718,11 +2950,15 @@ impl StericRenderer {
             }
             self.upload_gpu_mode_uniforms(world, settings);
             self.contact_count = 0;
-            self.hexapod_box_count = 0;
-            self.hexapod_cyl_count = 0;
-            self.hexapod_cyl_y_count = 0;
-            self.hexapod_rim_count = 0;
-            self.hexapod_octa_count = 0;
+            if self.has_author_preview() {
+                self.upload_coupled_mechanisms(world, None, &[]);
+            } else {
+                self.hexapod_box_count = 0;
+                self.hexapod_cyl_count = 0;
+                self.hexapod_cyl_y_count = 0;
+                self.hexapod_rim_count = 0;
+                self.hexapod_octa_count = 0;
+            }
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings);
         }

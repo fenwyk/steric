@@ -10,7 +10,9 @@ pub mod clock;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod hexapod;
+pub mod jam_margin;
 pub mod mechanisms;
+pub mod mems_reliability;
 pub mod model;
 pub mod pdk0;
 pub mod pdk1;
@@ -42,10 +44,19 @@ pub use hexapod::{
     HexapodPhase, HexapodSnapshot, HexapodSpec, HexapodStrutPose, rod_actuator_lug_base,
     rod_actuator_lug_pos_and_tangent,
 };
+pub use jam_margin::{
+    JamMarginPoint, JamMarginReport, JamMarginSweepConfig, JamVerdict, RodJamMargin,
+    calibrate_from_maker_wizard, effective_sleeve_preload_n, normalize_spec_to_polymer_mm,
+    run_jam_margin_sweep,
+};
 pub use mechanisms::{
     ArticulatedArmSpec, CustomVisualRigSpec, ExternalMechanismSpec, LinearValveSpec,
     MechanismSnapshot, RigAttachment, RigidVisualPrimitive, SortingRotorSpec, VisualShape,
     resolve_rod_by_name,
+};
+pub use mems_reliability::{
+    MemsCoating, MemsReliabilityReport, MemsVerdict, SILICON_110_YOUNGS_MODULUS_PA,
+    SILICON_DRIE_FRACTURE_STRESS_PA, analyze_mems_reliability, format_duration_human,
 };
 pub use model::{
     Axis, CircuitSpec, ClockDriveSpec, DriveKind, GuideSpec, InterlockSpec, KnobSpec, MotionKind,
@@ -57,7 +68,10 @@ pub use reversible::{
     LANDAUER_LIMIT_KT, build_bennett_reversible_counter_step, build_reversible_fredkin_gate,
     build_reversible_pipelined_ring,
 };
-pub use solver::{ActiveContact, EnergyTelemetry, RodSnapshot, SimError, SimWorld, TraceFrame};
+pub use solver::{
+    ActiveContact, EnergyTelemetry, PokeHandle, PokeReadout, RodSnapshot, SimError, SimWorld,
+    TraceFrame,
+};
 pub use steric::{StericContact, StericWallLaw, eval_steric_box, eval_steric_box_with_cubic};
 pub use sweep::{
     AdiabaticPoint, ThermalPoint, adiabatic_sweep_to_csv, run_adiabatic_sweep, run_thermal_sweep,

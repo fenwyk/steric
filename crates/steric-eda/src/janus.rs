@@ -151,6 +151,8 @@ pub struct CompiledJanus {
     pub program: PendulumProgram,
     /// Human-readable generated Pendulum assembly source (including `.init`, `.mem`, and labels).
     pub assembly: String,
+    /// 1-based Janus source line number corresponding to each emitted instruction index.
+    pub source_lines: Vec<usize>,
     /// Number of declared `procedure` definitions in the source.
     pub proc_count: usize,
     /// Entry procedure name (e.g. `"main"`).
@@ -1324,10 +1326,16 @@ struct LowerCtx<'a> {
     call_stack: HashSet<String>,
     label_counter: usize,
     lines: Vec<String>,
+    instr_source_lines: Vec<usize>,
     ends_with_branch: bool,
 }
 
 impl<'a> LowerCtx<'a> {
+    fn emit_instr(&mut self, asm: String, src_line: usize) {
+        self.lines.push(asm);
+        self.instr_source_lines.push(src_line.max(1));
+    }
+
     fn fresh_label(&mut self, prefix: &str) -> String {
         let id = self.label_counter;
         self.label_counter += 1;
@@ -1379,40 +1387,40 @@ impl<'a> LowerCtx<'a> {
 
     fn lower_stmt(&mut self, stmt: &JanusStmt) -> Result<(), JanusError> {
         match stmt {
-            JanusStmt::Add { rd, rs, .. } => {
-                self.lines.push(format!("ADD  R{rd}, R{rs}"));
+            JanusStmt::Add { rd, rs, span } => {
+                self.emit_instr(format!("ADD  R{rd}, R{rs}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Sub { rd, rs, .. } => {
-                self.lines.push(format!("SUB  R{rd}, R{rs}"));
+            JanusStmt::Sub { rd, rs, span } => {
+                self.emit_instr(format!("SUB  R{rd}, R{rs}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Xor { rd, rs, .. } => {
-                self.lines.push(format!("XOR  R{rd}, R{rs}"));
+            JanusStmt::Xor { rd, rs, span } => {
+                self.emit_instr(format!("XOR  R{rd}, R{rs}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Swap { ra, rb, .. } => {
-                self.lines.push(format!("SWAP R{ra}, R{rb}"));
+            JanusStmt::Swap { ra, rb, span } => {
+                self.emit_instr(format!("SWAP R{ra}, R{rb}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Exch { rd, ra, .. } => {
-                self.lines.push(format!("EXCH R{rd}, [R{ra}]"));
+            JanusStmt::Exch { rd, ra, span } => {
+                self.emit_instr(format!("EXCH R{rd}, [R{ra}]"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::XorLoad { rd, ra, .. } => {
-                self.lines.push(format!("XORL R{rd}, [R{ra}]"));
+            JanusStmt::XorLoad { rd, ra, span } => {
+                self.emit_instr(format!("XORL R{rd}, [R{ra}]"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Rotl { rd, .. } => {
-                self.lines.push(format!("ROTL R{rd}"));
+            JanusStmt::Rotl { rd, span } => {
+                self.emit_instr(format!("ROTL R{rd}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Rotr { rd, .. } => {
-                self.lines.push(format!("ROTR R{rd}"));
+            JanusStmt::Rotr { rd, span } => {
+                self.emit_instr(format!("ROTR R{rd}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::Skip { .. } => {
-                self.lines.push("NOP".to_owned());
+            JanusStmt::Skip { span } => {
+                self.emit_instr("NOP".to_owned(), span.line);
                 self.ends_with_branch = false;
             }
             JanusStmt::Local { .. } | JanusStmt::Delocal { .. } => {}
@@ -1466,25 +1474,29 @@ impl<'a> LowerCtx<'a> {
             JanusStmt::IfZero {
                 cond_reg,
                 then_body,
-                ..
+                span,
             } => {
                 let top_lbl = self.fresh_label("if_top");
                 let end_lbl = self.fresh_label("if_end");
                 self.lines.push(format!("{top_lbl}:"));
-                self.lines.push(format!("BNEZ R{cond_reg}, {end_lbl}"));
+                self.emit_instr(format!("BNEZ R{cond_reg}, {end_lbl}"), span.line);
                 self.lower_block(then_body)?;
                 self.lines.push(format!("{end_lbl}:"));
-                self.lines.push(format!("COMEFROM R{cond_reg}, {top_lbl}"));
+                self.emit_instr(format!("COMEFROM R{cond_reg}, {top_lbl}"), span.line);
                 self.ends_with_branch = false;
             }
-            JanusStmt::FromUntilZero { cond_reg, body, .. } => {
+            JanusStmt::FromUntilZero {
+                cond_reg,
+                body,
+                span,
+            } => {
                 let top_lbl = self.fresh_label("loop_top");
                 let bot_lbl = self.fresh_label("loop_bot");
                 self.lines.push(format!("{top_lbl}:"));
-                self.lines.push(format!("COMEFROM R{cond_reg}, {bot_lbl}"));
+                self.emit_instr(format!("COMEFROM R{cond_reg}, {bot_lbl}"), span.line);
                 self.lower_block(body)?;
                 self.lines.push(format!("{bot_lbl}:"));
-                self.lines.push(format!("BNEZ R{cond_reg}, {top_lbl}"));
+                self.emit_instr(format!("BNEZ R{cond_reg}, {top_lbl}"), span.line);
                 self.ends_with_branch = true;
             }
         }
@@ -1523,6 +1535,7 @@ pub fn compile_janus(source: &str) -> Result<CompiledJanus, JanusError> {
         call_stack: HashSet::new(),
         label_counter: 0,
         lines: Vec::new(),
+        instr_source_lines: Vec::new(),
         ends_with_branch: false,
     };
 
@@ -1533,10 +1546,15 @@ pub fn compile_janus(source: &str) -> Result<CompiledJanus, JanusError> {
     // If a program ends directly on a loop-closing `BNEZ`, emit a clean trailing `NOP` exit slot
     // so the loop exits onto a deterministic idle PC rather than wrapping straight back to PC=0.
     if ctx.ends_with_branch {
-        ctx.lines.push("NOP".to_owned());
+        let last_line = ctx
+            .instr_source_lines
+            .last()
+            .copied()
+            .unwrap_or(entry.span.line);
+        ctx.emit_instr("NOP".to_owned(), last_line);
     }
     if ctx.lines.is_empty() {
-        ctx.lines.push("NOP".to_owned());
+        ctx.emit_instr("NOP".to_owned(), entry.span.line);
     }
 
     let mut asm = String::new();
@@ -1569,6 +1587,7 @@ pub fn compile_janus(source: &str) -> Result<CompiledJanus, JanusError> {
     Ok(CompiledJanus {
         program,
         assembly: asm,
+        source_lines: ctx.instr_source_lines,
         proc_count: ast.procs.len(),
         entry_proc: entry.name.clone(),
     })
@@ -1586,6 +1605,12 @@ mod tests {
             assert!(
                 !compiled.program.instructions.is_empty(),
                 "template '{}' produced empty program",
+                tmpl.name
+            );
+            assert_eq!(
+                compiled.source_lines.len(),
+                compiled.program.instructions.len(),
+                "template '{}' source_lines must map 1:1 to instructions",
                 tmpl.name
             );
             let padded = compiled.program.pad_to_rom_len(

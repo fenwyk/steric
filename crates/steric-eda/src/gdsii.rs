@@ -15,10 +15,36 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
+use serde::{Deserialize, Serialize};
 use steric_sim::{Axis, CircuitSpec, DriveKind};
 use thiserror::Error;
 
 use crate::pdk::Pdk2MemsRules;
+
+/// Lithographic process stack targeted by `PDK-2` GDSII & SVG mask export.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Pdk2ProcessStack {
+    /// Multi-Poly Surface Micromachining (PolyMUMPs / SUMMiT-V style): separates X shuttles on
+    /// `POLY1 (1/0)` from Y shuttles on `POLY2 (6/0)` with sacrificial `OXIDE (4/0)` and routes
+    /// electrical clock buses on `METAL (7/0)`.
+    #[default]
+    MultiPolySurface,
+    /// Single-layer monolithic `<110>` SOI DRIE (`1/0` only): forbids any 2D X/Y rod crossover
+    /// (overlapping X and Y shuttles would physically weld together in a single etch layer).
+    PlanarSoi,
+}
+
+impl Pdk2ProcessStack {
+    /// Short plain-language display label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::MultiPolySurface => "Multi-Poly Surface (POLY1/POLY2/METAL)",
+            Self::PlanarSoi => "Planar Single-Layer SOI (Zero-Crossover)",
+        }
+    }
+}
 
 /// GDSII Stream Format v6.0 header version constant (`600` = `0x0258`).
 pub const GDSII_VERSION_6: i16 = 600;
@@ -39,13 +65,30 @@ pub const LAYER_COMB_DRIVES: i16 = 3;
 pub const LAYER_RELEASE_VIAS: i16 = 4;
 /// Layer 5/0: Anchor Bond Pads & Perimeter Die Seal-Ring Frame.
 pub const LAYER_BOND_PADS: i16 = 5;
+/// Layer 6/0: Upper Structural Polysilicon (`POLY2`) for Y-axis shuttles & upper knobs
+/// in [`Pdk2ProcessStack::MultiPolySurface`].
+pub const LAYER_POLY2: i16 = 6;
+/// Layer 7/0: `Au/Cr` Metal Electrical Clock-Phase Distribution Bus Traces.
+pub const LAYER_METAL_BUS: i16 = 7;
 
-/// All five canonical `PDK-2` mask layer IDs in lithographic stack order.
+/// All five baseline `PDK-2` mask layer IDs in lithographic stack order.
 pub const PDK2_ALL_LAYERS: [i16; 5] = [
     LAYER_DEVICE_SI,
     LAYER_FLEXURES,
     LAYER_COMB_DRIVES,
     LAYER_RELEASE_VIAS,
+    LAYER_BOND_PADS,
+];
+
+/// Complete 7-layer `PDK-2` Multi-Poly Surface Micromachining stack (`POLY1`, `POLY2`,
+/// `FLEXURES`, `COMB_DRIVES`, `OXIDE/VIAS`, `METAL_BUS`, `BOND_PADS`).
+pub const PDK2_MULTIPOLY_LAYERS: [i16; 7] = [
+    LAYER_DEVICE_SI,
+    LAYER_POLY2,
+    LAYER_FLEXURES,
+    LAYER_COMB_DRIVES,
+    LAYER_RELEASE_VIAS,
+    LAYER_METAL_BUS,
     LAYER_BOND_PADS,
 ];
 
@@ -67,11 +110,13 @@ const REC_ENDEL: u16 = 0x1100;
 /// Deterministic tapeout timestamp `[2026-01-01 00:00:00]` for reproducible binary GDSII streams.
 const GDS_FIXED_TIMESTAMP: [i16; 12] = [2026, 1, 1, 0, 0, 0, 2026, 1, 1, 0, 0, 0];
 
-/// Configuration for `PDK-2` SOI Silicon MEMS GDSII and multi-layer SVG mask export.
+/// Configuration for `PDK-2` Silicon MEMS GDSII and multi-layer SVG mask export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GdsiiExportOptions {
     /// Governing `PDK-2` lithographic & release-clearance design rules.
     pub rules: Pdk2MemsRules,
+    /// Target MEMS foundry process stack (`MultiPolySurface` vs. `PlanarSoi`).
+    pub stack: Pdk2ProcessStack,
     /// Micrometers per reduced stroke unit (`2.0 um` for `UnitScale::silicon_mems_um()`).
     pub um_per_stroke: f64,
     /// Drawn folded-beam compliant flexure width in micrometers (`>= rules.min_flexure_beam_width_um`).
@@ -99,6 +144,7 @@ impl Default for GdsiiExportOptions {
         let rules = Pdk2MemsRules::soi_2um();
         Self {
             rules,
+            stack: Pdk2ProcessStack::MultiPolySurface,
             um_per_stroke: 2.0,
             flexure_beam_width_um: 0.28,
             flexure_arm_span_um: 3.6,
@@ -261,6 +307,135 @@ impl GdsiiAudit {
     }
 }
 
+/// 2D inter-polygon overlap & planar-crossover DRC audit for a drawn `PDK-2` mask layout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pdk2OverlapAudit {
+    /// Process stack audited.
+    pub stack: Pdk2ProcessStack,
+    /// Count of 2D XY crossings between X and Y shuttles placed on the same structural silicon layer
+    /// (`0` on `MultiPolySurface`; `> 0` on `PlanarSoi` whenever perpendicular rods cross).
+    pub planar_xy_crossovers: usize,
+    /// Count of same-layer 2D overlaps between distinct rods' structural shuttle bodies.
+    pub same_layer_shuttle_overlaps: usize,
+    /// Count of 2D overlaps between a rod's flexure/comb polygons and another rod's polygons.
+    pub flexure_comb_overlaps: usize,
+    /// Total electrical clock-bus metal traces emitted (`LAYER_METAL_BUS`).
+    pub metal_bus_traces: usize,
+    /// Concise human-readable sample findings (capped to keep UI/reports readable).
+    pub sample_findings: Vec<String>,
+}
+
+impl Pdk2OverlapAudit {
+    /// Returns `true` when zero planar crossovers and zero same-layer shuttle shorts exist.
+    #[must_use]
+    pub const fn has_no_structural_shorts(&self) -> bool {
+        self.planar_xy_crossovers == 0 && self.same_layer_shuttle_overlaps == 0
+    }
+}
+
+/// Audits real 2D XY inter-polygon overlaps across the drawn `PDK-2` mask layers.
+#[must_use]
+pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> Pdk2OverlapAudit {
+    let plan = Pdk2MaskPlan::build(spec, opts);
+    let mut planar_xy_crossovers = 0usize;
+    let mut same_layer_shuttle_overlaps = 0usize;
+    let mut flexure_comb_overlaps = 0usize;
+    let mut sample_findings = Vec::new();
+    let metal_bus_traces = plan
+        .rects
+        .iter()
+        .filter(|r| r.layer == LAYER_METAL_BUS)
+        .count();
+
+    let owned: Vec<&MaskRect> = plan
+        .rects
+        .iter()
+        .filter(|r| {
+            r.owner_rod.is_some()
+                && matches!(
+                    r.layer,
+                    LAYER_DEVICE_SI | LAYER_POLY2 | LAYER_FLEXURES | LAYER_COMB_DRIVES
+                )
+        })
+        .take(2_500)
+        .collect();
+
+    let mut seen_shuttle_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+    let mut seen_act_pairs: BTreeSet<(usize, usize)> = BTreeSet::new();
+
+    for i in 0..owned.len() {
+        let a = owned[i];
+        let Some(ra) = a.owner_rod else { continue };
+        for b in owned.iter().skip(i + 1) {
+            let Some(rb) = b.owner_rod else { continue };
+            if ra == rb {
+                continue;
+            }
+            if !rects_overlap_strict_2d(a, b, 1.0e-4) {
+                continue;
+            }
+            let pair = (ra.min(rb), ra.max(rb));
+            let a_struct = matches!(a.layer, LAYER_DEVICE_SI | LAYER_POLY2);
+            let b_struct = matches!(b.layer, LAYER_DEVICE_SI | LAYER_POLY2);
+
+            if a_struct && b_struct && a.layer == b.layer {
+                if seen_shuttle_pairs.insert(pair) {
+                    let ax_a = spec.rods.get(ra).map(|r| r.axis);
+                    let ax_b = spec.rods.get(rb).map(|r| r.axis);
+                    let is_xy_cross = matches!(
+                        (ax_a, ax_b),
+                        (Some(Axis::X), Some(Axis::Y)) | (Some(Axis::Y), Some(Axis::X))
+                    );
+                    if is_xy_cross {
+                        planar_xy_crossovers += 1;
+                        if sample_findings.len() < 8 {
+                            sample_findings.push(format!(
+                                "Planar SOI crossover weld on layer {}/0 between '{}' and '{}'",
+                                a.layer, spec.rods[ra].name, spec.rods[rb].name
+                            ));
+                        }
+                    } else {
+                        same_layer_shuttle_overlaps += 1;
+                        if sample_findings.len() < 8 {
+                            sample_findings.push(format!(
+                                "Same-layer structural overlap on {}/0 between '{}' and '{}'",
+                                a.layer, spec.rods[ra].name, spec.rods[rb].name
+                            ));
+                        }
+                    }
+                }
+            } else if (matches!(a.layer, LAYER_FLEXURES | LAYER_COMB_DRIVES)
+                || matches!(b.layer, LAYER_FLEXURES | LAYER_COMB_DRIVES))
+                && seen_act_pairs.insert(pair)
+            {
+                flexure_comb_overlaps += 1;
+                if sample_findings.len() < 8 {
+                    sample_findings.push(format!(
+                        "2D flexure/comb overlap between '{}' and '{}'",
+                        spec.rods[ra].name, spec.rods[rb].name
+                    ));
+                }
+            }
+        }
+    }
+
+    Pdk2OverlapAudit {
+        stack: opts.stack,
+        planar_xy_crossovers,
+        same_layer_shuttle_overlaps,
+        flexure_comb_overlaps,
+        metal_bus_traces,
+        sample_findings,
+    }
+}
+
+fn rects_overlap_strict_2d(a: &MaskRect, b: &MaskRect, eps: f64) -> bool {
+    a.x0_um + eps < b.x1_um
+        && b.x0_um + eps < a.x1_um
+        && a.y0_um + eps < b.y1_um
+        && b.y0_um + eps < a.y1_um
+}
+
 /// Axis-aligned lithographic mask rectangle in micrometers on a specific `(layer, datatype)`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct MaskRect {
@@ -270,6 +445,7 @@ struct MaskRect {
     y0_um: f64,
     x1_um: f64,
     y1_um: f64,
+    owner_rod: Option<usize>,
 }
 
 /// Intermediate 5-layer `PDK-2` mask geometry shared identically between binary GDSII and SVG export.
@@ -296,23 +472,37 @@ impl Pdk2MaskPlan {
 
         let mut rects: Vec<MaskRect> = Vec::with_capacity(spec.rods.len() * 24 + 64);
 
+        let push_rect_owned = |rects: &mut Vec<MaskRect>,
+                               layer: i16,
+                               owner_rod: Option<usize>,
+                               x0: f64,
+                               y0: f64,
+                               x1: f64,
+                               y1: f64| {
+            let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
+            let (lo_y, hi_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+            let cx = 0.5 * (lo_x + hi_x);
+            let cy = 0.5 * (lo_y + hi_y);
+            let half_w = (0.5 * (hi_x - lo_x)).max(0.5 * min_w);
+            let half_h = (0.5 * (hi_y - lo_y)).max(0.5 * min_w);
+            rects.push(MaskRect {
+                layer,
+                datatype: DATATYPE_DEFAULT,
+                x0_um: cx - half_w,
+                y0_um: cy - half_h,
+                x1_um: cx + half_w,
+                y1_um: cy + half_h,
+                owner_rod,
+            });
+        };
         let push_rect =
             |rects: &mut Vec<MaskRect>, layer: i16, x0: f64, y0: f64, x1: f64, y1: f64| {
-                let (lo_x, hi_x) = if x0 <= x1 { (x0, x1) } else { (x1, x0) };
-                let (lo_y, hi_y) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
-                let cx = 0.5 * (lo_x + hi_x);
-                let cy = 0.5 * (lo_y + hi_y);
-                let half_w = (0.5 * (hi_x - lo_x)).max(0.5 * min_w);
-                let half_h = (0.5 * (hi_y - lo_y)).max(0.5 * min_w);
-                rects.push(MaskRect {
-                    layer,
-                    datatype: DATATYPE_DEFAULT,
-                    x0_um: cx - half_w,
-                    y0_um: cy - half_h,
-                    x1_um: cx + half_w,
-                    y1_um: cy + half_h,
-                });
+                push_rect_owned(rects, layer, None, x0, y0, x1, y1);
             };
+        let y_struct_layer = match opts.stack {
+            Pdk2ProcessStack::MultiPolySurface => LAYER_POLY2,
+            Pdk2ProcessStack::PlanarSoi => LAYER_DEVICE_SI,
+        };
 
         // Track driven rods for Layer 3/0 electrostatic comb-drive placement.
         let mut driven_rods: BTreeSet<usize> = BTreeSet::new();
@@ -343,7 +533,7 @@ impl Pdk2MaskPlan {
                     let x1 = ox + len;
                     let y0 = oy - 0.5 * w0;
                     let y1 = oy + 0.5 * w0;
-                    push_rect(&mut rects, LAYER_DEVICE_SI, x0, y0, x1, y1);
+                    push_rect_owned(&mut rects, LAYER_DEVICE_SI, Some(idx), x0, y0, x1, y1);
 
                     // Layer 4/0: Sacrificial oxide release window framing suspended X shuttle.
                     let rel_pad = min_gap.max(0.45);
@@ -494,7 +684,7 @@ impl Pdk2MaskPlan {
                     let x1 = ox + 0.5 * w0;
                     let y0 = oy;
                     let y1 = oy + len;
-                    push_rect(&mut rects, LAYER_DEVICE_SI, x0, y0, x1, y1);
+                    push_rect_owned(&mut rects, y_struct_layer, Some(idx), x0, y0, x1, y1);
 
                     // Layer 4/0: Sacrificial oxide release window framing suspended Y shuttle.
                     let rel_pad = min_gap.max(0.45);
@@ -654,7 +844,7 @@ impl Pdk2MaskPlan {
             }
         }
 
-        // Layer 1/0: Steric interlock knobs attached to each rod.
+        // Layer 1/0 (POLY1) / Layer 6/0 (POLY2): Steric interlock knobs attached to each rod.
         for knob in &spec.knobs {
             let Some(rod) = spec.rods.get(knob.rod) else {
                 continue;
@@ -663,9 +853,15 @@ impl Pdk2MaskPlan {
             let cy = f64::from(rod.origin[1] + knob.local_offset[1]) * um;
             let kx = (f64::from(knob.size[0]) * um).max(min_w);
             let ky = (f64::from(knob.size[1]) * um).max(min_w);
-            push_rect(
+            let k_layer = if rod.axis == Axis::Y {
+                y_struct_layer
+            } else {
+                LAYER_DEVICE_SI
+            };
+            push_rect_owned(
                 &mut rects,
-                LAYER_DEVICE_SI,
+                k_layer,
+                Some(knob.rod),
                 cx - 0.5 * kx,
                 cy - 0.5 * ky,
                 cx + 0.5 * kx,
@@ -761,6 +957,31 @@ impl Pdk2MaskPlan {
                             cx + 0.5 * pad_sz,
                             dy0 + p_in + pad_sz,
                         );
+                        // Layer 7/0: Metal clock-phase distribution bus trace from pad into core margin.
+                        if opts.stack == Pdk2ProcessStack::MultiPolySurface {
+                            let bus_w = (min_w * 2.4).max(0.75);
+                            let bus_y0 = dy0 + p_in + pad_sz;
+                            let bus_y1 =
+                                (min_y - 1.2 - (p as f64) * (bus_w + 0.5)).max(bus_y0 + bus_w);
+                            push_rect(
+                                &mut rects,
+                                LAYER_METAL_BUS,
+                                cx - 0.5 * bus_w,
+                                bus_y0,
+                                cx + 0.5 * bus_w,
+                                bus_y1,
+                            );
+                            let man_x0 = (min_x - 1.0).min(cx - 0.5 * bus_w);
+                            let man_x1 = (max_x + 1.0).max(cx + 0.5 * bus_w);
+                            push_rect(
+                                &mut rects,
+                                LAYER_METAL_BUS,
+                                man_x0,
+                                bus_y1 - bus_w,
+                                man_x1,
+                                bus_y1,
+                            );
+                        }
                     }
                 }
             }
@@ -1297,7 +1518,7 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
     let map_y = |y_um: f64| oy + (max_y - y_um) * scale;
 
     // Layer styling metadata: (layer_id, group_id, label, fill, stroke, opacity).
-    let layer_styles: [(i16, &str, &str, &str, &str, f64); 5] = [
+    let layer_styles: [(i16, &str, &str, &str, &str, f64); 7] = [
         (
             LAYER_RELEASE_VIAS,
             "layer-4-release-vias",
@@ -1333,10 +1554,30 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
         (
             LAYER_DEVICE_SI,
             "layer-1-device-silicon",
-            "1/0 SOI Device Silicon",
+            if opts.stack == Pdk2ProcessStack::MultiPolySurface {
+                "1/0 POLY1 Lower Shuttles"
+            } else {
+                "1/0 SOI Device Silicon"
+            },
             "#38C6D4",
             "#8BE8F2",
             0.86,
+        ),
+        (
+            LAYER_POLY2,
+            "layer-6-poly2-upper",
+            "6/0 POLY2 Upper Shuttles",
+            "#9A72F2",
+            "#C5ADFF",
+            0.82,
+        ),
+        (
+            LAYER_METAL_BUS,
+            "layer-7-metal-clock-bus",
+            "7/0 Metal Clock Bus",
+            "#F2C94C",
+            "#FFE58F",
+            0.72,
         ),
     ];
 
@@ -1412,10 +1653,14 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
         lbl_y = bar_y + 4.0,
     );
 
-    // Right-hand 5-layer foundry mask legend panel.
+    // Right-hand foundry mask legend panel.
     let leg_x = svg_w - legend_w - pad;
     let leg_y = header_h + 10.0;
-    let leg_h = 248.0_f64;
+    let leg_h = if opts.stack == Pdk2ProcessStack::MultiPolySurface {
+        316.0_f64
+    } else {
+        248.0_f64
+    };
     let _ = writeln!(
         svg,
         r##"  <g id="mask-legend">
@@ -1425,15 +1670,12 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
         ty = leg_y + 26.0,
     );
 
-    // Display legend in Layer 1 -> Layer 5 order.
-    let legend_order = [
-        LAYER_DEVICE_SI,
-        LAYER_FLEXURES,
-        LAYER_COMB_DRIVES,
-        LAYER_RELEASE_VIAS,
-        LAYER_BOND_PADS,
-    ];
-    for (idx, layer_id) in legend_order.into_iter().enumerate() {
+    let legend_order: &[i16] = if opts.stack == Pdk2ProcessStack::MultiPolySurface {
+        &PDK2_MULTIPOLY_LAYERS
+    } else {
+        &PDK2_ALL_LAYERS
+    };
+    for (idx, &layer_id) in legend_order.iter().enumerate() {
         if let Some(&(_, _, lbl, fill, stroke, opacity)) =
             layer_styles.iter().find(|s| s.0 == layer_id)
         {
@@ -1698,5 +1940,51 @@ mod tests {
         let mut with_trailing = gds;
         with_trailing.extend_from_slice(&[0x00, 0x04, 0x04, 0x00]);
         assert!(parse_and_validate_gdsii(&with_trailing, rules).is_err());
+    }
+
+    #[test]
+    fn pdk2_multipoly_separates_xy_layers_while_planar_soi_flags_crossovers() {
+        let rules = Pdk2MemsRules::soi_2um();
+        let sr = build_shift_register_4bit(
+            MaterialPreset::SiliconMemsUm,
+            [true, false, true, false],
+            200.0,
+            0.0,
+        );
+
+        let multi_opts = GdsiiExportOptions {
+            stack: Pdk2ProcessStack::MultiPolySurface,
+            ..GdsiiExportOptions::for_spec(&sr)
+        };
+        let multi_audit = audit_pdk2_2d_overlaps(&sr, &multi_opts);
+        assert_eq!(
+            multi_audit.planar_xy_crossovers, 0,
+            "Multi-Poly Surface stack must separate X (POLY1) and Y (POLY2) with zero planar crossovers"
+        );
+        assert!(
+            multi_audit.metal_bus_traces > 0,
+            "Multi-Poly stack must route Metal clock bus traces on Layer 7/0"
+        );
+        let multi_gds = export_pdk2_gdsii(&sr, multi_opts.clone());
+        let parsed = parse_and_validate_gdsii(&multi_gds, rules).expect("valid multi-poly GDSII");
+        assert!(parsed.layers.contains_key(&LAYER_POLY2));
+        assert!(parsed.layers.contains_key(&LAYER_METAL_BUS));
+
+        let soi_opts = GdsiiExportOptions {
+            stack: Pdk2ProcessStack::PlanarSoi,
+            ..GdsiiExportOptions::for_spec(&sr)
+        };
+        let soi_audit = audit_pdk2_2d_overlaps(&sr, &soi_opts);
+        assert!(
+            soi_audit.planar_xy_crossovers > 0,
+            "Planar single-layer SOI must honestly flag perpendicular X/Y rod crossovers"
+        );
+        let soi_drc = crate::run_pdk2_mems_drc_for_stack(&sr, rules, Pdk2ProcessStack::PlanarSoi);
+        assert!(
+            soi_drc
+                .iter()
+                .any(|i| i.rule == "mems-planar-soi-crossover"),
+            "Expected mems-planar-soi-crossover DRC finding on PlanarSoi stack"
+        );
     }
 }
