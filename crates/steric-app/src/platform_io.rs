@@ -335,6 +335,153 @@ pub fn open_source_file(
     open_json_file(on_result);
 }
 
+/// Opens a custom Lumina theme file (`.toml` or `.json`), returning `(display_or_path, contents)`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    if let Some(path) = rfd::FileDialog::new()
+        .set_title("Load Custom Theme File")
+        .add_filter("Lumina Theme (TOML / JSON)", &["toml", "json"])
+        .pick_file()
+    {
+        let display_path = path.display().to_string();
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => on_result(Ok((display_path, raw))),
+            Err(err) => on_result(Err(format!("Could not read theme file: {err}"))),
+        }
+    }
+}
+
+/// Opens a custom Lumina theme file via browser `<input type="file">` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use wasm_bindgen::JsCast;
+    use wasm_bindgen::closure::Closure;
+
+    let Some(window) = web_sys::window() else {
+        on_result(Err("Browser window unavailable".to_owned()));
+        return;
+    };
+    let Some(document) = window.document() else {
+        on_result(Err("Browser document unavailable".to_owned()));
+        return;
+    };
+    let Ok(el) = document.create_element("input") else {
+        on_result(Err("Could not create file input".to_owned()));
+        return;
+    };
+    let Ok(input) = el.dyn_into::<web_sys::HtmlInputElement>() else {
+        on_result(Err("Unexpected element type".to_owned()));
+        return;
+    };
+    input.set_type("file");
+    input.set_accept(".toml,.json,application/json,text/plain");
+    let _ = input.set_attribute("style", "display:none");
+
+    let cb_slot: Rc<RefCell<Option<Box<dyn FnOnce(Result<(String, String), String>)>>>> =
+        Rc::new(RefCell::new(Some(Box::new(on_result))));
+
+    let input_for_change = input.clone();
+    let on_change = Closure::<dyn FnMut()>::new(move || {
+        let Some(files) = input_for_change.files() else {
+            return;
+        };
+        let Some(file) = files.get(0) else {
+            return;
+        };
+        let fname = file.name();
+        let Ok(reader) = web_sys::FileReader::new() else {
+            if let Some(cb) = cb_slot.borrow_mut().take() {
+                cb(Err("FileReader unavailable".to_owned()));
+            }
+            return;
+        };
+        let reader_clone = reader.clone();
+        let cb_inner = Rc::clone(&cb_slot);
+        let on_load = Closure::<dyn FnMut()>::new(move || {
+            let Some(cb) = cb_inner.borrow_mut().take() else {
+                return;
+            };
+            match reader_clone.result() {
+                Ok(val) => {
+                    if let Some(text) = val.as_string() {
+                        cb(Ok((fname.clone(), text)));
+                    } else {
+                        cb(Err(
+                            "Selected theme file could not be decoded as UTF-8 text".to_owned(),
+                        ));
+                    }
+                }
+                Err(_) => cb(Err("Failed reading selected theme file".to_owned())),
+            }
+        });
+        reader.set_onloadend(Some(on_load.as_ref().unchecked_ref()));
+        on_load.forget();
+        let _ = reader.read_as_text(&file);
+        input_for_change.remove();
+    });
+
+    input.set_onchange(Some(on_change.as_ref().unchecked_ref()));
+    on_change.forget();
+
+    if let Some(body) = document.body() {
+        let _ = body.append_child(&input);
+    }
+    input.click();
+}
+
+/// Saves the active theme as a `.theme.toml` or `.theme.json` starter file.
+///
+/// # Errors
+/// Returns a plain-language error string if serialization or writing fails.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_theme_file(
+    default_name: &str,
+    toml_content: &str,
+    json_content: &str,
+) -> Result<Option<String>, String> {
+    let Some(path) = rfd::FileDialog::new()
+        .set_title("Export Current Theme")
+        .set_file_name(default_name)
+        .add_filter("Lumina Theme (TOML)", &["toml"])
+        .add_filter("Lumina Theme (JSON)", &["json"])
+        .save_file()
+    else {
+        return Ok(None);
+    };
+    let is_json = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+    let body = if is_json { json_content } else { toml_content };
+    std::fs::write(&path, body).map_err(|e| format!("Could not write theme file: {e}"))?;
+    let name = path
+        .file_name()
+        .and_then(|f| f.to_str())
+        .unwrap_or(default_name)
+        .to_owned();
+    Ok(Some(name))
+}
+
+/// Triggers a browser download of the active theme as TOML on `wasm32`.
+///
+/// # Errors
+/// Returns an error string if browser download APIs fail.
+#[cfg(target_arch = "wasm32")]
+pub fn save_theme_file(
+    default_name: &str,
+    toml_content: &str,
+    _json_content: &str,
+) -> Result<Option<String>, String> {
+    trigger_browser_download(
+        default_name,
+        "text/plain;charset=utf-8",
+        toml_content.as_bytes(),
+    )?;
+    Ok(Some(default_name.to_owned()))
+}
+
 /// Picks a destination directory for an Engineering Review Package on desktop (`None` on cancel).
 #[cfg(not(target_arch = "wasm32"))]
 #[must_use]

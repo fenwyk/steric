@@ -36,9 +36,8 @@ use std::rc::Rc;
 use web_time::Instant;
 
 use lumina::{
-    AlignItems, Color, ColorScheme, CursorStyle, EventResult, ForeignTextureId, JustifyContent,
-    Key, KeyEvent, Modifier, Overflow, Position, PreferenceOverrides, Radius, Role, Shortcut,
-    Signal, Space, View, clone,
+    AlignItems, Color, CursorStyle, EventResult, ForeignTextureId, JustifyContent, Key, KeyEvent,
+    Modifier, Overflow, Position, Radius, Role, Shortcut, Signal, Space, View, clone,
 };
 use lumina_ui::component;
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
@@ -101,8 +100,8 @@ use crate::pendulum_ui::{
 };
 use crate::pins::CircuitPinMap;
 use crate::playbook_hud::{PlaybookCallbacks, PlaybookProgress, build_playbook_card};
-use crate::preferences::UserPreferences;
-use crate::prefs_dialog::{PrefsDialogState, build_preferences_modal};
+use crate::preferences::{ThemeChoice, UserPreferences};
+use crate::prefs_dialog::{PrefsDialogCallbacks, PrefsDialogState, build_preferences_modal};
 use crate::renderer::{ColorMode, StericRenderer, ViewSettings};
 use crate::shortcuts_dialog::build_shortcuts_modal;
 use crate::verilog_ui::{
@@ -3002,23 +3001,47 @@ fn reset_camera_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
     ui.toasts.info("Camera reset to circuit bounds");
 }
 
-fn set_dark_mode(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, enabled: bool) {
-    ui.dark_mode.set(enabled);
-    lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(if enabled {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        }),
-        ..Default::default()
-    });
+fn apply_theme_for_prefs(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    prefs: &UserPreferences,
+) {
+    let accent = prefs
+        .accent_color
+        .as_deref()
+        .and_then(theme::parse_hex_color);
+    let custom_source = ui.prefs.custom_theme_source.get_untracked();
+    let custom_ref = custom_source
+        .as_ref()
+        .map(|(name, src)| (name.as_str(), src.as_str()));
+    let applied = theme::apply_theme(&prefs.theme, prefs.dark_mode, accent, custom_ref);
+    ui.dark_mode.set(applied.is_dark);
+    ui.prefs.theme_error.set(applied.error);
     let mut st = state.borrow_mut();
-    st.settings.is_dark = enabled;
-    st.preferences.dark_mode = enabled;
-    st.save_preferences_if_enabled();
+    st.settings.is_dark = applied.is_dark;
+    st.settings.clear_color = applied.clear_color;
+    st.settings.selection_accent = applied.selection_accent;
+}
+
+fn set_dark_mode(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, enabled: bool) {
+    let next_prefs = {
+        let mut st = state.borrow_mut();
+        st.preferences.dark_mode = enabled;
+        st.save_preferences_if_enabled();
+        st.preferences.clone()
+    };
+    apply_theme_for_prefs(state, ui, &next_prefs);
+    ui.bump_hud();
 }
 
 fn toggle_theme(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let supports_dark = state.borrow().preferences.theme.supports_dark_mode();
+    if !supports_dark {
+        ui.toasts.info(
+            "The active theme has a fixed appearance — switch to a light/dark theme in Preferences to toggle.",
+        );
+        return;
+    }
     let next = !ui.dark_mode.get_untracked();
     set_dark_mode(state, ui, next);
 }
@@ -3028,19 +3051,100 @@ fn open_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
     ui.shortcuts_open.set(false);
     let current = {
         let mut st = state.borrow_mut();
-        let snap = st.preferences;
-        st.prefs_snapshot = Some(snap);
+        let snap = st.preferences.clone();
+        st.prefs_snapshot = Some(snap.clone());
         snap
     };
-    ui.prefs.sync_from(current);
+    ui.prefs.sync_from(&current);
     ui.prefs.open.set(true);
 }
 
 fn cancel_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    if let Some(snap) = state.borrow_mut().prefs_snapshot.take() {
-        ui.prefs.sync_from(snap);
+    let snap = state.borrow_mut().prefs_snapshot.take();
+    if let Some(snap) = snap {
+        ui.prefs.sync_from(&snap);
+        apply_theme_for_prefs(state, ui, &snap);
     }
     ui.prefs.open.set(false);
+    ui.bump_hud();
+}
+
+fn preview_preferences_draft(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let draft = ui.prefs.read_draft();
+    apply_theme_for_prefs(state, ui, &draft);
+    ui.bump_hud();
+}
+
+fn browse_custom_theme_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::open_theme_file(move |result| match result {
+        Ok((path_or_name, content)) => {
+            ui_cb.prefs.custom_theme_path.set(path_or_name.clone());
+            ui_cb
+                .prefs
+                .custom_theme_source
+                .set(Some((path_or_name, content)));
+            ui_cb
+                .prefs
+                .theme_select
+                .selected_signal()
+                .set(Some(ThemeChoice::CUSTOM_FILE_INDEX));
+            preview_preferences_draft(&state_cb, &ui_cb);
+        }
+        Err(err) => {
+            ui_cb.prefs.theme_error.set(Some(err));
+        }
+    });
+}
+
+fn export_current_theme_action(ui: &WorkbenchUi) {
+    let toml = match theme::export_active_theme_text(false) {
+        Ok(t) => t,
+        Err(err) => {
+            ui.toasts.error(err);
+            return;
+        }
+    };
+    let json = match theme::export_active_theme_text(true) {
+        Ok(j) => j,
+        Err(err) => {
+            ui.toasts.error(err);
+            return;
+        }
+    };
+    match platform_io::save_theme_file("steric.theme.toml", &toml, &json) {
+        Ok(Some(name)) => {
+            ui.toasts.success(format!("Exported theme to {name}"));
+        }
+        Ok(None) => {}
+        Err(err) => {
+            ui.toasts.error(err);
+        }
+    }
+}
+
+fn preferences_callbacks(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+) -> PrefsDialogCallbacks {
+    PrefsDialogCallbacks {
+        on_preview: Rc::new(clone!([state, ui], move || {
+            preview_preferences_draft(&state, &ui);
+        })),
+        on_browse_theme: Rc::new(clone!([state, ui], move || {
+            browse_custom_theme_action(&state, &ui);
+        })),
+        on_export_theme: Rc::new(clone!([ui], move || {
+            export_current_theme_action(&ui);
+        })),
+        on_cancel: Rc::new(clone!([state, ui], move || {
+            cancel_preferences_dialog(&state, &ui);
+        })),
+        on_save: Rc::new(clone!([state, ui], move || {
+            save_preferences_dialog(&state, &ui);
+        })),
+    }
 }
 
 fn save_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
@@ -3050,8 +3154,7 @@ fn save_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
         let mut st = state.borrow_mut();
         st.prefs_snapshot = None;
         let changed = st.material != target_mat && st.active_calibrated_material.is_none();
-        st.preferences = next;
-        st.settings.is_dark = next.dark_mode;
+        st.preferences = next.clone();
         st.settings.color_mode = next.default_color_mode;
         st.settings.guide_alpha = next.guide_alpha;
         st.settings.show_flywheel = next.show_flywheel;
@@ -3064,15 +3167,7 @@ fn save_preferences_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
         st.save_preferences_if_enabled();
         changed
     };
-    ui.dark_mode.set(next.dark_mode);
-    lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(if next.dark_mode {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        }),
-        ..Default::default()
-    });
+    apply_theme_for_prefs(state, ui, &next);
     if mat_changed {
         ui.material_select.set(Some(next.default_material_idx));
     }
@@ -3424,13 +3519,18 @@ fn main() {
             i += 1;
         }
         (
-            WorkbenchState::new_with_preferences(load_json_path, load_material_path, prefs, true),
+            WorkbenchState::new_with_preferences(
+                load_json_path,
+                load_material_path,
+                prefs.clone(),
+                true,
+            ),
             enable_hexapod,
             load_project_path,
         )
     };
     #[cfg(target_arch = "wasm32")]
-    let (initial, cli_hexapod) = (WorkbenchState::new_web(prefs), false);
+    let (initial, cli_hexapod) = (WorkbenchState::new_web(prefs.clone()), false);
 
     let mut initial = match initial {
         Ok(s) => s,
@@ -3453,7 +3553,7 @@ fn main() {
         Some(initial.preset_index())
     };
     let state = Rc::new(RefCell::new(initial));
-    let ui = WorkbenchUi::new_with_preferences(initial_mat_idx, initial_circuit_idx, prefs);
+    let ui = WorkbenchUi::new_with_preferences(initial_mat_idx, initial_circuit_idx, prefs.clone());
     if initial_hexapod {
         ui.hexapod_mode_sig.set(1);
     }
@@ -3473,15 +3573,7 @@ fn main() {
     }
     let foreign_id: Signal<Option<ForeignTextureId>> = Signal::new(None);
 
-    theme::LatticeTheme::install_context();
-    lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(if prefs.dark_mode {
-            ColorScheme::Dark
-        } else {
-            ColorScheme::Light
-        }),
-        ..Default::default()
-    });
+    apply_theme_for_prefs(&state, &ui, &prefs);
 
     let app_result = lumina_ui::app("steric — Nanomechanical Rod-Logic Workbench")
         .size(1360, 840)
@@ -3718,7 +3810,6 @@ fn build_workbench_shell(
     let is_dark = ui.dark_mode.get();
     let is_drawer_open = ui.drawer_open.get();
     let _circuit_rev = ui.circuit_rev.get();
-    state.borrow_mut().settings.is_dark = is_dark;
 
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
@@ -3824,17 +3915,7 @@ fn build_workbench_shell(
         )
     })
     .or_else(|| build_export_modal(&ui.export_dialog, export_title, export_rods, export_cb))
-    .or_else(|| {
-        build_preferences_modal(
-            &ui.prefs,
-            Rc::new(clone!([state, ui], move || {
-                cancel_preferences_dialog(&state, &ui);
-            })),
-            Rc::new(clone!([state, ui], move || {
-                save_preferences_dialog(&state, &ui);
-            })),
-        )
-    })
+    .or_else(|| build_preferences_modal(&ui.prefs, preferences_callbacks(state, ui)))
     .or_else(|| build_shortcuts_modal(&ui.shortcuts_open, &ui.shortcuts_scroll));
 
     if let Some(modal) = modal {
@@ -8587,23 +8668,20 @@ mod tests {
         let menus = build_steric_menu_bar(&state, &ui);
         assert_eq!(menus.len(), 5, "expected 5 top-level menus");
 
-        // Preferences modal layout check.
+        // Preferences modal layout check (populated: Custom Theme File + Custom Accent open).
         open_preferences_dialog(&state, &ui);
+        ui.prefs
+            .theme_select
+            .selected_signal()
+            .set(Some(ThemeChoice::CUSTOM_FILE_INDEX));
+        ui.prefs.accent_enabled.set(true);
         let prefs_shell = with_dark_theme(|| {
-            prefs_dialog::build_preferences_shell(
-                &ui.prefs,
-                Rc::new(clone!([state, ui], move || {
-                    cancel_preferences_dialog(&state, &ui);
-                })),
-                Rc::new(clone!([state, ui], move || {
-                    save_preferences_dialog(&state, &ui);
-                })),
-            )
+            prefs_dialog::build_preferences_shell(&ui.prefs, preferences_callbacks(&state, &ui))
         });
         let mut prefs_tree =
             ViewTree::new(prefs_shell).expect("Preferences ViewTree construction failed");
         prefs_tree
-            .compute_layout(560.0, 520.0)
+            .compute_layout(560.0, 560.0)
             .expect("Preferences layout failed");
         let prefs_body = prefs_tree
             .find_view_by_key("dialog-shell-body")
@@ -8613,6 +8691,17 @@ mod tests {
             prefs_body.height >= 240.0,
             "Preferences body crushed: {prefs_body:?}"
         );
+        assert!(
+            prefs_tree.find_view_by_key("prefs-accent-swatch").is_some(),
+            "Custom accent swatch missing when accent toggle is enabled"
+        );
+        assert!(
+            prefs_tree
+                .find_view_by_key("prefs-browse-theme-btn")
+                .is_some(),
+            "Custom theme file browse button missing when Custom Theme File is selected"
+        );
+        cancel_preferences_dialog(&state, &ui);
 
         // Keyboard Shortcuts directory modal layout check.
         let sc_shell = with_dark_theme(|| {

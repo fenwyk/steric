@@ -20,6 +20,8 @@ struct Uniforms {
     // y = rod-neighborhood isolation active (1.0 = hide rods without bit 22 FLAG_ISOLATED),
     // z = unused, w = unused
     isolation: vec4<f32>,
+    // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
+    selection_accent: vec4<f32>,
 }
 
 struct RodGpuState {
@@ -441,8 +443,7 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let sel_id = i32(round(u.params.y)) - 1;
     if sel_id >= 0 && frag.rod_id != 0xffffffffu && frag.rod_id == u32(sel_id) {
         let fresnel = pow(1.0 - max(dot(n, v), 0.0), 1.6);
-        let sel_teal = select(vec3<f32>(0.04, 0.45, 0.51), vec3<f32>(0.22, 0.78, 0.83), u.params.w > 0.5);
-        col = mix(col, sel_teal, 0.34 + 0.56 * fresnel);
+        col = mix(col, u.selection_accent.rgb, 0.34 + 0.56 * fresnel);
     }
 
     return vec4<f32>(clamp(col, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);

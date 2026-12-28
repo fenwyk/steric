@@ -105,6 +105,10 @@ pub struct ViewSettings {
     pub slice_y: f32,
     /// Dark vs. light viewport backdrop and guide tint.
     pub is_dark: bool,
+    /// Optional theme-derived linear clear color overriding the default Lattice optical bench.
+    pub clear_color: Option<wgpu::Color>,
+    /// Active theme sRGB `[r, g, b]` selection rim highlight color for 3D rods.
+    pub selection_accent: [f32; 3],
     /// Whether the 3D resonant flywheel & eccentric camshaft drive assembly is visible.
     pub show_flywheel: bool,
     /// Whether active steric contact octahedron markers are drawn.
@@ -131,6 +135,8 @@ impl Default for ViewSettings {
             slice_x: 1.0,
             slice_y: 1.0,
             is_dark: true,
+            clear_color: None,
+            selection_accent: [0.22, 0.78, 0.83],
             show_flywheel: true,
             show_contacts: true,
             explode_factor: 0.0,
@@ -153,6 +159,7 @@ struct Uniforms {
     flywheel_pose: [f32; 4],
     flywheel_dyn: [f32; 4],
     isolation: [f32; 4],
+    selection_accent: [f32; 4],
 }
 
 #[repr(C)]
@@ -1408,7 +1415,9 @@ impl StericRenderer {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("steric_capture_encoder"),
             });
-        let bg = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
+        let bg = settings
+            .clear_color
+            .unwrap_or_else(|| crate::theme::LatticeViewportPalette::clear_color(settings.is_dark));
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("steric_capture_pass"),
@@ -2584,6 +2593,12 @@ impl StericRenderer {
                 0.0,
                 0.0,
             ],
+            selection_accent: [
+                settings.selection_accent[0],
+                settings.selection_accent[1],
+                settings.selection_accent[2],
+                1.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2655,6 +2670,12 @@ impl StericRenderer {
                 0.0,
                 0.0,
             ],
+            selection_accent: [
+                settings.selection_accent[0],
+                settings.selection_accent[1],
+                settings.selection_accent[2],
+                1.0,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -2706,7 +2727,9 @@ impl StericRenderer {
             self.upload_dynamic_state(world, scrub_frame, settings);
         }
 
-        let bg = crate::theme::LatticeViewportPalette::clear_color(settings.is_dark);
+        let bg = settings
+            .clear_color
+            .unwrap_or_else(|| crate::theme::LatticeViewportPalette::clear_color(settings.is_dark));
 
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

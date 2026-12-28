@@ -15,19 +15,58 @@
 
 use std::time::Duration;
 
-use lumina::Color;
+use lumina::{Color, ColorScheme, PreferenceOverrides};
 use lumina_ui::theme::{
     BadgeTheme, BreadcrumbTheme, ButtonOrder, ButtonTheme, CheckboxTheme, CodeEditorTheme,
-    ControlPlacement, ControlShape, Density, DialogTheme, DragTheme, ElevationStyle,
-    FocusIndicatorStyle, FocusRingTheme, IconButtonMetrics, InteractionFeedback, InteractionStates,
-    LabelTheme, ListTheme, MenuBarTheme, MenuTheme, MotionProfile, PanelTheme, PopoverTheme,
+    ControlPlacement, ControlShape, CustomTheme, DefaultTheme, Density, DialogTheme, DragTheme,
+    ElevationStyle, EmberTheme, FocusIndicatorStyle, FocusRingTheme, FrostedTheme, GlassTheme,
+    HighContrastTheme, IconButtonMetrics, InteractionFeedback, InteractionStates, LabelTheme,
+    ListTheme, MenuBarTheme, MenuTheme, MotionProfile, ObsidianTheme, PanelTheme, PopoverTheme,
     ProgressTheme, RadioTheme, RadiusScale, ScrollOverscroll, ScrollViewTheme, SelectTheme,
-    SeparatorStyle, ShadowLevel, ShadowPreset, ShortcutTheme, SliderTheme, SpacingScale,
-    SpinnerStyle, SplitViewTheme, StatusBarTheme, SyntaxPalette, TableTheme, TabsTheme,
-    TextDensity, TextFieldVariant, TextInputTheme, TextTier, Theme, ThemeColors, ThemeContext,
-    ThemeTiming, ThumbMaterial, ThumbVisuals, ToastTheme, ToggleTheme, ToolbarTheme, TooltipTheme,
-    TypeRamp, TypeScale,
+    SeparatorStyle, ShadowLevel, ShadowPreset, ShortcutTheme, SliderTheme, SolsticeTheme,
+    SpacingScale, SpinnerStyle, SplitViewTheme, StatusBarTheme, SyntaxPalette, TableTheme,
+    TabsTheme, TextDensity, TextFieldVariant, TextInputTheme, TextTier, Theme, ThemeColors,
+    ThemeConfig, ThemeContext, ThemePolarity, ThemeTiming, ThumbMaterial, ThumbVisuals, ToastTheme,
+    ToggleTheme, ToolbarTheme, TooltipTheme, TypeRamp, TypeScale, accessible_ink, best_ink,
+    composite_over_srgb, contrast_ratio, derive_focus_ring, derive_hover, derive_pressed,
+    resolve_builtin_theme,
 };
+
+use crate::preferences::ThemeChoice;
+
+/// Default custom accent seed color (Lattice Optical Interferometer Teal `#38C6D4`).
+pub const DEFAULT_ACCENT_COLOR: Color = Color::hex(0x38C6D4);
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string into an opaque [`Color`].
+#[must_use]
+pub fn parse_hex_color(raw: &str) -> Option<Color> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let val = u32::from_str_radix(hex, 16).ok()?;
+    Some(Color::hex(val))
+}
+
+/// Formats a [`Color`] as an uppercase `#RRGGBB` sRGB hex string.
+#[must_use]
+pub fn format_hex_color(color: Color) -> String {
+    let [r, g, b, _] = color.to_rgba8();
+    format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+/// Resolved visual metrics returned after installing a theme into [`ThemeContext`].
+#[derive(Debug, Clone)]
+pub struct AppliedTheme {
+    /// Effective polarity of the installed theme (`true` = dark, `false` = light).
+    pub is_dark: bool,
+    /// Optional theme-derived linear clear color (`None` keeps Lattice's calibrated optical bench).
+    pub clear_color: Option<wgpu::Color>,
+    /// Active theme sRGB `[r, g, b]` selection highlight rim color for 3D shaders.
+    pub selection_accent: [f32; 3],
+    /// Optional plain-language error if a custom theme file could not be loaded.
+    pub error: Option<String>,
+}
 
 /// Color variant of the unified [`LatticeTheme`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -343,6 +382,53 @@ impl Palette {
             LatticeVariant::HighContrastLight => Self::HIGH_CONTRAST_LIGHT,
         }
     }
+
+    fn with_accent(mut self, variant: LatticeVariant, raw_accent: Color) -> Self {
+        let is_dark = variant.is_dark();
+        let is_hc = variant.is_high_contrast();
+        let polarity = if is_dark {
+            ThemePolarity::Dark
+        } else {
+            ThemePolarity::Light
+        };
+        let min_contrast = if is_hc { 7.0 } else { 4.5 };
+        let accent = accessible_ink(raw_accent, self.surface, min_contrast);
+        let preferred_ink = best_ink(accent);
+        let accent_ink = if contrast_ratio(preferred_ink, accent) >= min_contrast {
+            preferred_ink
+        } else {
+            let dark_ink = if is_hc {
+                Color::BLACK
+            } else {
+                Color::hex(0x0A0E14)
+            };
+            if contrast_ratio(dark_ink, accent) >= contrast_ratio(Color::WHITE, accent) {
+                dark_ink
+            } else {
+                Color::WHITE
+            }
+        };
+        let accent_subtle = composite_over_srgb(
+            accent.with_alpha(if is_dark { 0.22 } else { 0.16 }),
+            self.surface,
+        );
+        self.accent = accent;
+        self.accent_hover = derive_hover(accent, polarity);
+        self.accent_pressed = derive_pressed(accent, polarity);
+        self.accent_ink = accent_ink;
+        self.accent_subtle = accent_subtle;
+        self.focus_ring = if is_hc {
+            accent
+        } else {
+            derive_focus_ring(accent, self.surface)
+        };
+        self.selection = if is_hc {
+            accent_subtle
+        } else {
+            accent.with_alpha(0.20)
+        };
+        self
+    }
 }
 
 /// Unified [`Theme`] implementation for `eutactic` and `steric`.
@@ -419,10 +505,39 @@ impl LatticeTheme {
         );
     }
 
+    /// Installs the complete Lattice theme context with an optional custom accent color.
+    pub fn install_context_with_accent(accent: Option<Color>) {
+        if accent.is_none() {
+            Self::install_context();
+            return;
+        }
+        ThemeContext::set_current(
+            ThemeContext::new(
+                Self::with_accent(LatticeVariant::Light, accent),
+                Self::with_accent(LatticeVariant::Dark, accent),
+            )
+            .with_high_contrast(
+                Self::with_accent(LatticeVariant::HighContrastLight, accent),
+                Self::with_accent(LatticeVariant::HighContrastDark, accent),
+            ),
+        );
+    }
+
     /// Builds a [`LatticeTheme`] for the requested [`LatticeVariant`].
     #[must_use]
     pub fn new(variant: LatticeVariant) -> Self {
-        let p = Palette::for_variant(variant);
+        Self::with_accent(variant, None)
+    }
+
+    /// Builds a [`LatticeTheme`] for `variant`, optionally re-tinting accent, focus,
+    /// selection, and interactive highlight tokens to a WCAG-verified `accent`.
+    #[must_use]
+    pub fn with_accent(variant: LatticeVariant, accent: Option<Color>) -> Self {
+        let base = Palette::for_variant(variant);
+        let p = match accent {
+            Some(c) => base.with_accent(variant, c),
+            None => base,
+        };
         let is_dark = variant.is_dark();
         let is_hc = variant.is_high_contrast();
         let ctrl_r = if is_hc { 2.0 } else { 3.0 };
@@ -1206,10 +1321,282 @@ impl Theme for LatticeTheme {
     }
 }
 
+/// Applies the user's selected theme family, dark-mode preference, and optional custom
+/// accent color to `lumina-ui`'s global [`ThemeContext`] and returns the derived 3D
+/// viewport polarity, backdrop clear color, and selection rim accent.
+pub fn apply_theme(
+    choice: &ThemeChoice,
+    dark_mode: bool,
+    accent: Option<Color>,
+    custom_source: Option<(&str, &str)>,
+) -> AppliedTheme {
+    lumina_ui::set_preference_overrides(PreferenceOverrides {
+        color_scheme: Some(if dark_mode {
+            ColorScheme::Dark
+        } else {
+            ColorScheme::Light
+        }),
+        ..Default::default()
+    });
+
+    let mut error: Option<String> = None;
+    let mut use_lattice_stage = false;
+
+    match choice {
+        ThemeChoice::Lattice => {
+            LatticeTheme::install_context_with_accent(accent);
+            use_lattice_stage = true;
+        }
+        ThemeChoice::Builtin(slug) => {
+            if !install_builtin_theme(slug, accent) {
+                LatticeTheme::install_context_with_accent(accent);
+                use_lattice_stage = true;
+                error = Some(format!(
+                    "Built-in theme \"{slug}\" was not found; using Lattice instead."
+                ));
+            }
+        }
+        ThemeChoice::CustomFile(path) => match load_custom_theme(path, custom_source, accent) {
+            Ok(custom) => {
+                ThemeContext::set_current(ThemeContext::new(custom.clone(), custom));
+            }
+            Err(msg) => {
+                LatticeTheme::install_context_with_accent(accent);
+                use_lattice_stage = true;
+                if !path.trim().is_empty() || custom_source.is_some() {
+                    error = Some(msg);
+                }
+            }
+        },
+    }
+
+    let active = if dark_mode {
+        ThemeContext::current_dark()
+    } else {
+        ThemeContext::current_light()
+    };
+    let colors = active.colors();
+    let is_dark = ThemePolarity::from_background(colors.background).is_dark();
+    let [sr, sg, sb, _] = colors.primary.to_srgba();
+    let clear_color = if use_lattice_stage {
+        None
+    } else {
+        Some(viewport_clear_from_theme(colors.background, is_dark))
+    };
+
+    AppliedTheme {
+        is_dark,
+        clear_color,
+        selection_accent: [sr, sg, sb],
+        error,
+    }
+}
+
+/// Serializes the active [`ThemeContext`] theme to TOML (`as_json == false`) or JSON (`as_json == true`).
+///
+/// # Errors
+/// Returns a plain-language error string if serialization fails.
+pub fn export_active_theme_text(as_json: bool) -> Result<String, String> {
+    let active = ThemeContext::current_theme_untracked();
+    let cfg = ThemeConfig::from_theme(active.as_ref());
+    if as_json {
+        cfg.to_json()
+            .map_err(|e| format!("Could not export theme as JSON: {e}"))
+    } else {
+        cfg.to_toml()
+            .map_err(|e| format!("Could not export theme as TOML: {e}"))
+    }
+}
+
+fn viewport_clear_from_theme(bg: Color, is_dark: bool) -> wgpu::Color {
+    let stage = if is_dark {
+        bg.darken(0.32)
+    } else {
+        bg.lighten(0.28)
+    };
+    let [r, g, b, _] = stage.to_linear_rgba();
+    wgpu::Color {
+        r: f64::from(r.clamp(0.0, 1.0)),
+        g: f64::from(g.clamp(0.0, 1.0)),
+        b: f64::from(b.clamp(0.0, 1.0)),
+        a: 1.0,
+    }
+}
+
+fn builtin_with_accent(base_slug: &str, accent: Option<Color>) -> Option<Box<dyn Theme>> {
+    let Some(c) = accent else {
+        return resolve_builtin_theme(base_slug);
+    };
+    let hex = format_hex_color(c);
+    let overlay = serde_json::json!({
+        "base": base_slug,
+        "colors": {
+            "primary": hex,
+        }
+    });
+    ThemeConfig::from_overlay_value(overlay)
+        .ok()
+        .map(|cfg| Box::new(cfg.into_theme()) as Box<dyn Theme>)
+}
+
+fn install_builtin_theme(slug: &str, accent: Option<Color>) -> bool {
+    let norm = slug.trim().to_ascii_lowercase().replace('-', "_");
+    match norm.as_str() {
+        "frosted_obsidian" => {
+            let light = match accent {
+                Some(c) => FrostedTheme::with_accent(c),
+                None => FrostedTheme::new(),
+            };
+            let dark = match accent {
+                Some(c) => ObsidianTheme::with_accent(c),
+                None => ObsidianTheme::new(),
+            };
+            ThemeContext::set_current(
+                ThemeContext::new(light, dark)
+                    .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+            );
+            true
+        }
+        "glass" => {
+            let light = match accent {
+                Some(c) => GlassTheme::with_accent(c),
+                None => GlassTheme::light(),
+            };
+            let dark = match accent {
+                Some(c) => GlassTheme::dark_with_accent(c),
+                None => GlassTheme::dark(),
+            };
+            ThemeContext::set_current(
+                ThemeContext::new(light, dark)
+                    .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+            );
+            true
+        }
+        "win11" => install_paired_builtin("win11_light", "win11_dark", accent),
+        "breeze" => install_paired_builtin("breeze_light", "breeze_dark", accent),
+        "adwaita" => install_paired_builtin("adwaita_light", "adwaita_dark", accent),
+        "high_contrast" => {
+            let Some(light) = builtin_with_accent("high_contrast", accent) else {
+                return false;
+            };
+            let Some(dark) = builtin_with_accent("high_contrast_dark", accent) else {
+                return false;
+            };
+            ThemeContext::set_current(ThemeContext::from_boxed(light, dark));
+            true
+        }
+        "ember" => {
+            let t = match accent {
+                Some(c) => EmberTheme::with_accent(c),
+                None => EmberTheme::new(),
+            };
+            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            true
+        }
+        "solstice" => {
+            let t = match accent {
+                Some(c) => SolsticeTheme::with_accent(c),
+                None => SolsticeTheme::new(),
+            };
+            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            true
+        }
+        "default" => {
+            let t = match accent {
+                Some(c) => DefaultTheme::with_accent(c),
+                None => DefaultTheme::new(),
+            };
+            ThemeContext::set_current(ThemeContext::new(t.clone(), t));
+            true
+        }
+        other => {
+            let Some(a) = builtin_with_accent(other, accent) else {
+                return false;
+            };
+            let Some(b) = builtin_with_accent(other, accent) else {
+                return false;
+            };
+            ThemeContext::set_current(ThemeContext::from_boxed(a, b));
+            true
+        }
+    }
+}
+
+fn install_paired_builtin(light_slug: &str, dark_slug: &str, accent: Option<Color>) -> bool {
+    let Some(light) = builtin_with_accent(light_slug, accent) else {
+        return false;
+    };
+    let Some(dark) = builtin_with_accent(dark_slug, accent) else {
+        return false;
+    };
+    ThemeContext::set_current(
+        ThemeContext::from_boxed(light, dark)
+            .with_high_contrast(HighContrastTheme::new(), HighContrastTheme::dark()),
+    );
+    true
+}
+
+fn load_custom_theme(
+    path: &str,
+    custom_source: Option<(&str, &str)>,
+    accent: Option<Color>,
+) -> Result<CustomTheme, String> {
+    let (hint, content): (String, String) = if let Some((name, src)) = custom_source {
+        (name.to_owned(), src.to_owned())
+    } else {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return Err("Choose a TOML or JSON theme file to apply.".to_owned());
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let text = std::fs::read_to_string(trimmed)
+                .map_err(|e| format!("Could not read theme file: {e}"))?;
+            (trimmed.to_owned(), text)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            return Err(
+                "Choose a TOML or JSON theme file to load into this browser session.".to_owned(),
+            );
+        }
+    };
+
+    if let Some(c) = accent {
+        let is_json = hint
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            || content.trim_start().starts_with('{');
+        let mut raw: serde_json::Value = if is_json {
+            serde_json::from_str(&content)
+                .map_err(|e| format!("Could not parse JSON theme file: {e}"))?
+        } else {
+            toml::from_str(&content).map_err(|e| format!("Could not parse TOML theme file: {e}"))?
+        };
+        if let Some(root) = raw.as_object_mut() {
+            let colors_entry = root
+                .entry("colors")
+                .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+            if let Some(colors_map) = colors_entry.as_object_mut() {
+                colors_map.insert(
+                    "primary".to_owned(),
+                    serde_json::Value::String(format_hex_color(c)),
+                );
+            }
+        }
+        ThemeConfig::from_overlay_value(raw)
+            .map(ThemeConfig::into_theme)
+            .map_err(|e| format!("Theme file validation failed: {e}"))
+    } else {
+        CustomTheme::from_str_auto(&content, Some(&hint))
+            .map_err(|e| format!("Could not load theme file: {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumina_ui::theme::contrast_ratio;
 
     #[test]
     fn all_variants_satisfy_wcag_contrast_invariants() {
@@ -1291,5 +1678,122 @@ mod tests {
         let hi = LatticeViewportPalette::heat_ramp(1.5);
         assert!(lo[2] > lo[0], "low end should be cool mineral slate");
         assert!(hi[0] > hi[2], "high end should be critical crimson");
+    }
+
+    #[test]
+    fn hex_color_round_trips_and_rejects_malformed() {
+        let teal = parse_hex_color("#38c6d4").expect("valid hex");
+        assert_eq!(format_hex_color(teal), "#38C6D4");
+        let bare = parse_hex_color("FF6600").expect("bare hex");
+        assert_eq!(format_hex_color(bare), "#FF6600");
+        assert!(parse_hex_color("#12345").is_none());
+        assert!(parse_hex_color("#ZZZZZZ").is_none());
+    }
+
+    #[test]
+    fn custom_accents_preserve_wcag_contrast_across_all_lattice_variants() {
+        let samples = [
+            Color::hex(0x38C6D4),
+            Color::hex(0x3B82F6),
+            Color::hex(0x8B5CF6),
+            Color::hex(0xEF4444),
+            Color::hex(0xF59E0B),
+            Color::hex(0x10B981),
+            Color::hex(0x050505),
+            Color::hex(0xFAFAFA),
+        ];
+        for variant in [
+            LatticeVariant::Dark,
+            LatticeVariant::Light,
+            LatticeVariant::HighContrastDark,
+            LatticeVariant::HighContrastLight,
+        ] {
+            let min_ratio = if variant.is_high_contrast() { 7.0 } else { 4.5 };
+            for raw in samples {
+                let p = Palette::for_variant(variant).with_accent(variant, raw);
+                assert!(
+                    contrast_ratio(p.accent, p.surface) >= min_ratio,
+                    "{variant:?} accent on surface failed for {}",
+                    format_hex_color(raw)
+                );
+                assert!(
+                    contrast_ratio(p.accent_ink, p.accent) >= min_ratio,
+                    "{variant:?} accent_ink on accent failed for {}",
+                    format_hex_color(raw)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apply_theme_supports_builtins_custom_files_accents_and_export_round_trip() {
+        let lattice = apply_theme(
+            &ThemeChoice::Lattice,
+            true,
+            Some(Color::hex(0x7C3AED)),
+            None,
+        );
+        assert!(lattice.is_dark);
+        assert!(lattice.clear_color.is_none());
+        assert!(lattice.error.is_none());
+
+        for slug in [
+            "frosted_obsidian",
+            "glass",
+            "win11",
+            "breeze",
+            "adwaita",
+            "ember",
+            "solstice",
+        ] {
+            let applied = apply_theme(
+                &ThemeChoice::Builtin(slug.to_owned()),
+                true,
+                Some(Color::hex(0xE11D48)),
+                None,
+            );
+            assert!(
+                applied.error.is_none(),
+                "builtin {slug} should apply cleanly"
+            );
+            assert!(applied.clear_color.is_some());
+        }
+
+        // Export active theme to TOML and JSON and load both back as CustomFile.
+        let toml_text = export_active_theme_text(false).expect("TOML export");
+        let json_text = export_active_theme_text(true).expect("JSON export");
+        let from_toml = apply_theme(
+            &ThemeChoice::CustomFile("exported.theme.toml".to_owned()),
+            true,
+            None,
+            Some(("exported.theme.toml", &toml_text)),
+        );
+        assert!(
+            from_toml.error.is_none(),
+            "TOML round-trip failed: {:?}",
+            from_toml.error
+        );
+
+        let from_json = apply_theme(
+            &ThemeChoice::CustomFile("exported.theme.json".to_owned()),
+            true,
+            Some(Color::hex(0x22C55E)),
+            Some(("exported.theme.json", &json_text)),
+        );
+        assert!(
+            from_json.error.is_none(),
+            "JSON+accent round-trip failed: {:?}",
+            from_json.error
+        );
+
+        // Malformed custom file falls back gracefully to Lattice with a plain-language error.
+        let broken = apply_theme(
+            &ThemeChoice::CustomFile("broken.theme.toml".to_owned()),
+            true,
+            None,
+            Some(("broken.theme.toml", "not valid = [toml")),
+        );
+        assert!(broken.error.is_some());
+        assert!(broken.clear_color.is_none());
     }
 }
