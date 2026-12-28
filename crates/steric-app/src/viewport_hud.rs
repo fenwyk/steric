@@ -6,11 +6,12 @@
 
 use std::rc::Rc;
 
-use lumina::{AlignItems, Color, Position, Radius, Space, View};
+use lumina::{AlignItems, Color, Position, Radius, Role, Space, View};
 use lumina_ui::layout::{divider, hstack, label, vstack};
 use lumina_ui::theme::ThemeContext;
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, badge, button, icon, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, badge, button, icon, interactive_surface,
+    with_control_size,
 };
 use steric_sim::{MaterialPreset, RodRole};
 
@@ -217,22 +218,44 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
         .align(AlignItems::Center)
         .gap(Space::Xs)
         .build()
+        .with_style(|s| s.padding_inline(Space::Sm).padding_block(Space::Px(3.0)))
         .fill_width(),
         divider().build(),
     ];
 
-    let menu_btn = |text: String, icon_src, on_click: Box<dyn Fn()>| {
-        with_control_size(ControlSize::Small, || {
-            button(text)
-                .variant(ButtonVariant::Ghost)
-                .icon(icon_src)
+    let icon_col = tc.text_secondary;
+    let menu_btn = |key_suffix: &str, text: String, icon_src, on_click: Box<dyn Fn()>| {
+        let accessible_label = text.clone();
+        let row_content = hstack([
+            icon(icon_src)
+                .size(13.0)
+                .color(icon_col)
                 .build()
-                .on_click(on_click)
-                .fill_width()
-        })
+                .with_style(|s| s.width(15.0).flex_shrink(0.0)),
+            label(text)
+                .caption()
+                .truncate()
+                .build()
+                .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+        ])
+        .align(AlignItems::Center)
+        .gap(Space::Sm)
+        .build()
+        .fill_width();
+
+        interactive_surface(row_content)
+            .key(format!("steric-ctx-{key_suffix}"))
+            .role(Role::MenuItem)
+            .label(accessible_label)
+            .padding_vh(Space::Px(5.0), Space::Sm)
+            .corner_radius(Radius::Sm)
+            .on_click(on_click)
+            .build()
+            .fill_width()
     };
 
     items.push(menu_btn(
+        "focus",
         "Focus Camera on Rod".to_owned(),
         icons::CROSSHAIR,
         Box::new({
@@ -246,6 +269,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
     ));
 
     items.push(menu_btn(
+        "isolate-neighbors",
         format!("Isolate + {} Interlock Neighbors", ctx.neighbor_count),
         icons::EYE,
         Box::new({
@@ -259,6 +283,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
     ));
 
     items.push(menu_btn(
+        "isolate-phase",
         format!("Isolate Clock Phase φ{rod_phase}"),
         icons::LAYERS,
         Box::new({
@@ -273,6 +298,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
 
     if ctx.has_isolation {
         items.push(menu_btn(
+            "show-all",
             "Show All Rods".to_owned(),
             icons::RESET,
             Box::new({
@@ -289,6 +315,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
     if ctx.rod_role == RodRole::Input {
         items.push(divider().build());
         items.push(menu_btn(
+            "toggle-input",
             "Toggle Input State (0 ↔ 1)".to_owned(),
             icons::SPARKLES,
             Box::new({
@@ -304,6 +331,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
 
     items.push(divider().build());
     items.push(menu_btn(
+        "toggle-pin",
         if ctx.is_pinned {
             "Unpin from Signal Analyzer".to_owned()
         } else {
@@ -320,6 +348,7 @@ pub fn build_rod_context_menu(ctx: &RodContextMenu, cb: RodContextCallbacks) -> 
         }),
     ));
     items.push(menu_btn(
+        "open-timeline",
         "Inspect in Timeline".to_owned(),
         icons::ACTIVITY,
         Box::new({
