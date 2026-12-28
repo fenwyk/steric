@@ -3259,8 +3259,12 @@ fn build_steric_menu_bar(
             open_preferences_dialog(&state, &ui);
         })),
         open_command_palette: Rc::new(clone!([ui], move || {
-            ui.close_all_modals();
-            ui.cmd_palette.open_fresh();
+            if ui.cmd_palette.open.get_untracked() {
+                ui.cmd_palette.open.set(false);
+            } else {
+                ui.close_all_modals();
+                ui.cmd_palette.open_fresh();
+            }
         })),
         clear_selection: Rc::new(clone!([state, ui], move || {
             clear_selection_or_filter(&state, &ui);
@@ -3491,18 +3495,6 @@ fn main() {
             "Keyboard Shortcuts Directory",
             clone!([state, ui], move || {
                 toggle_shortcuts_dialog(&state, &ui);
-            }),
-        )
-        .global_shortcut(
-            Shortcut::new(Modifier::Primary, Key::K),
-            "Command Palette",
-            clone!([ui], move || {
-                if ui.cmd_palette.open.get_untracked() {
-                    ui.cmd_palette.open.set(false);
-                } else {
-                    ui.close_all_modals();
-                    ui.cmd_palette.open_fresh();
-                }
             }),
         )
         .global_shortcut(
