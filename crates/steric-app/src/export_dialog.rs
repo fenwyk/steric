@@ -30,6 +30,8 @@ pub struct ExportDialogState {
     pub stl_chamfer_mm: Signal<f32>,
     /// Include companion clearance test coupon plate in split-plate kits.
     pub include_coupon: Signal<bool>,
+    /// Emboss raised 3D relief pin & frame labels (`A`, `B`, `OUT`, `BASE`, `CAP`) onto STLs.
+    pub emboss_pin_labels: Signal<bool>,
     /// Include split-plate STLs inside the Engineering Review Package.
     pub pkg_include_plates: Signal<bool>,
 }
@@ -45,6 +47,7 @@ impl ExportDialogState {
             stl_clearance_mm: Signal::new(0.25_f32),
             stl_chamfer_mm: Signal::new(0.30_f32),
             include_coupon: Signal::new(true),
+            emboss_pin_labels: Signal::new(true),
             pkg_include_plates: Signal::new(false),
         }
     }
@@ -274,6 +277,18 @@ pub fn build_export_shell(
                         .build()
                         .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
                     toggle(&st.include_coupon, "").build(),
+                ])
+                .align(AlignItems::Center)
+                .gap(Space::Sm)
+                .build()
+                .fill_width(),
+                hstack([
+                    label("Emboss raised 3D pin & frame labels (A, B, OUT, BASE, CAP)")
+                        .caption()
+                        .secondary()
+                        .build()
+                        .with_style(|s| s.flex_grow(1.0).min_width(0.0)),
+                    toggle(&st.emboss_pin_labels, "").build(),
                 ])
                 .align(AlignItems::Center)
                 .gap(Space::Sm)

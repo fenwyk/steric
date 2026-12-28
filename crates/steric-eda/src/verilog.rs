@@ -176,6 +176,10 @@ pub struct CompiledVerilog {
     pub is_sequential: bool,
     /// Whether compilation used the built-in Rust front-end or external `yosys`.
     pub backend: &'static str,
+    /// Gate-level Boolean netlist (retained for exact truth-table testbench verification).
+    pub netlist: Netlist,
+    /// 1-based Verilog source line map (`signal_name -> line`) for bidirectional 3D cross-probing.
+    pub net_source_lines: BTreeMap<String, usize>,
     /// Complete 3D mechanical circuit ready for `SimWorld` and `steric-app`.
     pub spec: CircuitSpec,
     /// Full swept-AABB DRC results.
@@ -279,15 +283,90 @@ pub fn compile_verilog_to_circuit(
 
     let drc_issues = run_full_drc(&spec, rules);
     let stats = compute_layout_stats(&spec);
+    let net_source_lines = extract_verilog_net_source_lines(source);
 
     Ok(CompiledVerilog {
         module_name,
         is_sequential,
         backend,
+        netlist,
+        net_source_lines,
         spec,
         drc_issues,
         stats,
     })
+}
+
+/// Extracts a 1-based Verilog source line map from signal declarations and `assign` / `<=`
+/// assignments so `steric-app` can cross-probe between Verilog source lines and 3D rods.
+#[must_use]
+pub fn extract_verilog_net_source_lines(source: &str) -> BTreeMap<String, usize> {
+    let mut map = BTreeMap::new();
+    for (idx, raw_line) in source.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = raw_line.split("//").next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        // Prefer assignment lines (`assign <lhs> = ...` or `<lhs> <= ...`) over port declarations.
+        if let Some(rest) = code.strip_prefix("assign ") {
+            if let Some(lhs) = rest.split('=').next()
+                && let Some(ident) = first_verilog_ident(lhs)
+            {
+                map.insert(ident, line_no);
+            }
+            continue;
+        }
+        if let Some((lhs, _)) = code.split_once("<=") {
+            if let Some(ident) = first_verilog_ident(lhs) {
+                map.insert(ident, line_no);
+            }
+            continue;
+        }
+        // Port or net declarations (`input`, `output`, `wire`, `reg`).
+        let is_decl = code.starts_with("input")
+            || code.starts_with("output")
+            || code.starts_with("wire")
+            || code.starts_with("reg");
+        if is_decl {
+            let lhs = code.split('=').next().unwrap_or(code);
+            let mut last_ident: Option<String> = None;
+            for tok in lhs.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+                if tok.is_empty()
+                    || matches!(
+                        tok,
+                        "input" | "output" | "inout" | "wire" | "reg" | "signed" | "unsigned"
+                    )
+                    || tok.chars().all(|c| c.is_ascii_digit())
+                {
+                    continue;
+                }
+                last_ident = Some(tok.to_owned());
+            }
+            if let Some(ident) = last_ident {
+                map.entry(ident).or_insert(line_no);
+            }
+        }
+    }
+    map
+}
+
+fn first_verilog_ident(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    let end = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    let cand = &trimmed[..end];
+    if !cand.is_empty()
+        && cand
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+    {
+        Some(cand.to_owned())
+    } else {
+        None
+    }
 }
 
 fn map_netlist_err(err: &NetlistError) -> VerilogCompileError {

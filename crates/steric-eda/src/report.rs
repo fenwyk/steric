@@ -13,7 +13,9 @@ use steric_sim::{
 };
 
 use crate::drc::{DrcIssue, DrcSeverity, LayoutStats, compute_layout_stats};
-use crate::export::{StlExportOptions, compute_split_plate_bom, export_split_plates_stl};
+use crate::export::{
+    StlExportOptions, compute_split_plate_bom, export_split_plates_stl, format_assembly_guide_md,
+};
 use crate::gdsii::{GdsiiExportOptions, export_pdk2_gdsii, export_pdk2_svg_masks};
 use crate::memory::{RevSramOptions, synthesize_rev_risc16, synthesize_rev_sram};
 use crate::mirror_pnr::MirrorPnrOptions;
@@ -358,11 +360,15 @@ pub fn write_engineering_package(
     if opts.include_split_plates && spec.rods.len() <= 1_000 {
         let pdir = out_dir.join("plates");
         fs::create_dir_all(&pdir).map_err(|e| e.to_string())?;
-        let plates = export_split_plates_stl(spec, StlExportOptions::default());
+        let stl_opts = StlExportOptions::default();
+        let plates = export_split_plates_stl(spec, stl_opts);
         for (fname, content) in plates {
             fs::write(pdir.join(&fname), content).map_err(|e| e.to_string())?;
             written.push(format!("plates/{fname}"));
         }
+        let guide_md = format_assembly_guide_md(spec, stl_opts);
+        fs::write(out_dir.join("ASSEMBLY_GUIDE.md"), guide_md).map_err(|e| e.to_string())?;
+        written.push("ASSEMBLY_GUIDE.md".to_owned());
     }
 
     Ok(written)

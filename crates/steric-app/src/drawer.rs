@@ -193,6 +193,7 @@ pub fn build_drawer_shell(
                     "Flywheel",
                     "Pendulum / Janus",
                     "Fab & Tapeout",
+                    "A/B & Stories",
                 ],
                 drawer_tab,
             )

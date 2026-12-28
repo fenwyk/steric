@@ -12,7 +12,7 @@ use crate::preferences::UserPreferences;
 
 const MATERIAL_OPTIONS: &[&str] = &["Diamond (nm)", "Silicon MEMS (µm)", "Polymer (mm)"];
 const SPEED_OPTIONS: &[&str] = &["Slow", "1×", "Fast"];
-const COLOR_OPTIONS: &[&str] = &["Logic", "Phase", "Stress", "Heat"];
+const COLOR_OPTIONS: &[&str] = &["Logic", "Phase", "Stress", "Heat", "Jam Margin"];
 
 /// Reactive draft controls owned by the Preferences modal.
 #[derive(Clone)]

@@ -44,16 +44,27 @@ pub fn build_shortcuts_shell(open: &Signal<bool>, scroll: &ScrollController) -> 
     let sc_prefs = Shortcut::new(Modifier::Primary, Key::Comma).display();
     let sc_help = Shortcut::new(Modifier::Primary, Key::Slash).display();
     let sc_compile = Shortcut::new(Modifier::Primary, Key::Enter).display();
+    let sc_undo = Shortcut::new(Modifier::Primary, Key::Z).display();
+    let sc_redo = Shortcut::with_modifiers([Modifier::Primary, Modifier::Shift], Key::Z).display();
 
     let body = with_control_size(ControlSize::Small, || {
         let viewport_section = shortcut_group(
-            "VIEWPORT & OVERLAYS",
+            "VIEWPORT & AUTHORING TOOLS",
             &[
                 ("Command Palette", &sc_cmd),
+                (
+                    "Viewport tools (Orbit / Poke / Draw / Lock)",
+                    "1 · 2 · 3 · 4",
+                ),
+                (
+                    "Undo / Redo circuit edit",
+                    &format!("{sc_undo} / {sc_redo}"),
+                ),
+                ("Delete selected rod", "Backspace / Del"),
                 ("Reset / fit camera", "R"),
                 ("Toggle flywheel & camshaft drive", "G"),
                 ("Toggle analysis drawer", "D"),
-                ("Orbit camera", "Drag"),
+                ("Orbit camera / Poke rod", "Drag"),
                 ("Pan camera", "Shift + Drag / Right-Drag"),
                 ("Zoom camera", "Scroll / Pinch"),
                 ("Inspect rod / Rod context menu", "Click / Right-Click"),

@@ -40,6 +40,10 @@ pub struct MenuSnapshot {
     pub has_isolation: bool,
     /// Whether any rod selection, filter text, isolation, or timeline scrub is active.
     pub has_clearable_state: bool,
+    /// Whether an undoable direct circuit edit exists.
+    pub can_undo: bool,
+    /// Whether a redoable direct circuit edit exists.
+    pub can_redo: bool,
 }
 
 /// Callback table invoked by platform menu items.
@@ -70,6 +74,10 @@ pub struct MenuCallbacks {
     pub open_preferences: Rc<dyn Fn()>,
     /// Open `⌘K` Command Palette.
     pub open_command_palette: Rc<dyn Fn()>,
+    /// Undo last direct circuit edit (`⌘Z`).
+    pub undo_edit: Rc<dyn Fn()>,
+    /// Redo last undone direct circuit edit (`⇧⌘Z`).
+    pub redo_edit: Rc<dyn Fn()>,
     /// Clear active selection, rod filter, isolation, or timeline scrub.
     pub clear_selection: Rc<dyn Fn()>,
     /// Toggle dark / light Lattice appearance.
@@ -189,7 +197,23 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
         ],
     );
 
-    let mut edit_entries = edit_menu_entries();
+    let mut edit_entries = vec![
+        menu_item("Undo Circuit Edit")
+            .shortcut(Shortcut::new(Modifier::Primary, Key::Z))
+            .disabled(!snap.can_undo)
+            .action(move || (cb.undo_edit)())
+            .into(),
+        menu_item("Redo Circuit Edit")
+            .shortcut(Shortcut::with_modifiers(
+                [Modifier::Primary, Modifier::Shift],
+                Key::Z,
+            ))
+            .disabled(!snap.can_redo)
+            .action(move || (cb.redo_edit)())
+            .into(),
+        menu_separator(),
+    ];
+    edit_entries.extend(edit_menu_entries());
     edit_entries.push(menu_separator());
     edit_entries.push(
         menu_item("Command Palette…")
@@ -210,6 +234,7 @@ pub fn build_app_menu_bar(snap: &MenuSnapshot, cb: MenuCallbacks) -> Vec<MenuBar
         (1, "Phase", ColorMode::Phase),
         (2, "Stress", ColorMode::Stress),
         (3, "Heat", ColorMode::Heat),
+        (4, "Jam Margin", ColorMode::JamMargin),
     ]
     .into_iter()
     .map(|(idx, label_txt, mode)| {

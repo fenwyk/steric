@@ -355,6 +355,20 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     if mode == 3 {
         return heat_ramp(heat * 8.0);
     }
+    if mode == 4 {
+        // Desktop 3D-print Jam Margin Heatmap (0.0 = Safe Emerald -> 0.5 = Marginal Amber -> 1.0 = Jam Coral).
+        if heat < -0.5 {
+            return vec3<f32>(0.34, 0.40, 0.48);
+        }
+        let risk = clamp(heat, 0.0, 1.0);
+        let safe_col = vec3<f32>(0.18, 0.78, 0.62);
+        let warn_col = vec3<f32>(0.92, 0.70, 0.28);
+        let jam_col = vec3<f32>(0.95, 0.36, 0.33);
+        if risk < 0.5 {
+            return mix(safe_col, warn_col, risk * 2.0);
+        }
+        return mix(warn_col, jam_col, (risk - 0.5) * 2.0);
+    }
 
     if kind_bits == 4u || kind_bits == 6u {
         // Rotary pivot & wrist pins: machined dark titanium/steel

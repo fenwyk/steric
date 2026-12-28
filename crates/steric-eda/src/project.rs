@@ -85,6 +85,27 @@ pub struct ProjectCameraBookmark {
     pub distance: f32,
 }
 
+/// One annotated camera keyframe slide in a shareable WebGPU Story saved inside a `.steric` bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectStorySlide {
+    /// Slide headline shown in the Storybook player.
+    pub title: String,
+    /// Explanatory annotation rendered beneath the 3D scene during playback.
+    #[serde(default)]
+    pub caption: String,
+    /// Camera pose keyframe for this slide.
+    pub camera: ProjectCameraBookmark,
+    /// 3D color lens slug (`"logic"`, `"phase"`, `"stress"`, `"heat"`, `"jam_margin"`).
+    #[serde(default = "default_color_mode")]
+    pub color_mode: String,
+    /// Assembly explosion factor (`0.0..=1.0`) for this slide.
+    #[serde(default)]
+    pub explode_factor: f32,
+    /// Optional rod name to isolate + frame when this slide is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolated_rod: Option<String>,
+}
+
 /// Restorable 3D camera pose and workbench UI state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProjectViewState {
@@ -201,6 +222,9 @@ pub struct StericProjectBundle {
     /// Cached physics sweeps.
     #[serde(default)]
     pub sweeps: ProjectSweepCache,
+    /// Shareable WebGPU Story slides (annotated camera keyframes + lens/explode states).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stories: Vec<ProjectStorySlide>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +251,7 @@ impl StericProjectBundle {
             calibrated_material: None,
             view: ProjectViewState::default(),
             sweeps: ProjectSweepCache::default(),
+            stories: Vec::new(),
         }
     }
 
@@ -326,6 +351,12 @@ impl StericProjectBundle {
                 serde_json::to_string_pretty(&self.sweeps)?,
             )?;
         }
+        if !self.stories.is_empty() {
+            fs::write(
+                dir.join("stories.json"),
+                serde_json::to_string_pretty(&self.stories)?,
+            )?;
+        }
         Ok(())
     }
 
@@ -388,6 +419,15 @@ impl StericProjectBundle {
             }
         };
 
+        let stories = {
+            let stp = dir.join("stories.json");
+            if stp.exists() {
+                serde_json::from_str(&fs::read_to_string(stp)?)?
+            } else {
+                Vec::new()
+            }
+        };
+
         Ok(Self {
             schema_version: manifest.schema_version,
             name: manifest.name,
@@ -396,6 +436,7 @@ impl StericProjectBundle {
             calibrated_material,
             view,
             sweeps,
+            stories,
         })
     }
 }
@@ -413,6 +454,20 @@ mod tests {
         bundle.source = Some(ProjectSource {
             kind: ProjectSourceKind::Janus,
             code: "procedure main\n  r0 += r1\nend".to_owned(),
+        });
+        bundle.stories.push(ProjectStorySlide {
+            title: "Clock Phase Overview".to_owned(),
+            caption: "4-phase isometric view of interlocking rails.".to_owned(),
+            camera: ProjectCameraBookmark {
+                name: "Overview".to_owned(),
+                target: [0.0, 0.0, 0.0],
+                yaw: 0.7,
+                pitch: 0.5,
+                distance: 18.0,
+            },
+            color_mode: "phase".to_owned(),
+            explode_factor: 0.35,
+            isolated_rod: None,
         });
         bundle.view.mode = "analyze".to_owned();
         bundle.view.pinned_rods = vec!["in_0".to_owned(), "out_0".to_owned()];
