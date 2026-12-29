@@ -96,7 +96,7 @@ use crate::authoring::{
     place_or_cycle_interlock, project_ray_onto_rod_axis, snap_to_grid, stamp_cell_into_spec,
     viewport_ray,
 };
-use crate::camera::{CameraBookmark, CameraPreset};
+use crate::camera::{CameraBookmark, CameraPreset, CircuitBlockRegion, compute_circuit_blocks};
 use crate::command_palette::{CommandId, CommandPaletteState, build_command_palette_modal};
 use crate::cross_probe::{SourceMap, SourceOriginKind, build_cross_probe_bar};
 use crate::debugger_ui::{
@@ -138,7 +138,7 @@ use crate::verilog_ui::{
 };
 use crate::viewport_hud::{
     RodContextCallbacks, RodContextMenu, ToolStripCallbacks, ToolStripState,
-    build_color_legend_hud, build_isolation_banner, build_rod_context_menu,
+    build_block_jump_strip, build_color_legend_hud, build_isolation_banner, build_rod_context_menu,
     build_tactile_poke_banner, build_viewport_tool_strip,
 };
 use crate::worker::{WorkbenchWorker, WorkerPayload};
@@ -575,7 +575,10 @@ struct WorkbenchState {
     context_menu: Option<RodContextMenu>,
     pinned_rods: Vec<usize>,
     camera_bookmarks: Vec<CameraBookmark>,
+    circuit_blocks: Vec<CircuitBlockRegion>,
     pending_camera: Option<CameraBookmark>,
+    last_hover_uv: Option<[f32; 2]>,
+    last_left_click: Option<(Instant, [f32; 2])>,
     #[cfg(not(target_arch = "wasm32"))]
     active_project_path: Option<PathBuf>,
     active_source_kind: Option<ProjectSourceKind>,
@@ -808,6 +811,7 @@ impl WorkbenchState {
     ) -> Result<Self, steric_sim::SimError> {
         let prefs = prefs.sanitized();
         let drc = run_basic_drc(&spec);
+        let circuit_blocks = compute_circuit_blocks(&spec);
         let drc_errors = drc
             .iter()
             .filter(|i| i.severity == DrcSeverity::Error)
@@ -894,7 +898,10 @@ impl WorkbenchState {
             context_menu: None,
             pinned_rods: Vec::new(),
             camera_bookmarks: Vec::new(),
+            circuit_blocks,
             pending_camera: None,
+            last_hover_uv: None,
+            last_left_click: None,
             #[cfg(not(target_arch = "wasm32"))]
             active_project_path: None,
             active_source_kind: None,
@@ -989,6 +996,7 @@ impl WorkbenchState {
         self.cached_footprint_dofs = dofs;
         self.pins = new_pins;
         self.rod_list_page = 0;
+        self.circuit_blocks = compute_circuit_blocks(&spec);
 
         if let Some(r) = self.renderer.as_mut() {
             r.load_circuit(&spec, reset_camera);
@@ -7525,6 +7533,10 @@ fn build_3d_viewport(
                         st.pan_mode = e.modifiers.shift || st.right_button_down;
                         st.press_pos = [e.local_x, e.local_y];
                         st.last_pos = [e.local_x, e.local_y];
+                        if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.last_hover_uv =
+                                Some([e.local_x / e.view_width, e.local_y / e.view_height]);
+                        }
                         st.drag_distance = 0.0;
                         let mut hud_dirty = false;
                         if !st.right_button_down && st.context_menu.take().is_some() {
@@ -7617,6 +7629,10 @@ fn build_3d_viewport(
                     }
                     ViewportEvent::PointerMove(e) => {
                         let mut st = state.borrow_mut();
+                        if e.view_width > 0.0 && e.view_height > 0.0 {
+                            st.last_hover_uv =
+                                Some([e.local_x / e.view_width, e.local_y / e.view_height]);
+                        }
                         let dx = e.local_x - st.last_pos[0];
                         let dy = e.local_y - st.last_pos[1];
                         let mut hud_dirty = false;
@@ -7936,6 +7952,35 @@ fn build_3d_viewport(
                                 if picked.is_some() {
                                     st.playbook.inspected_3d = true;
                                 }
+                                // Double-click in Orbit mode smoothly re-centers and zooms into
+                                // the clicked region of large circuits.
+                                let now = Instant::now();
+                                let pos = [e.local_x, e.local_y];
+                                let is_double_click = st.active_tool == ViewportTool::Orbit
+                                    && st.last_left_click.is_some_and(|(t, p)| {
+                                        now.duration_since(t).as_millis() <= 360
+                                            && (pos[0] - p[0]).hypot(pos[1] - p[1]) <= 6.0
+                                    });
+                                if is_double_click {
+                                    st.last_left_click = None;
+                                    let st_ref = &mut *st;
+                                    if let Some(r) = st_ref.renderer.as_mut() {
+                                        let (ro, rd) =
+                                            viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                        if let Some(hit) =
+                                            intersect_z_plane(ro, rd, r.camera.target.z)
+                                        {
+                                            r.camera.target = hit;
+                                            let next_d = (r.camera.distance * 0.45)
+                                                .clamp(12.0, r.camera.max_distance());
+                                            r.camera.distance = next_d;
+                                        } else if let Some(rod_idx) = picked {
+                                            r.camera.frame_rod(st_ref.world.spec(), rod_idx);
+                                        }
+                                    }
+                                } else {
+                                    st.last_left_click = Some((now, pos));
+                                }
                             }
                             drop(st);
                             ui.bump_hud();
@@ -7945,16 +7990,36 @@ fn build_3d_viewport(
                     ViewportEvent::Scroll(e) => {
                         let mut st = state.borrow_mut();
                         let factor = (1.0 - e.scroll_up_amount() * 0.004).clamp(0.7, 1.35);
+                        let hover_uv = st.last_hover_uv;
                         if let Some(r) = st.renderer.as_mut() {
-                            r.camera.zoom(factor);
+                            if let Some([u, v]) = hover_uv {
+                                let (ro, rd) = viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                if let Some(hit) = intersect_z_plane(ro, rd, r.camera.target.z) {
+                                    r.camera.zoom_toward(hit, factor);
+                                } else {
+                                    r.camera.zoom(factor);
+                                }
+                            } else {
+                                r.camera.zoom(factor);
+                            }
                         }
                         EventResult::Consume
                     }
                     ViewportEvent::Magnify(e) => {
                         let mut st = state.borrow_mut();
                         let factor = (1.0 - e.delta).clamp(0.7, 1.35);
+                        let hover_uv = st.last_hover_uv;
                         if let Some(r) = st.renderer.as_mut() {
-                            r.camera.zoom(factor);
+                            if let Some([u, v]) = hover_uv {
+                                let (ro, rd) = viewport_ray(&r.camera, r.viewport_aspect(), u, v);
+                                if let Some(hit) = intersect_z_plane(ro, rd, r.camera.target.z) {
+                                    r.camera.zoom_toward(hit, factor);
+                                } else {
+                                    r.camera.zoom(factor);
+                                }
+                            } else {
+                                r.camera.zoom(factor);
+                            }
                         }
                         EventResult::Consume
                     }
@@ -8061,6 +8126,7 @@ fn build_center_pane(
                 poke_rod_name,
                 poke_readout,
                 crank_deg,
+                circuit_blocks,
             ) = {
                 let st = state.borrow();
                 let pr = st.world.poke_readout();
@@ -8089,6 +8155,7 @@ fn build_center_pane(
                     pr_name,
                     pr,
                     cdeg,
+                    st.circuit_blocks.clone(),
                 )
             };
 
@@ -8141,6 +8208,29 @@ fn build_center_pane(
                     ui.bump_hud();
                 })),
             ));
+
+            if let Some(block_strip) = build_block_jump_strip(
+                &circuit_blocks,
+                Rc::new(clone!([state, ui], move |idx| {
+                    let lbl = {
+                        let mut st = state.borrow_mut();
+                        let region = st.circuit_blocks.get(idx).cloned();
+                        if let Some(reg) = region {
+                            if let Some(r) = st.renderer.as_mut() {
+                                r.camera.frame_region(&reg);
+                            }
+                            Some(reg.label)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(lbl) = lbl {
+                        ui.toasts.info(format!("Focused {lbl}"));
+                    }
+                })),
+            ) {
+                layers.push(block_strip);
+            }
 
             if let Some(summary) = iso_summary {
                 layers.push(build_isolation_banner(

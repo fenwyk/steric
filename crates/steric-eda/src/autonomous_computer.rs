@@ -2785,8 +2785,40 @@ mod tests {
                 layout.spec.rods.len(),
                 layout.cpu_cycles_per_pass
             );
+            let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            let mut max_len = 0.0_f32;
+            for r in &layout.spec.rods {
+                let (x0, x1, y0, y1) = match r.axis {
+                    Axis::X => (
+                        r.origin[0],
+                        r.origin[0] + r.length,
+                        r.origin[1],
+                        r.origin[1],
+                    ),
+                    Axis::Y => (
+                        r.origin[0],
+                        r.origin[0],
+                        r.origin[1],
+                        r.origin[1] + r.length,
+                    ),
+                    Axis::Z => (r.origin[0], r.origin[0], r.origin[1], r.origin[1]),
+                };
+                min_x = min_x.min(x0);
+                max_x = max_x.max(x1);
+                min_y = min_y.min(y0);
+                max_y = max_y.max(y1);
+                max_len = max_len.max(r.length);
+            }
+            let span_x = max_x - min_x;
+            let span_y = max_y - min_y;
+            assert!(
+                span_x < 5500.0 && span_y < 2000.0 && max_len < 1500.0,
+                "Autonomous computer '{}' layout too sprawling: span=({span_x:.1} x {span_y:.1}), max_rod_len={max_len:.1}",
+                tmpl.name
+            );
             eprintln!(
-                "P4-B DRC clean '{}': rods={}, rom_len={}, pegs={}, cycles/pass={}, tier0={}, tier1={}, z_couplers={}",
+                "P4-B DRC clean '{}': rods={}, rom_len={}, pegs={}, cycles/pass={}, tier0={}, tier1={}, z_couplers={}, die={:.1}x{:.1}, max_len={:.1}",
                 tmpl.name,
                 layout.spec.rods.len(),
                 layout.rom_len,
@@ -2794,7 +2826,10 @@ mod tests {
                 layout.cpu_cycles_per_pass,
                 layout.audit.tier0_rod_count,
                 layout.audit.tier1_rod_count,
-                layout.audit.z_coupler_count
+                layout.audit.z_coupler_count,
+                span_x,
+                span_y,
+                max_len
             );
         }
     }

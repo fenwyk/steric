@@ -8,6 +8,8 @@
 //! [`ClockTopology::ReversiblePipelined`] (`φ0..φ7`) clock and a single shared `Q = 1e6`
 //! [`ClockDriveMode::ResonantFlywheel`].
 
+use std::collections::{HashMap, VecDeque};
+
 use serde::{Deserialize, Serialize};
 use steric_sim::{
     Axis, BOLTZMANN_J_PER_K, CircuitSpec, ClockChannel, ClockDriveMode, ClockDriveSpec,
@@ -61,27 +63,30 @@ impl Bijective3 {
 }
 
 /// Reusable 2-Tier 3D Mirror 8-phase planar crossing grid builder shared by
-/// `synthesize_rev_sram_with_port` (`memory.rs`) and `synthesize_streaming_computer`.
+/// `synthesize_rev_sram_with_port` (`memory.rs`), `synthesize_streaming_computer`, and
+/// `synthesize_autonomous_computer`.
 ///
-/// Allocates every X-rod on a unique `(y, z)` track and every Y-rod on a unique `(x, z)` track,
-/// places knobs exclusively at true `(x_yrod, y_xrod)` interlock crossings, auto-initializes
-/// `phase >= 5` minterm rods to eliminate `t = 0` steric overlaps, and auto-segments long rods
-/// so the resulting [`CircuitSpec`] passes `run_reversible_drc` with 0 errors and 0 warnings.
+/// Records logical rods and orthogonal `(rod_a, rod_b)` interlocks during construction, then runs
+/// a compact 2-tier folded 2D interval-packing Place & Route pass in [`Self::finish`]:
+/// - Computes per-tier topological pipeline stages from the 8-phase interlock graph,
+/// - Folds Tier 1 Right → Left directly over Tier 0 so wrap-around loops close via short vertical
+///   Z-couplers instead of chip-spanning horizontal rods,
+/// - Packs X-rods onto compact Y-tracks (with lane continuation) and Y-rods onto compact per-stage
+///   X-columns using left-edge interval packing with full pitch clearance,
+/// - Auto-segments long rods and emits knobs & guides so the resulting [`CircuitSpec`] passes
+///   `run_reversible_drc` with 0 errors and 0 warnings.
 pub(crate) struct MirrorGridBuilder {
     pub(crate) rules: Pdk0Rules,
     pub(crate) detent_j: f64,
     pub(crate) use_modulated_detents: bool,
     pub(crate) rods: Vec<RodSpec>,
-    pub(crate) local_knobs: Vec<Vec<(f32, f32, [f32; 3])>>,
     pub(crate) drives: Vec<ClockDriveSpec>,
-    pub(crate) interlocks: Vec<InterlockSpec>,
+    pub(crate) raw_edges: Vec<(usize, usize)>,
     pub(crate) dual_rail_pairs: Vec<(usize, usize)>,
     pub(crate) ancilla_rails: Vec<(String, usize, usize)>,
     pub(crate) tier0_rod_count: usize,
     pub(crate) z_coupler_count: usize,
     pub(crate) tier1_rod_count: usize,
-    next_x_track: usize,
-    next_y_track: usize,
 }
 
 impl MirrorGridBuilder {
@@ -103,16 +108,13 @@ impl MirrorGridBuilder {
             detent_j,
             use_modulated_detents,
             rods: Vec::new(),
-            local_knobs: Vec::new(),
             drives: Vec::new(),
-            interlocks: Vec::new(),
+            raw_edges: Vec::new(),
             dual_rail_pairs: Vec::new(),
             ancilla_rails: Vec::new(),
             tier0_rod_count: 0,
             z_coupler_count: 0,
             tier1_rod_count: 0,
-            next_x_track: 0,
-            next_y_track: 0,
         }
     }
 
@@ -137,16 +139,7 @@ impl MirrorGridBuilder {
             (Axis::Y, true) => TIER1_Z_OFFSET + self.rules.layer_z,
             (Axis::Z, _) => 0.0_f32,
         };
-        let origin = if axis == Axis::X {
-            let y = (self.next_x_track as f32) * self.rules.track_pitch;
-            self.next_x_track += 1;
-            [0.0, y, z]
-        } else {
-            let x = (self.next_y_track as f32) * self.rules.track_pitch;
-            self.next_y_track += 1;
-            [x, 0.0, z]
-        };
-        let mut r = RodSpec::default_for_scale(name, role, axis, phase, origin, 2.4, scale);
+        let mut r = RodSpec::default_for_scale(name, role, axis, phase, [0.0, 0.0, z], 2.4, scale);
         r.cross_section = self.rules.rod_cross_section;
         r.initial_q = init_q;
         r.segments = 1;
@@ -161,7 +154,6 @@ impl MirrorGridBuilder {
             None
         };
         self.rods.push(r);
-        self.local_knobs.push(Vec::new());
         if tier1 {
             self.tier1_rod_count += 1;
         } else {
@@ -232,42 +224,7 @@ impl MirrorGridBuilder {
     }
 
     pub(crate) fn connect(&mut self, rod_a: usize, rod_b: usize) {
-        let k0 = self.rules.scale().stiffness_npm();
-        let knob_z = 0.5 * self.rules.layer_z;
-        let is_a_x = self.rods[rod_a].axis == Axis::X;
-        let (x_rod, y_rod) = if is_a_x {
-            (rod_a, rod_b)
-        } else {
-            (rod_b, rod_a)
-        };
-        let x_cross = self.rods[y_rod].origin[0];
-        let y_cross = self.rods[x_rod].origin[1];
-        let zx = self.rods[x_rod].origin[2];
-        let zy = self.rods[y_rod].origin[2];
-        let crosses_tiers = (zy - zx).abs() > self.rules.layer_z + 0.25;
-        let anchor_z = if crosses_tiers {
-            self.z_coupler_count += 1;
-            0.5 * (zx + zy)
-        } else {
-            zx + knob_z
-        };
-        let k_size = [0.24_f32, 0.24, 0.16];
-        let dz_x = (anchor_z - zx).clamp(-0.28, 0.28);
-        let dz_y = (anchor_z - zy).clamp(-0.28, 0.28);
-        self.local_knobs[x_rod].push((x_cross, dz_x, k_size));
-        self.local_knobs[y_rod].push((y_cross, dz_y, k_size));
-        self.interlocks.push(InterlockSpec {
-            rod_a,
-            seg_a: 0,
-            rod_b,
-            seg_b: 0,
-            a_range: [0.015, 1.45],
-            b_range: [0.015, 1.45],
-            bevel_radius: 0.22,
-            stiffness_npm: 480.0 * k0,
-            pressure_angle_rad: 0.0,
-            world_anchor: [x_cross, y_cross, anchor_z],
-        });
+        self.raw_edges.push((rod_a, rod_b));
     }
 
     pub(crate) fn pair_init_bit(&self, pair: (usize, usize)) -> bool {
@@ -494,8 +451,10 @@ impl MirrorGridBuilder {
         self.connect(y.1, dst.0);
     }
 
-    /// Finalizes rod lengths, auto-segments long rods for 0 slenderness warnings, emits knobs and
-    /// guides, and builds the complete [`CircuitSpec`] and [`RevCircuitAudit`].
+    /// Runs compact 2-tier folded 2D interval-packing Place & Route, auto-segments long rods for
+    /// 0 slenderness warnings, emits knobs, interlocks, and guides, and builds the complete
+    /// [`CircuitSpec`] and [`RevCircuitAudit`].
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn finish(
         mut self,
         name: String,
@@ -503,18 +462,595 @@ impl MirrorGridBuilder {
         period_reduced: f64,
         use_resonant_flywheel: bool,
     ) -> (CircuitSpec, RevCircuitAudit) {
+        let n = self.rods.len();
         let scale = self.rules.scale();
         let k0 = scale.stiffness_npm();
+        let pitch = self.rules.track_pitch;
+        let pack_gap = pitch;
+        let min_rod_len = 2.4_f32;
+        let knob_z = 0.5 * self.rules.layer_z;
         let min_w = self.rules.rod_cross_section[0]
             .min(self.rules.rod_cross_section[1])
             .max(1.0e-4);
         let max_single_len = (self.rules.max_slenderness_single_seg * min_w - 0.5).max(3.5);
-        let mut knobs: Vec<KnobSpec> = Vec::with_capacity(self.interlocks.len() * 2);
-        let mut guides: Vec<GuideSpec> = Vec::with_capacity(self.rods.len());
 
-        for (rod_idx, k_list) in self.local_knobs.iter().enumerate() {
+        let is_x: Vec<bool> = self.rods.iter().map(|r| r.axis == Axis::X).collect();
+        let is_tier1: Vec<bool> = self
+            .rods
+            .iter()
+            .map(|r| r.origin[2] >= 0.5 * TIER1_Z_OFFSET)
+            .collect();
+        let mut is_const = vec![false; n];
+        for d in &self.drives {
+            if d.kind == DriveKind::ConstantTarget && d.rod < n {
+                is_const[d.rod] = true;
+            }
+        }
+
+        // Build orthogonal adjacency and same-tier directed phase graph (`phase -> (phase + 1) % 8`).
+        let mut neighbors: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut dir_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut in_deg = vec![0usize; n];
+        for &(a, b) in &self.raw_edges {
+            if a >= n || b >= n {
+                continue;
+            }
+            neighbors[a].push(b);
+            neighbors[b].push(a);
+            if !is_const[a] && !is_const[b] && is_tier1[a] == is_tier1[b] {
+                let pa = self.rods[a].phase % 8;
+                let pb = self.rods[b].phase % 8;
+                if pb == (pa + 1) % 8 {
+                    dir_adj[a].push(b);
+                    in_deg[b] += 1;
+                } else if pa == (pb + 1) % 8 {
+                    dir_adj[b].push(a);
+                    in_deg[a] += 1;
+                }
+            }
+        }
+        for nb in &mut neighbors {
+            nb.sort_unstable();
+            nb.dedup();
+        }
+
+        // 1. Per-tier topological pipeline stage assignment via Kahn's longest-path BFS.
+        let mut tier_stage = vec![0usize; n];
+        let mut visited = vec![false; n];
+        for tier_flag in [false, true] {
+            let mut rem_in = in_deg.clone();
+            let mut q = VecDeque::new();
+            for i in 0..n {
+                if !is_const[i] && is_tier1[i] == tier_flag && rem_in[i] == 0 {
+                    q.push_back(i);
+                    visited[i] = true;
+                }
+            }
+            while let Some(u) = q.pop_front() {
+                let next_s = tier_stage[u] + 1;
+                for &v in &dir_adj[u] {
+                    if next_s > tier_stage[v] {
+                        tier_stage[v] = next_s;
+                    }
+                    rem_in[v] = rem_in[v].saturating_sub(1);
+                    if rem_in[v] == 0 && !visited[v] {
+                        visited[v] = true;
+                        q.push_back(v);
+                    }
+                }
+            }
+            // Fallback for any pure single-tier cycle not reached from an in-degree-0 root.
+            loop {
+                let seed = (0..n)
+                    .filter(|&i| !is_const[i] && is_tier1[i] == tier_flag && !visited[i])
+                    .min_by_key(|&i| (usize::from(self.rods[i].phase % 8 != 0), i));
+                let Some(root) = seed else {
+                    break;
+                };
+                visited[root] = true;
+                let mut cq = VecDeque::new();
+                cq.push_back(root);
+                while let Some(u) = cq.pop_front() {
+                    let next_s = tier_stage[u] + 1;
+                    for &v in &dir_adj[u] {
+                        if !visited[v] {
+                            visited[v] = true;
+                            tier_stage[v] = next_s;
+                            cq.push_back(v);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Place `ConstantTarget` rods (`zclamp`, `DIR` taps, port controls) at their incident stage.
+        for i in 0..n {
+            if !is_const[i] {
+                continue;
+            }
+            let same_tier_s = neighbors[i]
+                .iter()
+                .copied()
+                .filter(|&nb| !is_const[nb] && is_tier1[nb] == is_tier1[i])
+                .map(|nb| tier_stage[nb])
+                .min();
+            let any_s = neighbors[i]
+                .iter()
+                .copied()
+                .filter(|&nb| !is_const[nb])
+                .map(|nb| tier_stage[nb])
+                .min();
+            tier_stage[i] = same_tier_s.or(any_s).unwrap_or(0);
+        }
+
+        // 2. Fold Tier 1 Right -> Left directly over Tier 0 so wrap-around stages align at X ~ 0.
+        let max_s0 = (0..n)
+            .filter(|&i| !is_tier1[i])
+            .map(|i| tier_stage[i])
+            .max()
+            .unwrap_or(0);
+        let max_s1 = (0..n)
+            .filter(|&i| is_tier1[i])
+            .map(|i| tier_stage[i])
+            .max()
+            .unwrap_or(0);
+        let fold_stage: Vec<usize> = (0..n)
+            .map(|i| {
+                if !is_tier1[i] {
+                    tier_stage[i]
+                } else {
+                    (tier_stage[i] * max_s0)
+                        .checked_div(max_s1)
+                        .map_or(0, |q| max_s0.saturating_sub(q))
+                }
+            })
+            .collect();
+
+        // 3. Initial coarse Y-track assignment for X-rods with phase-parity track interleaving:
+        //    8-phase X-rods alternate `phase in {0, 4}` (parity 0 -> even Y-tracks `0, 2, 4, ...`)
+        //    and `phase in {2, 6}` (parity 1 -> odd Y-tracks `1, 3, 5, ...`). Adjacent stages
+        //    ping-pong between track `2k` and `2k+1`, shrinking pass-through Y-rods to 1 pitch
+        //    so dozens of parallel pass-throughs pack into just 2 X-columns per stage!
+        let mut x_track = vec![usize::MAX; n];
+        let mut rod_y = vec![0.0_f32; n];
+        for tier_flag in [false, true] {
+            let mut x_ids: Vec<(usize, usize, usize)> = Vec::new();
+            for i in 0..n {
+                if !is_x[i] || is_tier1[i] != tier_flag {
+                    continue;
+                }
+                let mut lo = usize::MAX;
+                let mut hi = 0usize;
+                for &nb in &neighbors[i] {
+                    lo = lo.min(fold_stage[nb]);
+                    hi = hi.max(fold_stage[nb]);
+                }
+                if lo == usize::MAX {
+                    lo = fold_stage[i];
+                    hi = fold_stage[i];
+                }
+                x_ids.push((lo, hi, i));
+            }
+            x_ids.sort_by_key(|&(lo, _, id)| (lo, id));
+
+            // Track holds `(end_stage, occupied)` at physical index `t_idx` (`even` for parity 0,
+            // `odd` for parity 1).
+            let mut track_ends: Vec<Option<usize>> = Vec::new();
+            for (lo, hi, id) in x_ids {
+                let parity = if is_const[id] {
+                    // Place constant taps on whichever parity matches their nearest clocked neighbor.
+                    0usize
+                } else {
+                    (self.rods[id].phase / 2) % 2
+                };
+
+                // Compute preferred Y-track from already-placed 2-hop X-rod neighbors (including
+                // cross-tier Z-coupler neighbors so Tier 1 aligns vertically above Tier 0).
+                let mut sum_t = 0usize;
+                let mut cnt_t = 0usize;
+                for &y_nb in &neighbors[id] {
+                    for &x_nb in &neighbors[y_nb] {
+                        if x_nb != id && is_x[x_nb] && x_track[x_nb] != usize::MAX {
+                            sum_t += x_track[x_nb];
+                            cnt_t += 1;
+                        }
+                    }
+                }
+                let pref = sum_t.checked_div(cnt_t);
+
+                let mut chosen: Option<usize> = None;
+                let mut best_dist = usize::MAX;
+                for (t_idx, &slot) in track_ends.iter().enumerate() {
+                    if !is_const[id] && (t_idx % 2) != parity {
+                        continue;
+                    }
+                    let free = match slot {
+                        None => true,
+                        Some(end_s) => end_s + 2 <= lo,
+                    };
+                    if free {
+                        let d = pref.map_or(t_idx, |p| t_idx.abs_diff(p));
+                        if d < best_dist {
+                            best_dist = d;
+                            chosen = Some(t_idx);
+                        }
+                    }
+                }
+                let t_idx = if let Some(c) = chosen {
+                    track_ends[c] = Some(hi);
+                    c
+                } else {
+                    while track_ends.len() % 2 != parity {
+                        track_ends.push(None);
+                    }
+                    track_ends.push(Some(hi));
+                    track_ends.len() - 1
+                };
+                x_track[id] = t_idx;
+                rod_y[id] = (t_idx as f32) * pitch;
+            }
+        }
+
+        // Helper: computes exact centered physical `[body_min, body_max]` along a rod's axis
+        // given the coordinates of its incident orthogonal rods.
+        let compute_body_span = |rod_idx: usize, coord_of_neighbor: &[f32]| -> (f32, f32) {
+            let mut lo = f32::INFINITY;
+            let mut hi = f32::NEG_INFINITY;
+            for &nb in &neighbors[rod_idx] {
+                let c = coord_of_neighbor[nb];
+                lo = lo.min(c);
+                hi = hi.max(c);
+            }
+            if !lo.is_finite() {
+                lo = 0.0;
+                hi = 0.0;
+            }
+            let mut bmin = lo - 0.55;
+            let mut bmax = hi + 0.55;
+            if bmax - bmin < min_rod_len {
+                let mid = 0.5 * (bmin + bmax);
+                bmin = mid - 0.5 * min_rod_len;
+                bmax = mid + 0.5 * min_rod_len;
+            }
+            (bmin, bmax)
+        };
+
+        // 4. Alternating exact-geometry 2D interval packing & legalization loop.
+        //    Pack Y-rods per stage into compact X-columns (Tier 0 L->R, Tier 1 R->L), then
+        //    verify/legalize X-rod Y-tracks against exact physical `pack_gap` clearance.
+        let mut rod_x = vec![0.0_f32; n];
+        let mut total_x_cols = 1usize;
+
+        for _iter in 0..12 {
+            // 4a. Compute exact physical Y-spans of all Y-rods and pack per stage into X-columns.
+            let mut y_spans = vec![(0.0_f32, min_rod_len); n];
+            for i in 0..n {
+                if !is_x[i] {
+                    y_spans[i] = compute_body_span(i, &rod_y);
+                }
+            }
+
+            let pack_tier_y_cols = |tier_flag: bool| -> (Vec<(usize, usize)>, usize) {
+                let mut by_stage: HashMap<usize, Vec<usize>> = HashMap::new();
+                for i in 0..n {
+                    if !is_x[i] && is_tier1[i] == tier_flag {
+                        by_stage.entry(tier_stage[i]).or_default().push(i);
+                    }
+                }
+                let mut stages: Vec<usize> = by_stage.keys().copied().collect();
+                stages.sort_unstable();
+
+                let mut assigned: Vec<(usize, usize)> = Vec::new();
+                let mut col_cursor = 0usize;
+                for s in stages {
+                    let Some(mut y_ids) = by_stage.remove(&s) else {
+                        continue;
+                    };
+                    y_ids.sort_by(|&a, &b| {
+                        y_spans[a]
+                            .0
+                            .total_cmp(&y_spans[b].0)
+                            .then_with(|| y_spans[a].1.total_cmp(&y_spans[b].1))
+                            .then_with(|| a.cmp(&b))
+                    });
+                    // Left-edge interval packing in Y for this stage's Y-rods.
+                    let mut col_ends: Vec<f32> = Vec::new();
+                    for y_id in y_ids {
+                        let (ymin, ymax) = y_spans[y_id];
+                        let mut placed = None;
+                        for (c_idx, end_y) in col_ends.iter_mut().enumerate() {
+                            if *end_y + pack_gap <= ymin {
+                                *end_y = ymax;
+                                placed = Some(c_idx);
+                                break;
+                            }
+                        }
+                        let local_c = if let Some(c) = placed {
+                            c
+                        } else {
+                            col_ends.push(ymax);
+                            col_ends.len() - 1
+                        };
+                        assigned.push((y_id, col_cursor + local_c));
+                    }
+                    // Keep at least 2 column slots per stage so adjacent even stages have >= 4.8
+                    // stroke units separation and ping-pong cleanly onto shared Y-tracks.
+                    col_cursor += col_ends.len().max(2);
+                }
+                (assigned, col_cursor.max(1))
+            };
+
+            let (t0_cols, t0_width) = pack_tier_y_cols(false);
+            let (t1_cols, t1_width) = pack_tier_y_cols(true);
+            total_x_cols = t0_width.max(t1_width).max(1);
+            let max_col = total_x_cols - 1;
+
+            // Stretch the narrower tier proportionally in integer column steps so Tier 0 (L->R)
+            // and Tier 1 (R->L) align cleanly at both `col = 0` and `col = max_col`.
+            let map_col = |c: usize, width: usize, reverse: bool| -> usize {
+                let scaled = if width <= 1 || max_col == 0 {
+                    0
+                } else {
+                    (c * max_col) / (width - 1)
+                };
+                if reverse {
+                    max_col.saturating_sub(scaled)
+                } else {
+                    scaled
+                }
+            };
+            for (y_id, c) in t0_cols {
+                rod_x[y_id] = (map_col(c, t0_width, false) as f32) * pitch;
+            }
+            for (y_id, c) in t1_cols {
+                rod_x[y_id] = (map_col(c, t1_width, true) as f32) * pitch;
+            }
+
+            // 4b. Verify exact physical X-interval clearance on every Y-track and legalize any
+            //     overlaps (e.g., multi-stage `ConstantTarget` control buses or turnaround rods).
+            let mut x_spans = vec![(0.0_f32, min_rod_len); n];
+            for i in 0..n {
+                if is_x[i] {
+                    x_spans[i] = compute_body_span(i, &rod_x);
+                }
+            }
+
+            let mut moved = 0usize;
+            for tier_flag in [false, true] {
+                let mut max_t = 0usize;
+                for i in 0..n {
+                    if is_x[i] && is_tier1[i] == tier_flag && x_track[i] != usize::MAX {
+                        max_t = max_t.max(x_track[i] + 1);
+                    }
+                }
+                let mut tracks: Vec<Vec<(f32, f32, usize)>> = vec![Vec::new(); max_t];
+                for i in 0..n {
+                    if is_x[i] && is_tier1[i] == tier_flag {
+                        let t = x_track[i];
+                        tracks[t].push((x_spans[i].0, x_spans[i].1, i));
+                    }
+                }
+                let mut evicted: Vec<(f32, f32, usize)> = Vec::new();
+                for members in &mut tracks {
+                    members.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                    let mut kept: Vec<(f32, f32, usize)> = Vec::with_capacity(members.len());
+                    for item in members.drain(..) {
+                        if let Some(&(_, prev_max, _)) = kept.last() {
+                            if prev_max + pack_gap <= item.0 {
+                                kept.push(item);
+                            } else {
+                                evicted.push(item);
+                            }
+                        } else {
+                            kept.push(item);
+                        }
+                    }
+                    *members = kept;
+                }
+                // Re-insert any evicted X-rods into the nearest conflict-free track (preferring
+                // matching phase parity to preserve compact 1-pitch pass-through Y-rods).
+                evicted.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+                for (xmin, xmax, id) in evicted {
+                    let old_t = x_track[id];
+                    let parity = (self.rods[id].phase / 2) % 2;
+                    let mut placed: Option<usize> = None;
+                    let mut best_score = usize::MAX;
+                    for (t_idx, members) in tracks.iter().enumerate() {
+                        let fits = members
+                            .iter()
+                            .all(|&(a, b, _)| b + pack_gap <= xmin || xmax + pack_gap <= a);
+                        if fits {
+                            let parity_pen = if !is_const[id] && (t_idx % 2) != parity {
+                                10_000
+                            } else {
+                                0
+                            };
+                            let score = parity_pen + t_idx.abs_diff(old_t);
+                            if score < best_score {
+                                best_score = score;
+                                placed = Some(t_idx);
+                            }
+                        }
+                    }
+                    let new_t = if let Some(c) = placed {
+                        tracks[c].push((xmin, xmax, id));
+                        c
+                    } else {
+                        tracks.push(vec![(xmin, xmax, id)]);
+                        tracks.len() - 1
+                    };
+                    if new_t != old_t {
+                        x_track[id] = new_t;
+                        rod_y[id] = (new_t as f32) * pitch;
+                        moved += 1;
+                    }
+                }
+            }
+
+            if moved == 0 {
+                break;
+            }
+        }
+
+        // 4c. Monotone fixed-point safety net: guarantees 0 same-column Y-overlaps AND 0
+        //     same-track X-overlaps before emitting final geometry. Each eviction moves a
+        //     colliding rod onto a brand-new singleton column/track, so termination is exact.
+        {
+            let mut overflow_col = total_x_cols + 2;
+            let mut overflow_y = [
+                (0..n)
+                    .filter(|&i| is_x[i] && !is_tier1[i] && x_track[i] != usize::MAX)
+                    .map(|i| x_track[i] + 1)
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+                (0..n)
+                    .filter(|&i| is_x[i] && is_tier1[i] && x_track[i] != usize::MAX)
+                    .map(|i| x_track[i] + 1)
+                    .max()
+                    .unwrap_or(0)
+                    + 1,
+            ];
+            loop {
+                let mut any_moved = false;
+
+                // Resolve any residual Y-column overlaps.
+                let mut y_spans = vec![(0.0_f32, min_rod_len); n];
+                for i in 0..n {
+                    if !is_x[i] {
+                        y_spans[i] = compute_body_span(i, &rod_y);
+                    }
+                }
+                for tier_flag in [false, true] {
+                    let mut by_col: HashMap<i64, Vec<usize>> = HashMap::new();
+                    for i in 0..n {
+                        if !is_x[i] && is_tier1[i] == tier_flag {
+                            let key = (rod_x[i] / pitch).round() as i64;
+                            by_col.entry(key).or_default().push(i);
+                        }
+                    }
+                    let mut keys: Vec<i64> = by_col.keys().copied().collect();
+                    keys.sort_unstable();
+                    for key in keys {
+                        let Some(mut members) = by_col.remove(&key) else {
+                            continue;
+                        };
+                        members.sort_by(|&a, &b| {
+                            y_spans[a]
+                                .0
+                                .total_cmp(&y_spans[b].0)
+                                .then_with(|| a.cmp(&b))
+                        });
+                        let mut prev_end = f32::NEG_INFINITY;
+                        for y_id in members {
+                            let (ymin, ymax) = y_spans[y_id];
+                            if prev_end + pack_gap <= ymin {
+                                prev_end = ymax;
+                            } else {
+                                rod_x[y_id] = (overflow_col as f32) * pitch;
+                                overflow_col += 1;
+                                any_moved = true;
+                            }
+                        }
+                    }
+                }
+
+                // Resolve any residual X-track overlaps (including any created by `overflow_col`).
+                let mut x_spans = vec![(0.0_f32, min_rod_len); n];
+                for i in 0..n {
+                    if is_x[i] {
+                        x_spans[i] = compute_body_span(i, &rod_x);
+                    }
+                }
+                for (ti, tier_flag) in [false, true].into_iter().enumerate() {
+                    let mut by_track: HashMap<usize, Vec<usize>> = HashMap::new();
+                    for i in 0..n {
+                        if is_x[i] && is_tier1[i] == tier_flag {
+                            by_track.entry(x_track[i]).or_default().push(i);
+                        }
+                    }
+                    let mut keys: Vec<usize> = by_track.keys().copied().collect();
+                    keys.sort_unstable();
+                    for key in keys {
+                        let Some(mut members) = by_track.remove(&key) else {
+                            continue;
+                        };
+                        members.sort_by(|&a, &b| {
+                            x_spans[a]
+                                .0
+                                .total_cmp(&x_spans[b].0)
+                                .then_with(|| a.cmp(&b))
+                        });
+                        let mut prev_end = f32::NEG_INFINITY;
+                        for x_id in members {
+                            let (xmin, xmax) = x_spans[x_id];
+                            if prev_end + pack_gap <= xmin {
+                                prev_end = xmax;
+                            } else {
+                                let new_t = overflow_y[ti];
+                                overflow_y[ti] += 1;
+                                x_track[x_id] = new_t;
+                                rod_y[x_id] = (new_t as f32) * pitch;
+                                any_moved = true;
+                            }
+                        }
+                    }
+                }
+
+                if !any_moved {
+                    break;
+                }
+            }
+        }
+
+        // 5. Commit final rod origins, lengths, axial segments, knobs, interlocks, and guides.
+        let mut local_knobs: Vec<Vec<(f32, f32, [f32; 3])>> = vec![Vec::new(); n];
+        let mut interlocks: Vec<InterlockSpec> = Vec::with_capacity(self.raw_edges.len());
+        let k_size = [0.24_f32, 0.24, 0.15];
+        for &(rod_a, rod_b) in &self.raw_edges {
+            if rod_a >= n || rod_b >= n {
+                continue;
+            }
+            let (x_rod, y_rod) = if is_x[rod_a] {
+                (rod_a, rod_b)
+            } else {
+                (rod_b, rod_a)
+            };
+            let x_cross = rod_x[y_rod];
+            let y_cross = rod_y[x_rod];
+            let zx = self.rods[x_rod].origin[2];
+            let zy = self.rods[y_rod].origin[2];
+            let crosses_tiers = (zy - zx).abs() > self.rules.layer_z + 0.25;
+            let anchor_z = if crosses_tiers {
+                self.z_coupler_count += 1;
+                0.5 * (zx + zy)
+            } else {
+                zx + knob_z
+            };
+            let dz_x = (anchor_z - zx).clamp(-knob_z, knob_z);
+            let dz_y = (anchor_z - zy).clamp(-knob_z, knob_z);
+            local_knobs[x_rod].push((x_cross, dz_x, k_size));
+            local_knobs[y_rod].push((y_cross, dz_y, k_size));
+            interlocks.push(InterlockSpec {
+                rod_a,
+                seg_a: 0,
+                rod_b,
+                seg_b: 0,
+                a_range: [0.015, 1.45],
+                b_range: [0.015, 1.45],
+                bevel_radius: 0.22,
+                stiffness_npm: 480.0 * k0,
+                pressure_angle_rad: 0.0,
+                world_anchor: [x_cross, y_cross, anchor_z],
+            });
+        }
+
+        let mut knobs: Vec<KnobSpec> = Vec::with_capacity(interlocks.len() * 2);
+        let mut guides: Vec<GuideSpec> = Vec::with_capacity(n);
+
+        for (rod_idx, k_list) in local_knobs.iter().enumerate() {
             let rod = &mut self.rods[rod_idx];
-            let is_x = rod.axis == Axis::X;
+            let x_axis = rod.axis == Axis::X;
             let mut lo = f32::INFINITY;
             let mut hi = f32::NEG_INFINITY;
             for &(c, _, _) in k_list {
@@ -523,37 +1059,48 @@ impl MirrorGridBuilder {
             }
             if !lo.is_finite() {
                 lo = 0.0;
-                hi = 1.4;
+                hi = 0.0;
             }
-            let body_min = lo - 0.55;
-            let body_max = hi + 0.55;
-            let length = (body_max - body_min).max(2.4);
+            let mut body_min = lo - 0.55;
+            let mut body_max = hi + 0.55;
+            if body_max - body_min < min_rod_len {
+                let mid = 0.5 * (body_min + body_max);
+                body_min = mid - 0.5 * min_rod_len;
+                body_max = mid + 0.5 * min_rod_len;
+            }
+            let length = body_max - body_min;
             rod.length = length;
-            if is_x {
+            if x_axis {
                 rod.origin[0] = body_min;
+                rod.origin[1] = rod_y[rod_idx];
             } else {
+                rod.origin[0] = rod_x[rod_idx];
                 rod.origin[1] = body_min;
             }
             rod.segments = if length > max_single_len { 2 } else { 1 };
             rod.axial_stiffness_npm = 420.0 * k0;
 
-            for &(c, dz, k_size) in k_list {
+            for &(c, dz, ks) in k_list {
                 let off = c - body_min;
-                let local_offset = if is_x { [off, 0.0, dz] } else { [0.0, off, dz] };
+                let local_offset = if x_axis {
+                    [off, 0.0, dz]
+                } else {
+                    [0.0, off, dz]
+                };
                 knobs.push(KnobSpec {
                     rod: rod_idx,
                     local_offset,
-                    size: k_size,
+                    size: ks,
                 });
             }
 
             if self.rules.material != MaterialPreset::SiliconMemsUm {
-                let guide_z = if is_x {
+                let guide_z = if x_axis {
                     rod.origin[2] - 0.28
                 } else {
                     rod.origin[2] + 0.28
                 };
-                let guide = if is_x {
+                let guide = if x_axis {
                     GuideSpec {
                         center: [rod.origin[0] + 0.5 * length + 0.5, rod.origin[1], guide_z],
                         size: [length + 1.0, 0.52, 0.14],
@@ -591,7 +1138,7 @@ impl MirrorGridBuilder {
             let frac = ((coord - orig) / r.length.max(1.0e-4)).clamp(0.0, 0.999);
             ((frac * (r.segments as f32)) as usize).min(r.segments - 1)
         };
-        for il in &mut self.interlocks {
+        for il in &mut interlocks {
             il.seg_a = seg_for(&self.rods[il.rod_a], il.world_anchor);
             il.seg_b = seg_for(&self.rods[il.rod_b], il.world_anchor);
         }
@@ -620,7 +1167,7 @@ impl MirrorGridBuilder {
             rods: self.rods,
             knobs,
             drives: split_drives,
-            interlocks: self.interlocks,
+            interlocks,
             guides,
             steric_wall_law: steric_sim::StericWallLaw::Linear,
             io_metadata: Vec::new(),

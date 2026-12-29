@@ -16,6 +16,7 @@ use lumina_ui::widgets::{
 use steric_sim::{Axis, MaterialPreset, PokeReadout, RodRole, format_force_si};
 
 use crate::authoring::{LockPolarity, ViewportTool};
+use crate::camera::CircuitBlockRegion;
 use crate::icons;
 use crate::renderer::ColorMode;
 
@@ -523,6 +524,62 @@ pub fn build_isolation_banner(summary: &str, on_clear: Rc<dyn Fn()>) -> View {
         .with_style(|s| s.position(Position::Absolute).bottom(50.0).left(12.0))
         .child(card)
         .key("steric-isolation-banner")
+}
+
+/// Builds the bottom-right floating **Architectural Block Jump Strip** shown on large circuits
+/// (`>= 1,000` rods) so users can navigate directly to functional subsystems in one click.
+#[must_use]
+pub fn build_block_jump_strip(
+    blocks: &[CircuitBlockRegion],
+    on_jump: Rc<dyn Fn(usize)>,
+) -> Option<View> {
+    if blocks.is_empty() {
+        return None;
+    }
+    let tc = ThemeContext::current_theme().colors().clone();
+    let row = with_control_size(ControlSize::Small, || {
+        let mut items: Vec<View> = Vec::with_capacity(blocks.len() + 1);
+        items.push(
+            label("Blocks")
+                .caption()
+                .secondary()
+                .build()
+                .with_style(|s| s.padding_inline(Space::Px(4.0)).flex_shrink(0.0)),
+        );
+        for (idx, blk) in blocks.iter().enumerate() {
+            let cb = Rc::clone(&on_jump);
+            items.push(
+                lumina_ui::overlay::Tooltip::new(blk.tooltip.clone())
+                    .trigger(
+                        button(blk.label.clone())
+                            .variant(ButtonVariant::Ghost)
+                            .build()
+                            .on_click(move || cb(idx))
+                            .key(format!("steric-block-jump-{idx}"))
+                            .with_style(|s| s.flex_shrink(0.0)),
+                    )
+                    .build(),
+            );
+        }
+        hstack(items)
+            .align(AlignItems::Center)
+            .gap(Space::Px(2.0))
+            .build()
+            .with_style(move |s| {
+                s.padding_inline(Space::Xs)
+                    .padding_block(Space::Px(3.0))
+                    .background(tc.surface_elevated.with_alpha(0.90))
+                    .border(1.0, tc.border)
+                    .corner_radius(Radius::Md)
+            })
+    });
+
+    Some(
+        View::new()
+            .with_style(|s| s.position(Position::Absolute).bottom(12.0).right(12.0))
+            .child(row)
+            .key("steric-block-jump-strip"),
+    )
 }
 
 /// Builds the cursor-anchored **3D Right-Click Rod Context Menu**.

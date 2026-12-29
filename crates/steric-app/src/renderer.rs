@@ -24,6 +24,9 @@ use crate::mesh::{
 
 const SHADER_WGSL: &str = include_str!("shaders.wgsl");
 
+/// Hardware MSAA sample count for the 3D CAD viewport and offscreen snapshot captures.
+const CAD_SAMPLE_COUNT: u32 = 4;
+
 /// Instance `kind_bits` (bits 4..7 of `BoxInstance::meta`) for the rotating hollow flywheel rim.
 const KIND_FLYWHEEL_RIM: u32 = 7;
 /// Instance `kind_bits` for rotating flywheel spokes, central hub boss, and camshaft axle.
@@ -234,12 +237,18 @@ pub struct StericRenderer {
     height: u32,
     _color_tex: wgpu::Texture,
     color_view: Arc<wgpu::TextureView>,
+    _msaa_color_tex: wgpu::Texture,
+    msaa_color_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
     #[cfg(not(target_arch = "wasm32"))]
     pick_tex: wgpu::Texture,
     #[cfg(not(target_arch = "wasm32"))]
     pick_view: wgpu::TextureView,
+    #[cfg(not(target_arch = "wasm32"))]
+    _pick_depth_tex: wgpu::Texture,
+    #[cfg(not(target_arch = "wasm32"))]
+    pick_depth_view: wgpu::TextureView,
     #[cfg(not(target_arch = "wasm32"))]
     pick_readback: wgpu::Buffer,
 
@@ -343,9 +352,13 @@ impl StericRenderer {
         let height = height.max(1);
 
         let (color_tex, color_view) = alloc_color_target(&device, width, height, color_format);
-        let (depth_tex, depth_view) = alloc_depth_target(&device, width, height);
+        let (msaa_color_tex, msaa_color_view) =
+            alloc_msaa_color_target(&device, width, height, color_format, CAD_SAMPLE_COUNT);
+        let (depth_tex, depth_view) = alloc_depth_target(&device, width, height, CAD_SAMPLE_COUNT);
         #[cfg(not(target_arch = "wasm32"))]
         let (pick_tex, pick_view) = alloc_pick_target(&device, width, height);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (pick_depth_tex, pick_depth_view) = alloc_depth_target(&device, width, height, 1);
 
         #[cfg(not(target_arch = "wasm32"))]
         let pick_readback = device.create_buffer(&wgpu::BufferDescriptor {
@@ -496,7 +509,11 @@ impl StericRenderer {
                 ..Default::default()
             },
             depth_stencil: make_depth(true),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: CAD_SAMPLE_COUNT,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -525,7 +542,11 @@ impl StericRenderer {
                 ..Default::default()
             },
             depth_stencil: make_depth(false),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: CAD_SAMPLE_COUNT,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -554,7 +575,11 @@ impl StericRenderer {
                 ..Default::default()
             },
             depth_stencil: make_depth(false),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: CAD_SAMPLE_COUNT,
+                mask: !0,
+                alpha_to_coverage_enabled: false,
+            },
             multiview_mask: None,
             cache: None,
         });
@@ -741,12 +766,18 @@ impl StericRenderer {
             height,
             _color_tex: color_tex,
             color_view,
+            _msaa_color_tex: msaa_color_tex,
+            msaa_color_view,
             _depth_tex: depth_tex,
             depth_view,
             #[cfg(not(target_arch = "wasm32"))]
             pick_tex,
             #[cfg(not(target_arch = "wasm32"))]
             pick_view,
+            #[cfg(not(target_arch = "wasm32"))]
+            _pick_depth_tex: pick_depth_tex,
+            #[cfg(not(target_arch = "wasm32"))]
+            pick_depth_view,
             #[cfg(not(target_arch = "wasm32"))]
             pick_readback,
             cad_pipeline,
@@ -861,17 +892,25 @@ impl StericRenderer {
             return Arc::clone(&self.color_view);
         }
         let (ct, cv) = alloc_color_target(&self.device, w, h, self.color_format);
-        let (dt, dv) = alloc_depth_target(&self.device, w, h);
+        let (mt, mv) =
+            alloc_msaa_color_target(&self.device, w, h, self.color_format, CAD_SAMPLE_COUNT);
+        let (dt, dv) = alloc_depth_target(&self.device, w, h, CAD_SAMPLE_COUNT);
         #[cfg(not(target_arch = "wasm32"))]
         let (pt, pv) = alloc_pick_target(&self.device, w, h);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (pdt, pdv) = alloc_depth_target(&self.device, w, h, 1);
         self._color_tex = ct;
         self.color_view = Arc::clone(&cv);
+        self._msaa_color_tex = mt;
+        self.msaa_color_view = mv;
         self._depth_tex = dt;
         self.depth_view = dv;
         #[cfg(not(target_arch = "wasm32"))]
         {
             self.pick_tex = pt;
             self.pick_view = pv;
+            self._pick_depth_tex = pdt;
+            self.pick_depth_view = pdv;
         }
         self.width = w;
         self.height = h;
@@ -1000,6 +1039,8 @@ impl StericRenderer {
         self.bounds_max = bmax;
         if reset_camera {
             self.camera = OrbitCamera::frame_circuit(spec);
+        } else {
+            self.camera.set_scene_bounds(bmin, bmax);
         }
 
         self.gpu_omega_history.clear();
@@ -1411,27 +1452,14 @@ impl StericRenderer {
             texture_binding_view_dimension: None,
         });
         let tex_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
-        let depth = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("steric_capture_depth"),
-            size: wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Depth32Float,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-            view_formats: &[],
-            texture_binding_view_dimension: None,
-        });
-        let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let (_msaa_tex, msaa_view) =
+            alloc_msaa_color_target(&self.device, w, h, self.color_format, CAD_SAMPLE_COUNT);
+        let (_depth, depth_view) = alloc_depth_target(&self.device, w, h, CAD_SAMPLE_COUNT);
 
         if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators() {
-            self.upload_gpu_mode_uniforms(world, settings);
+            self.upload_gpu_mode_uniforms(world, settings, true);
         } else {
-            self.upload_dynamic_state(world, scrub_frame, settings);
+            self.upload_dynamic_state(world, scrub_frame, settings, true);
         }
 
         let mut encoder = self
@@ -1446,11 +1474,11 @@ impl StericRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("steric_capture_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &tex_view,
-                    resolve_target: None,
+                    view: &msaa_view,
+                    resolve_target: Some(&tex_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(bg),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
                 })],
@@ -1458,7 +1486,7 @@ impl StericRenderer {
                     view: &depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -2638,6 +2666,7 @@ impl StericRenderer {
         world: &SimWorld,
         scrub_frame: Option<&TraceFrame>,
         settings: ViewSettings,
+        enable_aa: bool,
     ) {
         let rod_count = world.spec().rods.len();
         if rod_count > self.rod_state_cap {
@@ -2820,8 +2849,12 @@ impl StericRenderer {
                 } else {
                     0.0
                 },
-                0.0,
-                0.0,
+                if enable_aa {
+                    2.0 * (0.5 * self.camera.fov_y).tan() / (self.height.max(1) as f32)
+                } else {
+                    0.0
+                },
+                2.4,
             ],
             selection_accent: [
                 settings.selection_accent[0],
@@ -2834,7 +2867,7 @@ impl StericRenderer {
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
     }
 
-    fn upload_gpu_mode_uniforms(&self, world: &SimWorld, settings: ViewSettings) {
+    fn upload_gpu_mode_uniforms(&self, world: &SimWorld, settings: ViewSettings, enable_aa: bool) {
         let Some(gpu) = self.gpu_sim.as_ref() else {
             return;
         };
@@ -2897,8 +2930,12 @@ impl StericRenderer {
                 } else {
                     0.0
                 },
-                0.0,
-                0.0,
+                if enable_aa {
+                    2.0 * (0.5 * self.camera.fov_y).tan() / (self.height.max(1) as f32)
+                } else {
+                    0.0
+                },
+                2.4,
             ],
             selection_accent: [
                 settings.selection_accent[0],
@@ -2948,7 +2985,7 @@ impl StericRenderer {
             if gpu_substeps > 0 {
                 self.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
-            self.upload_gpu_mode_uniforms(world, settings);
+            self.upload_gpu_mode_uniforms(world, settings, true);
             self.contact_count = 0;
             if self.has_author_preview() {
                 self.upload_coupled_mechanisms(world, None, &[]);
@@ -2960,7 +2997,7 @@ impl StericRenderer {
                 self.hexapod_octa_count = 0;
             }
         } else {
-            self.upload_dynamic_state(world, scrub_frame, settings);
+            self.upload_dynamic_state(world, scrub_frame, settings, true);
         }
 
         let bg = settings
@@ -2971,11 +3008,11 @@ impl StericRenderer {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("steric_cad_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.color_view,
-                    resolve_target: None,
+                    view: &self.msaa_color_view,
+                    resolve_target: Some(&self.color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(bg),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
                 })],
@@ -2983,7 +3020,7 @@ impl StericRenderer {
                     view: &self.depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
-                        store: wgpu::StoreOp::Store,
+                        store: wgpu::StoreOp::Discard,
                     }),
                     stencil_ops: None,
                 }),
@@ -3168,9 +3205,9 @@ impl StericRenderer {
         let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
 
         if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators() {
-            self.upload_gpu_mode_uniforms(world, settings);
+            self.upload_gpu_mode_uniforms(world, settings, false);
         } else {
-            self.upload_dynamic_state(world, scrub_frame, settings);
+            self.upload_dynamic_state(world, scrub_frame, settings, false);
         }
 
         let mut encoder = self
@@ -3192,7 +3229,7 @@ impl StericRenderer {
                     depth_slice: None,
                 })],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: &self.depth_view,
+                    view: &self.pick_depth_view,
                     depth_ops: Some(wgpu::Operations {
                         load: wgpu::LoadOp::Clear(1.0),
                         store: wgpu::StoreOp::Discard,
@@ -3608,10 +3645,37 @@ fn alloc_color_target(
     (tex, view)
 }
 
+fn alloc_msaa_color_target(
+    device: &wgpu::Device,
+    width: u32,
+    height: u32,
+    format: wgpu::TextureFormat,
+    sample_count: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("steric_msaa_color_target"),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
 fn alloc_depth_target(
     device: &wgpu::Device,
     width: u32,
     height: u32,
+    sample_count: u32,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("steric_depth_target"),
@@ -3621,7 +3685,7 @@ fn alloc_depth_target(
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
-        sample_count: 1,
+        sample_count,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -4149,7 +4213,8 @@ fn build_flywheel_camshaft_assembly(
     let shaft_x = bounds_min.x - clearance_x - max_reach_x;
     let shaft_z = 0.5 * (bounds_min.z + bounds_max.z);
     let y_mid = 0.5 * (bounds_min.y + bounds_max.y);
-    let cam_span_y = (span_y * 0.76).clamp(2.8, (span_y * 0.90).max(2.8));
+    let max_cam_span = (fw_radius * 26.0).max(24.0);
+    let cam_span_y = (span_y * 0.76).clamp(2.8, max_cam_span);
 
     let cam_width = if lobe_count > 1 {
         let pitch = cam_span_y / ((lobe_count - 1) as f32);

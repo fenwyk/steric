@@ -18,7 +18,8 @@ struct Uniforms {
     flywheel_dyn: vec4<f32>,
     // x = phase isolation filter (-1.0 = off, >= 0.0 = show only clock phase N),
     // y = rod-neighborhood isolation active (1.0 = hide rods without bit 22 FLAG_ISOLATED),
-    // z = unused, w = unused
+    // z = screen-space world-units-per-pixel scale `2*tan(fov_y/2)/height` (0.0 during picking),
+    // w = nominal track pitch in stroke units (for bounded sub-pixel anti-moire rod widening)
     isolation: vec4<f32>,
     // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
     selection_accent: vec4<f32>,
@@ -80,6 +81,7 @@ struct VsOut {
     @location(5) @interpolate(flat) stress: f32,
     @location(6) @interpolate(flat) heat: f32,
     @location(7) @interpolate(flat) mat_color: vec4<f32>,
+    @location(8) @interpolate(flat) aa_info: vec2<f32>,
 }
 
 fn axis_vec(axis_bits: u32) -> vec3<f32> {
@@ -104,8 +106,42 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var stress = inst.extra;
     var heat = 0.0;
 
-    let p0 = inst.base_center + v.pos * inst.size;
-    let inv_size = 1.0 / max(inst.size, vec3<f32>(0.001));
+    // Screen-space sub-pixel anti-moire rod width compensation: prevents periodic thin rods from
+    // dropping below Nyquist into comb-aliasing stripes while keeping Z-layers strictly separated.
+    var inst_size = inst.size;
+    var aa_info = vec2<f32>(0.0, 1.0);
+    let aa_px_scale = u.isolation.z;
+    if kind_bits == 0u && !is_plate_preview && aa_px_scale > 0.0 {
+        let track_pitch = max(u.isolation.w, 1.0);
+        let clip_c = u.view_proj * vec4<f32>(inst.base_center, 1.0);
+        let world_per_px = max(clip_c.w, 0.1) * aa_px_scale;
+        let target_w = min(world_per_px * 1.45, track_pitch * 0.86);
+        let target_z = min(world_per_px * 1.10, 0.42);
+        var orig_lat = inst_size.y;
+        var eff_lat = inst_size.y;
+        if axis_bits == 0u {
+            orig_lat = inst_size.y;
+            eff_lat = max(orig_lat, target_w);
+            inst_size.y = eff_lat;
+            inst_size.z = max(inst_size.z, target_z);
+        } else if axis_bits == 1u {
+            orig_lat = inst_size.x;
+            eff_lat = max(orig_lat, target_w);
+            inst_size.x = eff_lat;
+            inst_size.z = max(inst_size.z, target_z);
+        } else if axis_bits == 2u {
+            orig_lat = min(inst_size.x, inst_size.y);
+            eff_lat = max(orig_lat, target_w);
+            inst_size.x = max(inst_size.x, target_w);
+            inst_size.y = max(inst_size.y, target_w);
+        }
+        let minif = clamp((world_per_px / max(orig_lat, 0.05) - 0.45) / 1.8, 0.0, 1.0);
+        let cov = clamp(orig_lat / max(eff_lat, orig_lat), 0.22, 1.0);
+        aa_info = vec2<f32>(minif, cov);
+    }
+
+    let p0 = inst.base_center + v.pos * inst_size;
+    let inv_size = 1.0 / max(inst_size, vec3<f32>(0.001));
     let n0 = normalize(v.normal * inv_size);
 
     var world_pos = p0;
@@ -234,6 +270,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     out.stress = stress;
     out.heat = heat;
     out.mat_color = mat_color;
+    out.aa_info = aa_info;
     return out;
 }
 
@@ -410,12 +447,22 @@ fn check_clip(wp: vec3<f32>) -> bool {
 
 @fragment
 fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
+    // Evaluate screen-space normal derivatives in uniform control flow before any discard.
+    let n_geom = normalize(frag.world_normal);
+    let dn_x = dpdx(n_geom);
+    let dn_y = dpdy(n_geom);
+    let normal_var = dot(dn_x, dn_x) + dot(dn_y, dn_y);
+
     let kind_bits = (frag.flags >> 4u) & 15u;
     if u.flywheel_dyn.w <= 0.5 && kind_bits < 7u && check_clip(frag.world_pos) {
         discard;
     }
 
-    let n = normalize(frag.world_normal);
+    // Smoothly filter sub-pixel box face normals toward the macro chip plane and attenuate
+    // high-frequency specular/rim highlights via normal-derivative variance (anti-moire AA).
+    let minif = frag.aa_info.x;
+    let cov = frag.aa_info.y;
+    let n = normalize(mix(n_geom, vec3<f32>(0.0, 0.0, 1.0), minif * 0.65));
     let v = normalize(u.camera_pos.xyz - frag.world_pos);
     let l_key = normalize(u.light_dir.xyz);
     let l_fill = normalize(vec3<f32>(-0.7, 0.5, 0.45));
@@ -437,12 +484,15 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let is_machined_metal = (kind_bits >= 7u && kind_bits <= 10u) || kind_bits >= 12u;
     let spec_pow = select(48.0, 64.0, is_machined_metal);
     let spec_mult = select(1.0, 1.35, is_machined_metal);
-    let spec_key = pow(max(dot(n, h_key), 0.0), spec_pow) * spec_mult;
-    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim) * 0.5 + 0.5, 0.0);
+    let spec_aa = 1.0 / (1.0 + normal_var * 24.0 + minif * 5.0);
+    let rim_aa = 1.0 - 0.85 * minif;
+    let spec_key = pow(max(dot(n, h_key), 0.0), spec_pow) * spec_mult * spec_aa;
+    let rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * max(dot(n, l_rim) * 0.5 + 0.5, 0.0) * rim_aa;
 
-    var col = albedo * (ambient + vec3<f32>(0.78, 0.76, 0.73) * diff_key + vec3<f32>(0.24, 0.28, 0.36) * diff_fill)
+    let energy_scale = mix(1.0, pow(cov, 0.25), minif);
+    var col = (albedo * (ambient + vec3<f32>(0.78, 0.76, 0.73) * diff_key + vec3<f32>(0.24, 0.28, 0.36) * diff_fill)
         + vec3<f32>(0.42, 0.45, 0.50) * spec_key
-        + vec3<f32>(0.22, 0.28, 0.36) * rim;
+        + vec3<f32>(0.22, 0.28, 0.36) * rim) * energy_scale;
 
     if has_custom_mat {
         col += albedo * clamp(frag.mat_color.w, 0.0, 1.0) * 0.55;
