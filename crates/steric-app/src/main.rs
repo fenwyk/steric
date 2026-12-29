@@ -7638,12 +7638,43 @@ fn build_3d_viewport(
                         let mut hud_dirty = false;
 
                         if st.pointer_down && e.buttons_down != 0 {
+                            let prev_pos = st.last_pos;
                             st.drag_distance += dx.hypot(dy);
                             st.last_pos = [e.local_x, e.local_y];
                             let pan = st.pan_mode || e.modifiers.shift;
                             if pan {
                                 if let Some(r) = st.renderer.as_mut() {
-                                    r.camera.pan(dx, dy, e.view_height.max(1.0));
+                                    let panned_on_plane = r.camera.pitch.abs() > 0.14
+                                        && e.view_width > 0.0
+                                        && e.view_height > 0.0
+                                        && {
+                                            let plane_z = r.camera.surface_z();
+                                            let aspect = r.viewport_aspect();
+                                            let (ro0, rd0) = viewport_ray(
+                                                &r.camera,
+                                                aspect,
+                                                prev_pos[0] / e.view_width,
+                                                prev_pos[1] / e.view_height,
+                                            );
+                                            let (ro1, rd1) = viewport_ray(
+                                                &r.camera,
+                                                aspect,
+                                                e.local_x / e.view_width,
+                                                e.local_y / e.view_height,
+                                            );
+                                            match (
+                                                intersect_z_plane(ro0, rd0, plane_z),
+                                                intersect_z_plane(ro1, rd1, plane_z),
+                                            ) {
+                                                (Some(h0), Some(h1)) => {
+                                                    r.camera.pan_on_plane(h0, h1)
+                                                }
+                                                _ => false,
+                                            }
+                                        };
+                                    if !panned_on_plane {
+                                        r.camera.pan(dx, dy, e.view_height.max(1.0));
+                                    }
                                 }
                             } else {
                                 match st.active_tool {
@@ -7967,12 +7998,13 @@ fn build_3d_viewport(
                                     if let Some(r) = st_ref.renderer.as_mut() {
                                         let (ro, rd) =
                                             viewport_ray(&r.camera, r.viewport_aspect(), u, v);
-                                        if let Some(hit) =
-                                            intersect_z_plane(ro, rd, r.camera.target.z)
-                                        {
+                                        let plane_z = r.camera.surface_z();
+                                        if let Some(hit) = intersect_z_plane(ro, rd, plane_z) {
                                             r.camera.target = hit;
-                                            let next_d = (r.camera.distance * 0.45)
-                                                .clamp(12.0, r.camera.max_distance());
+                                            let next_d = (r.camera.distance * 0.45).clamp(
+                                                crate::camera::OrbitCamera::MIN_DISTANCE,
+                                                r.camera.max_distance(),
+                                            );
                                             r.camera.distance = next_d;
                                         } else if let Some(rod_idx) = picked {
                                             r.camera.frame_rod(st_ref.world.spec(), rod_idx);
@@ -7994,7 +8026,8 @@ fn build_3d_viewport(
                         if let Some(r) = st.renderer.as_mut() {
                             if let Some([u, v]) = hover_uv {
                                 let (ro, rd) = viewport_ray(&r.camera, r.viewport_aspect(), u, v);
-                                if let Some(hit) = intersect_z_plane(ro, rd, r.camera.target.z) {
+                                let plane_z = r.camera.surface_z();
+                                if let Some(hit) = intersect_z_plane(ro, rd, plane_z) {
                                     r.camera.zoom_toward(hit, factor);
                                 } else {
                                     r.camera.zoom(factor);
@@ -8002,6 +8035,11 @@ fn build_3d_viewport(
                             } else {
                                 r.camera.zoom(factor);
                             }
+                        }
+                        let playing = st.playing;
+                        drop(st);
+                        if !playing {
+                            ui.bump_hud();
                         }
                         EventResult::Consume
                     }
@@ -8012,7 +8050,8 @@ fn build_3d_viewport(
                         if let Some(r) = st.renderer.as_mut() {
                             if let Some([u, v]) = hover_uv {
                                 let (ro, rd) = viewport_ray(&r.camera, r.viewport_aspect(), u, v);
-                                if let Some(hit) = intersect_z_plane(ro, rd, r.camera.target.z) {
+                                let plane_z = r.camera.surface_z();
+                                if let Some(hit) = intersect_z_plane(ro, rd, plane_z) {
                                     r.camera.zoom_toward(hit, factor);
                                 } else {
                                     r.camera.zoom(factor);
@@ -8020,6 +8059,11 @@ fn build_3d_viewport(
                             } else {
                                 r.camera.zoom(factor);
                             }
+                        }
+                        let playing = st.playing;
+                        drop(st);
+                        if !playing {
+                            ui.bump_hud();
                         }
                         EventResult::Consume
                     }
@@ -8352,7 +8396,7 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
     let theme = ThemeContext::current_theme();
     let tc = theme.colors();
 
-    let (freq_str, temp_str, diss_short, contacts_len, fps_smooth, gpu_rod_count) = {
+    let (freq_str, temp_str, diss_short, contacts_len, fps_smooth, gpu_rod_count, view_span_str) = {
         let st = state.borrow();
         let scale = st.world.scale();
         let clk = st.world.clock();
@@ -8400,6 +8444,9 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             .as_ref()
             .filter(|r| r.has_gpu_sim())
             .map(|_| st.world.spec().rods.len());
+        let view_span = st.renderer.as_ref().map(|r| {
+            format_view_span_si(scale.length_to_si(f64::from(r.camera.visible_vertical_span())))
+        });
         (
             format_freq_si(freq_hz),
             temp_str,
@@ -8407,6 +8454,7 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
             contacts,
             st.fps_smooth,
             gpu_rods,
+            view_span,
         )
     };
 
@@ -8483,17 +8531,63 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         items
     };
 
-    hstack(chip_items)
+    let main_pill = hstack(chip_items)
         .align(AlignItems::Center)
         .gap(Space::Sm)
         .build()
-        .with_style(|s| {
+        .with_style(move |s| {
             s.padding_inline(Space::Md)
                 .padding_block(Space::Xs)
                 .background(backing.with_alpha(0.90))
                 .border(1.0, tc.border)
                 .corner_radius(Radius::Md)
-        })
+        });
+
+    let Some(span_str) = view_span_str else {
+        return main_pill;
+    };
+
+    let scale_pill = hstack([
+        label("View").caption().secondary().build(),
+        label(span_str).caption().monospace().tabular_nums().build(),
+    ])
+    .align(AlignItems::Center)
+    .gap(Space::Xs)
+    .build()
+    .with_style(move |s| {
+        s.padding_inline(Space::Sm)
+            .padding_block(Space::Px(3.0))
+            .background(backing.with_alpha(0.86))
+            .border(1.0, tc.border)
+            .corner_radius(Radius::Md)
+    });
+
+    vstack([main_pill, scale_pill])
+        .align(AlignItems::Start)
+        .gap(Space::Px(6.0))
+        .build()
+}
+
+fn format_view_span_si(meters: f64) -> String {
+    let m = meters.abs();
+    let (val, unit) = if m >= 1.0 {
+        (m, "m")
+    } else if m >= 1.0e-3 {
+        (m * 1.0e3, "mm")
+    } else if m >= 1.0e-6 {
+        (m * 1.0e6, "µm")
+    } else if m >= 1.0e-9 {
+        (m * 1.0e9, "nm")
+    } else {
+        (m * 1.0e12, "pm")
+    };
+    if val >= 100.0 {
+        format!("{val:.0} {unit}")
+    } else if val >= 10.0 {
+        format!("{val:.1} {unit}")
+    } else {
+        format!("{val:.2} {unit}")
+    }
 }
 
 fn build_right_inspector_pane(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> View {

@@ -77,6 +77,8 @@ pub struct OrbitCamera {
     pub fov_y: f32,
     /// Bounding radius of the loaded circuit (governs dynamic far plane & max zoom-out distance).
     pub scene_radius: f32,
+    /// Circuit Z-extent `[min_z, max_z]` anchoring ground-plane pan and cursor zoom to the circuit slab.
+    pub scene_z_bounds: [f32; 2],
 }
 
 impl Default for OrbitCamera {
@@ -88,20 +90,41 @@ impl Default for OrbitCamera {
             distance: 18.0,
             fov_y: 40.0_f32.to_radians(),
             scene_radius: 40.0,
+            scene_z_bounds: [-0.5, 2.5],
         }
     }
 }
 
 impl OrbitCamera {
+    /// Closest allowed orbit distance in stroke-grid units (frames a single rod/knob up close).
+    pub const MIN_DISTANCE: f32 = 0.45;
+
     /// Maximum allowed orbit distance scaled dynamically to the loaded circuit's bounding radius.
     #[must_use]
     pub fn max_distance(&self) -> f32 {
         (self.scene_radius * 4.5).max(3200.0)
     }
 
-    /// Updates [`Self::scene_radius`] from a circuit's `(min, max)` bounds without moving the camera.
+    /// Z-coordinate clamped to the loaded circuit slab so ground-plane pan and cursor zoom never
+    /// drift into empty space above or below flat circuits.
+    #[must_use]
+    pub fn surface_z(&self) -> f32 {
+        self.target
+            .z
+            .clamp(self.scene_z_bounds[0], self.scene_z_bounds[1])
+    }
+
+    /// Updates [`Self::scene_radius`] and [`Self::scene_z_bounds`] from a circuit's `(min, max)`
+    /// bounds without moving the camera.
     pub fn set_scene_bounds(&mut self, min_b: Vec3, max_b: Vec3) {
         self.scene_radius = (0.5 * (max_b - min_b)).length().max(2.0);
+        self.scene_z_bounds = [min_b.z, max_b.z.max(min_b.z + 0.5)];
+    }
+
+    /// Visible vertical span at `target` in stroke-grid units.
+    #[must_use]
+    pub fn visible_vertical_span(&self) -> f32 {
+        2.0 * self.distance * (0.5 * self.fov_y).tan()
     }
 
     /// Frames a [`CircuitSpec`]'s bounding box cleanly with an isometric-like CAD angle.
@@ -120,6 +143,7 @@ impl OrbitCamera {
             distance,
             fov_y,
             scene_radius: radius,
+            scene_z_bounds: [min_b.z, max_b.z.max(min_b.z + 0.5)],
         }
     }
 
@@ -139,7 +163,7 @@ impl OrbitCamera {
         let eye = self.eye();
         let view = Mat4::look_at_rh(eye, self.target, Vec3::Z);
         let far = (self.distance * 4.5 + self.scene_radius * 2.5).max(500.0);
-        let near = (self.distance * 0.0025).clamp(0.05, (far * 0.001).max(0.5));
+        let near = (self.distance * 0.008).clamp(0.01, (far * 0.001).max(0.5));
         let proj = Mat4::perspective_rh(self.fov_y, aspect.max(0.05), near, far);
         proj * view
     }
@@ -150,7 +174,8 @@ impl OrbitCamera {
         self.pitch = (self.pitch + dy * 0.0075).clamp(-1.48, 1.48);
     }
 
-    /// Pans `target` in the camera's local right/up plane.
+    /// Pans `target` in the camera's local right/up plane while keeping `target.z` bounded to the
+    /// circuit's Z slab so vertical pans never fling the orbit pivot into empty space.
     pub fn pan(&mut self, dx: f32, dy: f32, viewport_height: f32) {
         let eye = self.eye();
         let forward = (self.target - eye).normalize_or_zero();
@@ -159,25 +184,58 @@ impl OrbitCamera {
         let world_per_px =
             2.0 * self.distance * (0.5 * self.fov_y).tan() / viewport_height.max(1.0);
         self.target += (-right * dx + up * dy) * world_per_px;
+        let z_pad = 4.0;
+        self.target.z = self.target.z.clamp(
+            self.scene_z_bounds[0] - z_pad,
+            self.scene_z_bounds[1] + z_pad,
+        );
     }
 
-    /// Multiplicative zoom clamped to dynamic circuit-aware bounds.
+    /// Direct 1:1 ground-plane grab pan: drags the horizontal circuit plane `z = surface_z()`
+    /// directly under the pointer (`prev_hit -> cur_hit`) so `target.z` stays anchored to the
+    /// circuit across tilted Iso/Top views.
+    pub fn pan_on_plane(&mut self, prev_hit: Vec3, cur_hit: Vec3) -> bool {
+        let delta = prev_hit - cur_hit;
+        let max_step = self.distance.max(self.scene_radius) * 2.0;
+        if !delta.is_finite() || delta.length_squared() > max_step * max_step {
+            return false;
+        }
+        self.target.x += delta.x;
+        self.target.y += delta.y;
+        self.target.z = self.surface_z();
+        true
+    }
+
+    /// Multiplicative zoom clamped to dynamic circuit-aware bounds. When already at
+    /// [`Self::MIN_DISTANCE`] and still zooming in (`factor < 1.0`), smoothly dollies `target`
+    /// forward along the view direction (keeping `target.z` inside the circuit slab) so low-angle
+    /// elevation views never feel stuck against an invisible wall.
     pub fn zoom(&mut self, factor: f32) {
-        self.distance = (self.distance * factor).clamp(1.8, self.max_distance());
+        let next = self.distance * factor;
+        if factor < 1.0 && self.distance <= Self::MIN_DISTANCE * 1.05 {
+            let forward = (self.target - self.eye()).normalize_or_zero();
+            let step = (1.0 - factor).clamp(0.01, 0.3) * 6.0;
+            self.target += forward * step;
+            self.target.z = self.surface_z();
+            self.distance = Self::MIN_DISTANCE;
+        } else {
+            self.distance = next.clamp(Self::MIN_DISTANCE, self.max_distance());
+        }
     }
 
-    /// Cursor-anchored multiplicative zoom: keeps `world_anchor` (on the circuit mid-plane)
-    /// visually stationary under the pointer while zooming in or out.
+    /// Cursor-anchored multiplicative zoom: keeps `world_anchor` (on the circuit surface plane)
+    /// visually stationary under the pointer while zooming all the way down to individual rods.
     pub fn zoom_toward(&mut self, world_anchor: Vec3, factor: f32) {
         let old_d = self.distance.max(1.0e-3);
         let max_d = self.max_distance();
-        let new_d = (old_d * factor).clamp(1.8, max_d);
+        let new_d = (old_d * factor).clamp(Self::MIN_DISTANCE, max_d);
         let ratio = new_d / old_d;
         let offset = world_anchor - self.target;
         let max_anchor_dist = self.scene_radius.max(old_d) * 3.0;
         if offset.length_squared() <= max_anchor_dist * max_anchor_dist {
             self.target = world_anchor + (self.target - world_anchor) * ratio;
         }
+        self.target.z = self.surface_z();
         self.distance = new_d;
     }
 
@@ -216,6 +274,7 @@ impl OrbitCamera {
         self.target = framed.target;
         self.distance = framed.distance;
         self.scene_radius = framed.scene_radius;
+        self.scene_z_bounds = framed.scene_z_bounds;
         match preset {
             CameraPreset::Iso => {
                 self.yaw = -0.68;
@@ -262,7 +321,9 @@ impl OrbitCamera {
         self.target = Vec3::from_array(bookmark.target);
         self.yaw = bookmark.yaw;
         self.pitch = bookmark.pitch.clamp(-1.48, 1.48);
-        self.distance = bookmark.distance.clamp(1.8, self.max_distance());
+        self.distance = bookmark
+            .distance
+            .clamp(Self::MIN_DISTANCE, self.max_distance());
     }
 }
 
@@ -525,6 +586,17 @@ mod tests {
         cam.zoom(20.0);
         assert!(cam.distance > 3200.0);
         assert!(cam.distance <= cam.max_distance());
+
+        // Zooming in reaches individual-rod close-up (`MIN_DISTANCE = 0.45`) and keeps target Z
+        // anchored inside the circuit slab even after steep tilted pans.
+        cam.target.z = 350.0;
+        cam.zoom_toward(Vec3::new(100.0, 50.0, 1.0), 0.00001);
+        assert!((cam.distance - OrbitCamera::MIN_DISTANCE).abs() < 1e-4);
+        assert!(
+            cam.target.z >= cam.scene_z_bounds[0] && cam.target.z <= cam.scene_z_bounds[1],
+            "target.z drifted outside circuit slab: {}",
+            cam.target.z
+        );
     }
 
     #[test]
