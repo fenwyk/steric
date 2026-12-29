@@ -1,4 +1,4 @@
-name: Deploy WebGPU Workbench (GitHub Pages)
+name: Deploy Docsite & WebGPU Workbench (GitHub Pages)
 
 on:
   push:
@@ -8,6 +8,8 @@ on:
       - "Cargo.lock"
       - "crates/**"
       - "data/**"
+      - "docs/**"
+      - "site/**"
       - "web/**"
       - ".github/workflows/pages.yml"
   workflow_dispatch:
@@ -26,7 +28,7 @@ env:
 
 jobs:
   build:
-    name: Build WebGPU Showcase (Trunk)
+    name: Build Docsite + WebGPU Workbench
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -43,18 +45,18 @@ jobs:
       - name: Build wasm-release WebGPU bundle
         working-directory: web
         run: trunk build --release --public-url ./
-      - name: Add .nojekyll marker
-        run: touch web/dist/.nojekyll
+      - name: Assemble Lattice landing page, docs, and /app/ WebGPU bundle
+        run: python3 site/build.py --web-dist web/dist --out site/dist
       - name: Report bundle sizes
         run: |
-          ls -lh web/dist
-          gzip -c web/dist/*.wasm | wc -c | awk '{printf "Gzipped WASM: %.2f MB\n", $1 / 1048576}'
+          ls -lh site/dist site/dist/docs site/dist/app
+          gzip -c site/dist/app/*.wasm | wc -c | awk '{printf "Gzipped WASM: %.2f MB\n", $1 / 1048576}'
       - uses: actions/configure-pages@v5
         with:
           enablement: true
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: web/dist
+          path: site/dist
 
   deploy:
     name: Deploy to GitHub Pages

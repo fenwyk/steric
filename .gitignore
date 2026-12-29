@@ -1,5 +1,6 @@
 /target
 /web/dist
+/site/dist
 **/*.rs.bk
 *.DS_Store
 .env

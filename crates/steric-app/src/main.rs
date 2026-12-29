@@ -638,6 +638,11 @@ fn parse_web_tour_key(key: &str) -> Option<(WorkbenchCircuit, MaterialPreset, Op
             MaterialPreset::DiamondNm,
             Some(5), // Pendulum ASM tab
         )),
+        "janus" | "autonomous" => Some((
+            WorkbenchCircuit::AutonomousJanusComputer,
+            MaterialPreset::DiamondNm,
+            Some(5), // Pendulum / Janus ASM tab
+        )),
         "streaming" | "computer" | "sram" => Some((
             WorkbenchCircuit::StreamingComputerSram,
             MaterialPreset::DiamondNm,
@@ -647,6 +652,11 @@ fn parse_web_tour_key(key: &str) -> Option<(WorkbenchCircuit, MaterialPreset, Op
             WorkbenchCircuit::CuccaroAdder4,
             MaterialPreset::SiliconMemsUm,
             Some(4), // Flywheel Scope tab
+        )),
+        "fab" | "polymer" | "print" => Some((
+            WorkbenchCircuit::SynthesizedFullAdder,
+            MaterialPreset::PolymerMm,
+            Some(6), // Fab & Tapeout tab
         )),
         "gpu100k" | "fabric" | "100k" => Some((
             WorkbenchCircuit::GpuFabric100k,
@@ -10547,6 +10557,14 @@ mod tests {
             ))
         );
         assert_eq!(
+            parse_web_tour_key("janus"),
+            Some((
+                WorkbenchCircuit::AutonomousJanusComputer,
+                MaterialPreset::DiamondNm,
+                Some(5)
+            ))
+        );
+        assert_eq!(
             parse_web_tour_key("streaming"),
             Some((
                 WorkbenchCircuit::StreamingComputerSram,
@@ -10560,6 +10578,14 @@ mod tests {
                 WorkbenchCircuit::CuccaroAdder4,
                 MaterialPreset::SiliconMemsUm,
                 Some(4)
+            ))
+        );
+        assert_eq!(
+            parse_web_tour_key("fab"),
+            Some((
+                WorkbenchCircuit::SynthesizedFullAdder,
+                MaterialPreset::PolymerMm,
+                Some(6)
             ))
         );
         assert_eq!(

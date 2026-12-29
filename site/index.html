@@ -1,0 +1,422 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-base="./">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>steric — Mechanical SPICE, Reversible EDA &amp; 3D CAD</title>
+  <meta name="description" content="Pure-Rust Mechanical SPICE, reversible rod-logic EDA (Verilog, Pendulum, Janus), 1M-rod WGSL GPU compute, PDK-2 Silicon MEMS GDSII tapeout, and 3D-printable Desktop Fab workbench." />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <script>
+    // Preserve 100% backward compatibility for legacy https://fenwyk.github.io/steric/?tour=<key> links.
+    (function () {
+      var params = new URLSearchParams(window.location.search);
+      if (params.has('tour')) {
+        window.location.replace('./app/' + window.location.search + window.location.hash);
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="9.5" width="19" height="5" rx="1.2" stroke="#38C6D4" />
+          <rect x="9.5" y="2.5" width="5" height="19" rx="1.2" stroke="#38C6D4" />
+          <rect x="9.8" y="9.8" width="4.4" height="4.4" rx="0.8" fill="#38C6D4" stroke="none" />
+        </svg>
+        <span>steric</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./docs/physics-and-units.html">Physics</a>
+        <a href="./docs/pdk-and-eda.html">PDKs &amp; EDA</a>
+        <a href="./docs/reversible-computing.html">Reversible CPUs</a>
+        <a href="./docs/calibration.html">Calibration</a>
+        <a href="./docs/phase4-roadmap.html">Roadmap</a>
+      </nav>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="search-open-btn" aria-label="Search documentation">
+          <span>Search</span><kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn">Light</button>
+        <a class="icon-btn" href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="./app/">Launch WebGPU App →</a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <div class="hero-wrap">
+      <section class="hero">
+        <div>
+          <div class="eyebrow">Pure Rust · WebGPU · Mechanical SPICE &amp; EDA</div>
+          <h1>Sub-Landauer reversible computing, simulated in 3D.</h1>
+          <p class="lead">
+            Compile <strong>Verilog RTL</strong>, <strong>Pendulum ASM</strong>, and <strong>Janus</strong>
+            reversible programs into DRC-clean 3D rod-logic computers, simulate up to <code>1,000,000</code> rods
+            on WebGPU with coupled resonant flywheels, audit <code>PDK-2</code> Silicon MEMS GDSII masks, or export
+            watertight flat-bed STLs for a desktop 3D printer.
+          </p>
+          <div class="hero-ctas">
+            <a class="btn btn-primary btn-lg" href="./app/?tour=streaming">Launch WebGPU Workbench →</a>
+            <a class="btn btn-secondary btn-lg" href="./docs/physics-and-units.html">Read Physics &amp; EDA Docs</a>
+          </div>
+          <div class="hero-meta tabular">
+            <span><strong>0.29 kT/op</strong> (42% &lt; kT ln 2)</span>
+            <span><strong>265.8 M</strong> rod-steps/s (1M GPU)</span>
+            <span><strong>3 Scales</strong> nm · µm · mm</span>
+          </div>
+        </div>
+
+        <div class="showcase-frame">
+          <div class="showcase-tabs" role="tablist" aria-label="Live workbench gallery">
+            <button type="button" class="showcase-tab active"
+              data-src="./assets/showcase_streaming_cpu.jpg"
+              data-alt="steric Lattice Dark workbench simulating the 8-Phase Streaming Reversible Computer with coupled Resonant Flywheel and live Timeline Scrubber"
+              data-title="8-Phase Streaming CPU &amp; Resonant Flywheel"
+              data-meta="2,707 rods · 0.405 kT/op · 100.0% elastic recycling · First Law 3.0e-6"
+              data-href="./app/?tour=streaming">Streaming CPU</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/showcase_author_studio.jpg"
+              data-alt="Split Author Studio editing Verilog RTL and Pendulum/Janus beside the live 3D mechanical circuit with bidirectional Cross-Probing"
+              data-title="Split Author Studio &amp; Cross-Probing"
+              data-meta="Verilog RTL | Pendulum / Janus | Testbench · Source ↔ 3D rod isolation"
+              data-href="./app/?tour=pendulum">Author Studio</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/showcase_pdk2_mems.jpg"
+              data-alt="PDK-2 Monolithic SOI Silicon MEMS 4-Bit Cuccaro Adder with 7-layer Multi-Poly GDSII mask audit and Tribology reliability analyzer"
+              data-title="PDK-2 Silicon MEMS Adder (µm)"
+              data-meta="7-layer Multi-Poly GDSII · 0 planar shorts · stiction &amp; Archard wear"
+              data-href="./app/?tour=mems">Silicon MEMS (µm)</button>
+            <button type="button" class="showcase-tab"
+              data-src="./assets/showcase_desktop_fab.jpg"
+              data-alt="Desktop Fab Polymer (mm) Full Adder showing 3D Jam Margin heatmap, exploded assembly preview, and flat-bed split-plate STL export"
+              data-title="Desktop Fab &amp; 3D Jam Margin (mm)"
+              data-meta="Stribeck–Coulomb sweep · 30s printer calibration · embossed STLs"
+              data-href="./app/?tour=fab">Desktop Fab (mm)</button>
+          </div>
+          <div class="showcase-viewport">
+            <img id="showcase-img" src="./assets/showcase_streaming_cpu.jpg" alt="steric Lattice Dark workbench simulating the 8-Phase Streaming Reversible Computer with coupled Resonant Flywheel and live Timeline Scrubber" />
+          </div>
+          <div class="showcase-caption tabular">
+            <div>
+              <strong id="showcase-title">8-Phase Streaming CPU &amp; Resonant Flywheel</strong>
+              <span style="margin:0 6px;opacity:0.45;">·</span>
+              <span id="showcase-meta">2,707 rods · 0.405 kT/op · 100.0% elastic recycling · First Law 3.0e-6</span>
+            </div>
+            <a id="showcase-launch" href="./app/?tour=streaming">Open in WebGPU →</a>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Three Physical Scales · One Conservative Solver</div>
+        <h2>Bridge single-gate atomistics to autonomous stored-program CPUs.</h2>
+        <p>
+          Atomistic molecular dynamics stalls beyond a few nanoseconds on a single gate, while abstract gate simulators
+          ignore thermal bit flips, friction jamming, and Landauer heat. <code>steric</code> occupies the missing middle—with
+          exact First-Law energy accounting across nanometer, micrometer, and millimeter hardware.
+        </p>
+      </div>
+      <div class="ladder-grid tabular">
+        <article class="ladder-card">
+          <span class="tier-pill">Nanoscale · PDK-0 &amp; PDK-1</span>
+          <h3>Diamondoid Rod Logic (nm)</h3>
+          <p>LAMMPS <code>AIREBO</code> &amp; <code>eutactic</code> Δ-NN calibrated sliding/rotary rods, cubic anharmonic steric walls, and 8-phase SCRL clocking.</p>
+          <div class="ladder-stat"><strong>0.29 kT/op</strong> · <strong>0.83%</strong> MD wall RMSE</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill">Microscale · PDK-2</span>
+          <h3>Monolithic Silicon MEMS (µm)</h3>
+          <p>SOI compliant folded-beam flexures, 7-layer Multi-Poly vs. Planar SOI GDSII v6.0 tapeout, 2D overlap DRC, and stiction / Archard wear analysis.</p>
+          <div class="ladder-stat"><strong>7 GDSII layers</strong> · <strong>0.25 µm</strong> min feature</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill">Macroscale · FDM Print</span>
+          <h3>Desktop Polymer Hardware (mm)</h3>
+          <p>Incline-plane calibrated PLA Stribeck–Coulomb friction, live 3D Jam-Margin heatmaps, 30s printer calibration, and watertight embossed STLs.</p>
+          <div class="ladder-stat"><strong>≤ 220×220 mm</strong> bed · <strong>0</strong> non-manifold edges</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill accent">Atomistic Foundation</span>
+          <h3>Closed-Loop with <code>eutactic</code></h3>
+          <p>Author <code>10³–4×10⁶</code>-atom diamondoid mechanisms in <a href="https://fenwyk.github.io/eutactic/" target="_blank" rel="noopener">eutactic</a> and drop the calibrated material JSON straight into <code>steric --material-json</code>.</p>
+          <div class="ladder-stat"><strong>2,215-atom</strong> Δ-NN cell → <code>steric-sim</code></div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill accent">Reversible Compiler</span>
+          <h3>Verilog, Pendulum &amp; Janus EDA</h3>
+          <p>Synthesize RTL, Yosys JSON, Bennett uncompute trees, RevLib <code>.real</code>, or structured Janus loops straight into 2-Tier 3D Mirror layouts.</p>
+          <div class="ladder-stat"><strong>Bit-exact</strong> <code>DIR</code>-flip reversal</div>
+        </article>
+        <article class="ladder-card">
+          <span class="tier-pill accent">Wafer-Scale GPU</span>
+          <h3>Zero-Scatter WGSL Compute</h3>
+          <p>Shared-device <code>wgpu 31</code> CSR Langevin dynamics + coupled <code>Q = 10⁶</code> resonant flywheels render directly into the 3D CAD viewport.</p>
+          <div class="ladder-stat"><strong>71+ fps</strong> @ 100k · <strong>265.8 M/s</strong> @ 1M rods</div>
+        </article>
+      </div>
+    </section>
+
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Four-Phase Workbench Workflows</div>
+          <h2>Sketch, poke, cross-probe, debug backward in time, and fabricate.</h2>
+          <p>
+            Designed for daily-driver mechanical circuit engineering—whether you are hand-sketching a single
+            Fredkin gate, compiling a stored-program Janus CPU, auditing SOI MEMS stiction, or slicing an FDM print.
+          </p>
+        </div>
+
+        <div class="phase-grid">
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/showcase_streaming_cpu.jpg" alt="Tactile 3D viewport with Orbit, Poke, Draw Rod, Lock tools and coupled resonant flywheel" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Tactile 2.5D Authoring</span>
+              <h3>Physics Poke, Hand Crank &amp; Snapped Rod Sketching</h3>
+              <p>
+                Switch between <code>Orbit (1)</code>, <code>Poke (2)</code>, <code>Draw Rod (3)</code>, and
+                <code>Lock (4)</code> directly on the 3D canvas. Pull any rod with a critically damped virtual-hand
+                spring to feel steric interlocks physically block, crank the camshaft manually, stamp reusable
+                <code>.steric-cell</code> gates, and edit every rod inline with 64-step <code>⌘Z / ⇧⌘Z</code> undo.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">SLIDING / BLOCKED force pill</span>
+                <span class="metric-chip">64-step Undo/Redo</span>
+                <span class="metric-chip">.steric-cell standard cells</span>
+              </div>
+              <a href="./docs/pdk-and-eda.html">Explore PDKs &amp; authoring →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/showcase_author_studio.jpg" alt="Split Author Studio with Verilog RTL, Pendulum/Janus, Cross-Probe chips and Time-Travel Debugger" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Split Studio &amp; Debugging</span>
+              <h3>Bidirectional Cross-Probing &amp; Time-Travel Debugger</h3>
+              <p>
+                Edit <strong>Verilog RTL</strong> or <strong>Pendulum / Janus</strong> side-by-side with the live
+                3D fabric. Click any source chip to isolate its physical rods in 3D via zero-rebuild GPU flags, verify
+                circuits exhaustively against the Verilog Boolean oracle in the <strong>Physics Testbench</strong>,
+                and step forward or flip <code>DIR</code> to rewind registers and SRAM bit-for-bit.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">Source ↔ 3D Cross-Probe</span>
+                <span class="metric-chip">Boolean Oracle Testbench</span>
+                <span class="metric-chip">EXACT RESET VERIFIED</span>
+              </div>
+              <a href="./docs/reversible-computing.html">Read Reversible Computing Plan →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/showcase_desktop_fab.jpg" alt="Desktop Fab Polymer Full Adder with 3D Jam Margin heatmap and exploded split-plate guide" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill">Maker-First Desktop Fab</span>
+              <h3>Jam-Margin Heatmaps, 30s Printer Cal &amp; Embossed STLs</h3>
+              <p>
+                Run Stribeck–Coulomb friction and tolerance sweeps (<code>μs ∈ [0.15, 0.45]</code>,
+                <code>±0.05 mm</code> clearance) visualized directly in 3D via the <strong>Jam Margin</strong>
+                heatmap. Calibrate any FDM printer with the built-in gauge coupon STL &amp; tilt-slip wizard, then
+                export watertight <code>≤ 220×220 mm</code> flat-bed STLs with embossed 3D pin labels and a synced
+                5-step Exploded Assembly Guide.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">3D Jam Margin lens</span>
+                <span class="metric-chip">30s FDM Calibration</span>
+                <span class="metric-chip">Watertight split plates</span>
+              </div>
+              <a href="./docs/calibration.html">Read calibration &amp; fab archive →</a>
+            </div>
+          </article>
+
+          <article class="phase-card">
+            <div class="phase-img">
+              <img src="./assets/showcase_pdk2_mems.jpg" alt="PDK-2 Monolithic Silicon MEMS Adder with 7-layer GDSII masks and Tribology reliability analysis" />
+            </div>
+            <div class="phase-body">
+              <span class="tier-pill accent">Honest MEMS &amp; Research Bench</span>
+              <h3>7-Layer <code>PDK-2</code> GDSII, Tribology &amp; A/B Stories</h3>
+              <p>
+                Compare <strong>7-layer Multi-Poly Surface Micromachining</strong> against <strong>Planar Single-Layer
+                SOI</strong> with real 2D polygon-overlap DRC, audit folded-beam bending strain, stiction safety
+                factors, and Archard wear across 5 coatings (<code>FDTS SAM</code>, <code>ALD Al₂O₃</code>,
+                <code>UNCD/DLC</code>, capacitive), and capture side-by-side <strong>Auto A/B Adiabatic</strong>
+                runs &amp; shareable <strong>WebGPU Stories</strong> inside <code>.steric</code> bundles.
+              </p>
+              <div class="phase-metrics tabular">
+                <span class="metric-chip">Real 2D overlap DRC</span>
+                <span class="metric-chip">5 MEMS tribology coatings</span>
+                <span class="metric-chip">Auto A/B + .steric Stories</span>
+              </div>
+              <a href="./docs/phase4-roadmap.html">Read Phase 4 MEMS &amp; Tapeout →</a>
+            </div>
+          </article>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Quantitative Verification</div>
+        <h2>Thermodynamically audited across scales and hardware targets.</h2>
+        <p>Every gate below is enforced automatically in CI across <code>steric-sim</code>, <code>steric-eda</code>, and <code>steric-app</code>.</p>
+      </div>
+      <div class="table-wrap tabular">
+        <table>
+          <thead>
+            <tr>
+              <th>Verified Gate / Benchmark</th>
+              <th>Measured Result</th>
+              <th>Conditions / Oracle</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>Autonomous Janus CPU</strong> (<code>19,177</code> rods, <code>41.7 MHz</code>)</td>
+              <td><strong><code>0.2896 kT/op</code></strong> (<code>42% &lt; kT ln 2</code>)</td>
+              <td><strong><code>100.00%</code></strong> flywheel elastic recycling (Apple M4 Metal)</td>
+            </tr>
+            <tr>
+              <td><strong>Autonomous Janus Forward + <code>DIR</code>-Flip Reverse</strong></td>
+              <td><strong>Bit-exact reset</strong> (<code>PC, BR, R0..R3, M0..M3</code>)</td>
+              <td>Live <code>300 K</code> Metal GPU (<code>17,865</code> rods, <code>0</code> DRC issues)</td>
+            </tr>
+            <tr>
+              <td><strong>Streaming CPU + Coupled <code>rev_sram</code></strong> (<code>2,707</code> rods)</td>
+              <td><strong><code>0.4054 kT/op</code></strong> · <strong><code>100.00%</code></strong> recycling</td>
+              <td><code>2.99e-6</code> First-Law residual · live TMR fault healing</td>
+            </tr>
+            <tr>
+              <td><strong><code>1,000,000</code>-Rod Coupled Flywheel Wafer</strong> (<code>1M</code> interlocks)</td>
+              <td><strong><code>265.8 M rod-steps/s</code></strong></td>
+              <td>Apple M4 Metal (<code>98,690</code> live contacts, zero NaNs)</td>
+            </tr>
+            <tr>
+              <td><strong>LAMMPS <code>AIREBO</code> H-Diamond(100) Anharmonic Wall Fit</strong></td>
+              <td><strong><code>0.83%</code> RMSE</strong> (<code>R² = 0.99911</code>)</td>
+              <td><code>3.8×</code> tighter than linear wall (<code>3.14%</code> RMSE)</td>
+            </tr>
+            <tr>
+              <td><strong>Printable Desktop Fab <code>--split-plates</code></strong> (<code>rev_fredkin</code>, <code>cuccaro1</code>)</td>
+              <td><strong><code>0</code> open / non-manifold edges</strong></td>
+              <td>Embossed 3D pin/frame labels · <code>≤ 220×220 mm</code> · <code>z_min = 0.00 mm</code></td>
+            </tr>
+            <tr>
+              <td><strong><code>PDK-2</code> Multi-Poly MEMS GDSII v6.0 Tapeout</strong> (<code>cuccaro1.gds</code>)</td>
+              <td><strong>7 layers</strong> (<code>POLY1/POLY2/METAL</code>)</td>
+              <td><code>0</code> planar X/Y welds · <code>0.250 µm</code> min width · 2D overlap DRC</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <div class="section-alt">
+      <section class="section">
+        <div class="section-header">
+          <div class="section-kicker">Zero-Install WebGPU Showcase</div>
+          <h2>Try 6 live mechanical computers &amp; fab flows in your browser.</h2>
+          <p>
+            Runs the exact same Rust + <code>wgpu 31</code> Mechanical SPICE solver and <code>lumina-ui</code>
+            workbench compiled to <code>wasm32-unknown-unknown</code>—complete with live flywheel scopes,
+            Split Author Studio, Jam-Margin sweeps, and downloadable <code>.steric</code> / STL / GDSII exports.
+          </p>
+        </div>
+        <div class="tour-grid">
+          <a class="tour-card" href="./app/?tour=pendulum">
+            <span class="tour-num">01 · REVERSIBLE CPU</span>
+            <strong>Pendulum 2-Tier CPU</strong>
+            <span>Bijective 4-bit RISC core with 2-Tier 3D Mirror uncompute &amp; live Pendulum ASM</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=janus">
+            <span class="tour-num">02 · AUTONOMOUS JANUS</span>
+            <strong>Stored-Program Janus CPU</strong>
+            <span>19,177-rod self-driving computer with steric ROM, SRAM &amp; 0.29 kT/op dissipation</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=streaming">
+            <span class="tour-num">03 · STREAMING + SRAM</span>
+            <strong>8-Phase Streaming Computer</strong>
+            <span>2,707-rod pipelined CPU + Fredkin mechanical SRAM &amp; coupled resonant flywheel</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=mems">
+            <span class="tour-num">04 · SILICON MEMS (µm)</span>
+            <strong>PDK-2 MEMS 4-Bit Adder</strong>
+            <span>Monolithic SOI compliant flexures, MHz resonant comb drive &amp; 7-layer GDSII audit</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=fab">
+            <span class="tour-num">05 · DESKTOP FAB (mm)</span>
+            <strong>Printable Polymer Full Adder</strong>
+            <span>Incline-calibrated PLA mechanics, 3D Jam Margin heatmap &amp; flat-bed split-plate STLs</span>
+          </a>
+          <a class="tour-card" href="./app/?tour=gpu100k">
+            <span class="tour-num">06 · 100K GPU FABRIC</span>
+            <strong>102,400-Rod WebGPU Wafer</strong>
+            <span>Zero-scatter WGSL compute driving 100k+ coupled rods live at interactive frame rates</span>
+          </a>
+        </div>
+      </section>
+    </div>
+
+    <section class="section">
+      <div class="section-header">
+        <div class="section-kicker">Native Desktop &amp; Headless CLI</div>
+        <h2>Run locally in one command.</h2>
+        <p>Full Apple Metal / Vulkan / DX12 acceleration, <code>eutactic</code> neural Δ-NN material ingestion, and headless EDA/GDSII/STL tapeout.</p>
+      </div>
+      <div class="code-block">
+        <div class="code-head">
+          <span>bash</span>
+          <button type="button" class="copy-btn">Copy</button>
+        </div>
+        <pre><code># Launch the native 3D Mechanical SPICE &amp; EDA workbench
+cargo run --release -p steric-app
+
+# Synthesize an autonomous stored-program Janus reversible computer with DRC
+cargo run --release -p steric-eda --bin steric-eda -- --builtin autonomous_computer --circuit autonomous_janus.json
+
+# Export a PDK-2 Silicon MEMS GDSII + SVG mask deck, or flat-bed embossed Desktop Fab STLs
+cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --pdk pdk2 --export-gds cuccaro1.gds --export-svg cuccaro1_masks.svg
+cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material polymer --split-plates ./plates_cuccaro1</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>steric</strong> — Dual-licensed MIT / Apache-2.0 · Pure Rust (<code>unsafe_code = "forbid"</code>)</div>
+      <div class="footer-links">
+        <a href="./docs/physics-and-units.html">Physics &amp; Units</a>
+        <a href="./docs/pdk-and-eda.html">PDKs &amp; EDA</a>
+        <a href="./docs/reversible-computing.html">Reversible CPUs</a>
+        <a href="./app/">WebGPU Workbench</a>
+        <a href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://fenwyk.github.io/eutactic/" target="_blank" rel="noopener">eutactic Atomic CAD</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal">
+      <div class="search-input-row">
+        <input type="search" id="search-input" placeholder="Search Mechanical SPICE, Janus, PDK-2 MEMS, STL, Landauer…" autocomplete="off" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="./site.js"></script>
+</body>
+</html>

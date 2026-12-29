@@ -7,7 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Upgraded Lumina stack to `0.4.0` & bumped workspace MSRV to Rust `1.96` (`Cargo.toml`, `Cargo.lock`, `crates/steric-app/src/theme.rs`)**:
+  - Upgraded `lumina-engine` (`0.3.5` → `0.4.0`), `lumina-ui` (`0.3.5` → `0.4.0`), and `lumina-devtools` (`0.3.1` → `0.4.0`), migrating text shaping to `parley 0.14` / `fontique 0.14` / `harfrust 0.16` / `skrifa 0.50` (removing `cosmic-text`, `fontdb`, and duplicate font-crate versions), multi-page `texture_2d_array` glyph atlases, automatic optical sizing, and interactive `CodeEditor` scrollbars.
+  - Migrated `LatticeTheme` and `apply_theme` in `crates/steric-app/src/theme.rs` to `0.4.0`'s `#[non_exhaustive]` `::build(|t| ...)` / `.with(|t| ...)`, `ShadowPreset::new`, and `PreferenceOverrides::new().with_color_scheme(...)` builders.
+
 ### Added
+- **Lattice Landing Page, Multi-Page Docsite & 6-Stop WebGPU Tour (`site/`, `web/index.html`, `crates/steric-app/src/main.rs`, `.github/workflows/pages.yml`, `docs/assets/`)**:
+  - Added a zero-dependency **Lattice**-themed landing page (`/`), verified benchmarks & workflow gallery, and multi-page documentation site (`/docs/*.html` compiled from `docs/*.md` and `data/calibration/README.md` with sidebar nav, scroll-spied TOC, KaTeX math, Dark/Light toggle, and `⌘K` instant search) via `site/build.py`.
+  - Moved the Trunk WebGPU workbench to `/app/` (with a `← Docs` pill in the tour dock and automatic `/?tour=<key>` → `/app/?tour=<key>` forwarding for 100% backward compatibility) and expanded the WebGPU Guided Tour to 6 stops (`pendulum`, `janus`, `streaming`, `mems`, `fab`, `gpu100k`).
 - **Phase 4 — Honest `PDK-2` MEMS Realism, Tribology Reliability, A/B Experiment Bench & Shareable WebGPU Stories (`steric-sim`, `steric-eda`, `steric-app`):**
   - **Multi-Poly Surface Micromachining vs. Planar Single-Layer SOI + Real 2D Overlap DRC (`steric-eda::{gdsii, drc}`)**: Added `Pdk2ProcessStack::{MultiPolySurface, PlanarSoi}`, `LAYER_POLY2 (6/0)` separating upper Y-axis shuttles & knobs from `POLY1 (1/0)` X-shuttles, `LAYER_METAL_BUS (7/0)` electrical clock-phase distribution traces, and real 2D inter-polygon overlap auditing (`audit_pdk2_2d_overlaps` & `run_pdk2_mems_drc_for_stack`) that cleanly verifies `0` planar crossovers on Multi-Poly while honestly flagging X/Y crossover welds (`mems-planar-soi-crossover`) on single-layer SOI.
   - **Silicon MEMS Reliability & Tribology Analyzer (`steric-sim::mems_reliability`, `steric-app::fab_maker`)**: Added `analyze_mems_reliability` and the **`PDK-2 MEMS & Tribology`** Fab sub-tab computing clamped-clamped folded-beam bending strain & fatigue safety factor ($\langle 110 \rangle$ Si), sidewall stiction safety factor $F_{\text{restore}}/F_{\text{adhesion}}$ (explicitly flagging under-sprung flexures with recommended minimum $k_{\text{flex}}$), and Archard contact wear endurance & wall-clock lifetime across 5 selectable coatings (`Bare Si`, `FDTS SAM`, `ALD Al₂O₃`, `UNCD / DLC`, `Non-Contact Capacitive`).
