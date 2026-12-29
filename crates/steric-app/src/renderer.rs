@@ -3018,6 +3018,12 @@ impl StericRenderer {
             compute_phase_displacements(&world.clock(), fw_theta)
         };
 
+        let wedged_phase_mask = compute_wedged_phase_mask(
+            &world.clock(),
+            world.clock_train_diagnostics().wedged_phase_mask,
+            settings.color_mode == ColorMode::JamMargin,
+        );
+
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -3072,7 +3078,7 @@ impl StericRenderer {
                 self.flywheel_cam_ecc,
                 self.flywheel_shaft_center.x,
                 self.flywheel_shaft_center.z,
-                0.0,
+                (wedged_phase_mask & 0x00ff_ffff) as f32,
             ],
         };
         self.queue
@@ -3115,6 +3121,11 @@ impl StericRenderer {
         } else {
             compute_phase_displacements(&world.clock(), fw_theta)
         };
+        let gpu_wedged = compute_wedged_phase_mask(
+            &world.clock(),
+            gpu.clock_train_diagnostics().wedged_phase_mask,
+            settings.color_mode == ColorMode::JamMargin,
+        );
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -3169,7 +3180,7 @@ impl StericRenderer {
                 self.flywheel_cam_ecc,
                 self.flywheel_shaft_center.x,
                 self.flywheel_shaft_center.z,
-                0.0,
+                (gpu_wedged & 0x00ff_ffff) as f32,
             ],
         };
         self.queue
@@ -5207,6 +5218,18 @@ fn build_clock_transmission_assembly(
 /// Evaluates instantaneous phase clock-bus displacements `c_p(theta)` for phases `0..8`
 /// from the live flywheel/camshaft rotation angle `theta_rad`.
 #[must_use]
+fn compute_wedged_phase_mask(clock: &ClockSchedule, live_mask: u32, jam_margin_lens: bool) -> u32 {
+    let mut mask = live_mask;
+    if let Some(cam) = clock.train_mode.cam_spec()
+        && (jam_margin_lens || mask == 0)
+        && cam.wedge_safety_factor(clock) <= 1.0
+    {
+        let n_ph = clock.num_phases().clamp(1, 16);
+        mask |= (1u32 << n_ph).saturating_sub(1);
+    }
+    mask
+}
+
 fn compute_phase_displacements(clock: &ClockSchedule, theta_rad: f32) -> ([f32; 4], [f32; 4]) {
     let u_frac = (f64::from(theta_rad) / std::f64::consts::TAU).rem_euclid(1.0);
     let n = clock.num_phases().clamp(1, 8);

@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::f32::consts::TAU;
 use std::fmt::Write;
 
-use steric_sim::{Axis, CircuitSpec, MotionKind, RodRole};
+use steric_sim::{
+    Axis, CamFollowerSpec, CircuitSpec, ClockChannel, ClockSchedule, MotionKind, RodRole,
+};
 
 /// Configuration for printable 3D macro assembly STL export.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -944,25 +946,33 @@ pub fn compute_split_plate_bom(
         fits_220mm_bed: rods_w_mm <= 220.0 && rods_d_mm <= 220.0,
     });
 
-    // 3. `plate_camshaft.stl`
+    // 3. `plate_camshaft.stl` (matched shaped raised-cosine dwell cams + desmodromic follower forks)
     let num_phases = spec.clock.num_phases().clamp(1, 8);
+    let cam_spec = spec
+        .clock
+        .train_mode
+        .cam_spec()
+        .unwrap_or_else(CamFollowerSpec::polymer_pla_default);
     let shaft_r = (0.28 * s).max(1.2);
     let shaft_len = ((fh + 2.2) * s).max(24.0);
     let hub_r = (0.60 * s).max(2.6);
     let arm_throw = (3.4 * s).max(14.0);
     let grip_h = (2.6 * s).max(11.0);
-    let cam_r = (0.50 * s).max(2.2);
-    let cam_w_mm = 2.0 * shaft_r
-        + bed_gap_mm
-        + 2.0 * hub_r
-        + bed_gap_mm
-        + (num_phases as f32) * (2.0 * cam_r + bed_gap_mm);
+    let cam_base_r = (cam_spec.base_radius_strokes as f32 * 0.50 * s).max(2.2);
+    let cam_lift_mm = (0.50 * s).max(1.2);
+    let cam_outer_r = cam_base_r + cam_lift_mm;
+    let cam_backlash_mm = (cam_spec.backlash_strokes as f32 * s).max(opts.clearance_mm);
+    let yoke_span_x =
+        (2.0 * cam_outer_r + cam_backlash_mm + (0.64 * s).max(2.8)).max(2.0 * cam_outer_r);
+    let cell_w = yoke_span_x + bed_gap_mm;
+    let cam_w_mm =
+        2.0 * shaft_r + bed_gap_mm + 2.0 * hub_r + bed_gap_mm + (num_phases as f32) * cell_w;
     let cam_d_mm = shaft_len
         .max(2.0 * hub_r + arm_throw)
-        .max(2.0 * cam_r + bed_gap_mm + 1.7 * s);
+        .max(2.0 * cam_outer_r + bed_gap_mm + (2.0 * cam_outer_r + 1.2 * s));
     out.push(SplitPlateSummary {
         filename: "plate_camshaft.stl".to_owned(),
-        label: "Camshaft & Hand Crank".to_owned(),
+        label: "Shaped Dwell Camshaft & Yokes".to_owned(),
         width_mm: cam_w_mm,
         depth_mm: cam_d_mm,
         height_mm: grip_h,
@@ -1548,49 +1558,95 @@ pub fn export_split_plates_stl(
         0.45 * grip_r,
     );
 
-    // Phase-offset eccentric cam lobes (with raised phase-alignment keying boss) + follower bus bars.
-    let cam_r = (0.50 * s).max(2.2);
+    // Phase-matched shaped raised-cosine dwell-cam lobes (driven by `CamFollowerSpec` base radius
+    // & live `ClockSchedule` lift curve) + matching backlash-cleared desmodromic Scotch-yoke forks.
+    let cam_spec = spec
+        .clock
+        .train_mode
+        .cam_spec()
+        .unwrap_or_else(CamFollowerSpec::polymer_pla_default);
+    let cam_base_r = (cam_spec.base_radius_strokes as f32 * 0.50 * s).max(2.2);
+    let cam_lift_mm = (0.50 * s).max(1.2);
+    let cam_outer_r = cam_base_r + cam_lift_mm;
     let cam_h = (0.40 * s).max(2.0);
+    let cam_backlash_mm = (cam_spec.backlash_strokes as f32 * s).max(opts.clearance_mm);
+    let cheek_t = (0.32 * s).max(1.4);
+    let yoke_h = (0.34 * s).max(1.6);
+    let yoke_slot_w = 2.0 * cam_outer_r + cam_backlash_mm;
+    let yoke_outer_w = yoke_slot_w + 2.0 * cheek_t;
+    let yoke_cheek_len = (2.0 * cam_outer_r + 0.8 * s).max(6.0);
+    let cell_w = yoke_outer_w.max(2.0 * cam_outer_r);
+    let cam_profile_samples = sides.max(48);
+
     let mut cx_mm = crank_x0 + 2.0 * hub_r + bed_gap_mm;
     for p in 0..num_phases {
         let phase_angle = (p as f32) * TAU / (num_phases as f32);
-        let ecc = 0.20 * cam_r;
-        write_chamfered_cylinder_z_stl(
+        let cx = cx_mm + 0.5 * cell_w;
+        // True closed 2-manifold shaped raised-cosine dwell cam lobe grounded at z = 0.
+        write_shaped_dwell_cam_z_stl(
             &mut cam_stl,
-            [cx_mm + cam_r, cam_r, 0.5 * cam_h],
-            cam_r,
+            [cx, cam_outer_r, 0.5 * cam_h],
+            &spec.clock,
+            p,
+            cam_base_r,
+            cam_lift_mm,
             cam_h,
-            sides,
+            cam_profile_samples,
             chamfer,
-            0.0,
         );
-        // Offset octagonal keying boss marking exact phase eccentricity vector on each cam lobe
-        // (embedded 0.15 mm into cam lobe for clean slicer union).
+        // Keyed octagonal drive boss aligned to exact camshaft axis + phase-index notch lug.
+        let boss_r = (0.42 * cam_base_r).max(1.2);
         write_chamfered_cylinder_z_stl(
             &mut cam_stl,
-            [
-                cx_mm + cam_r + ecc * phase_angle.cos(),
-                cam_r + ecc * phase_angle.sin(),
-                cam_h - 0.15 + 0.5 * (0.60 * cam_h + 0.15),
-            ],
-            0.42 * cam_r,
-            0.60 * cam_h + 0.15,
+            [cx, cam_outer_r, cam_h - 0.15 + 0.5 * (0.55 * cam_h + 0.15)],
+            boss_r,
+            0.55 * cam_h + 0.15,
             8,
             0.0,
             chamfer * 0.4,
         );
-        // Matching follower bus bar laid flat on `z = 0` with bottom chamfer.
-        write_chamfered_box_stl(
+        let index_r = (0.18 * cam_base_r).max(0.65);
+        let index_off = (0.55 * cam_base_r)
+            .min(cam_base_r - index_r - 0.25)
+            .max(0.2);
+        write_chamfered_cylinder_z_stl(
             &mut cam_stl,
             [
-                cx_mm + cam_r,
-                2.0 * cam_r + bed_gap_mm + 0.85 * s,
-                0.5 * (0.26 * s).max(1.2),
+                cx + index_off * phase_angle.cos(),
+                cam_outer_r + index_off * phase_angle.sin(),
+                cam_h - 0.12 + 0.5 * (0.35 * cam_h + 0.12),
             ],
-            [(0.32 * s).max(1.4), (1.7 * s).max(6.0), (0.26 * s).max(1.2)],
+            index_r,
+            0.35 * cam_h + 0.12,
+            8,
+            0.0,
+            0.0,
+        );
+        // Companion desmodromic Scotch-yoke follower fork sized to `2 * R_outer + backlash_mm`
+        // laid flat on `z = 0` with bottom elephant-foot chamfer.
+        let yoke_y0 = 2.0 * cam_outer_r + bed_gap_mm;
+        // Base bridge crossbar joining the two follower cheeks.
+        write_chamfered_box_stl(
+            &mut cam_stl,
+            [cx, yoke_y0 + 0.5 * cheek_t, 0.5 * yoke_h],
+            [yoke_outer_w, cheek_t, yoke_h],
             chamfer,
         );
-        cx_mm += 2.0 * cam_r + bed_gap_mm;
+        // Left & right captive follower cheeks straddling the shaped dwell-cam lobe.
+        let cheek_dx = 0.5 * (yoke_slot_w + cheek_t);
+        for sign in [-1.0_f32, 1.0_f32] {
+            write_chamfered_box_stl(
+                &mut cam_stl,
+                [
+                    cx + sign * cheek_dx,
+                    yoke_y0 + cheek_t - 0.15 + 0.5 * yoke_cheek_len,
+                    0.5 * yoke_h,
+                ],
+                [cheek_t, yoke_cheek_len, yoke_h],
+                chamfer,
+            );
+        }
+        cx_mm += cell_w + bed_gap_mm;
     }
     let _ = writeln!(cam_stl, "endsolid {cam_solid}");
     plates.insert("plate_camshaft.stl".to_owned(), cam_stl);
@@ -1877,6 +1933,72 @@ fn write_chamfered_cylinder_z_stl(
             let n = tri_normal(lo[i], lo[j], hi[j]);
             write_tri(out, n, lo[i], lo[j], hi[j]);
             write_tri(out, n, lo[i], hi[j], hi[i]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_shaped_dwell_cam_z_stl(
+    out: &mut String,
+    center: [f32; 3],
+    clock: &ClockSchedule,
+    phase: usize,
+    base_radius_mm: f32,
+    lift_mm: f32,
+    height_mm: f32,
+    samples: usize,
+    bottom_chamfer_mm: f32,
+) {
+    let n = samples.max(24);
+    let cb = bottom_chamfer_mm.clamp(0.0, (0.35 * base_radius_mm).min(0.40 * height_mm));
+    let z0 = center[2] - 0.5 * height_mm;
+    let z1 = center[2] + 0.5 * height_mm;
+
+    let mut radii = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = (i as f64) / (n as f64);
+        let lift = clock
+            .value_and_deriv_at_cycle_fraction(phase, ClockChannel::Main, u)
+            .0
+            .clamp(0.0, 1.0) as f32;
+        radii.push(base_radius_mm + lift * lift_mm);
+    }
+
+    let z_levels: Vec<(f32, f32)> = if cb >= 0.02 {
+        vec![(z0, -cb), (z0 + cb, 0.0), (z1, 0.0)]
+    } else {
+        vec![(z0, 0.0), (z1, 0.0)]
+    };
+
+    let mut ring_pts: Vec<Vec<[f32; 3]>> = Vec::with_capacity(z_levels.len());
+    for &(z, dr) in &z_levels {
+        let mut pts = Vec::with_capacity(n);
+        for (i, &r_base) in radii.iter().enumerate() {
+            let a = (i as f32) * TAU / (n as f32);
+            let (sa, ca) = a.sin_cos();
+            let r = (r_base + dr).max(0.25 * base_radius_mm);
+            pts.push([center[0] + r * ca, center[1] + r * sa, z]);
+        }
+        ring_pts.push(pts);
+    }
+
+    let bot_c = [center[0], center[1], z0];
+    let top_c = [center[0], center[1], z1];
+    let first = &ring_pts[0];
+    let last = &ring_pts[ring_pts.len() - 1];
+    for i in 0..n {
+        let j = (i + 1) % n;
+        write_tri(out, [0.0, 0.0, -1.0], bot_c, first[j], first[i]);
+        write_tri(out, [0.0, 0.0, 1.0], top_c, last[i], last[j]);
+    }
+    for w in ring_pts.windows(2) {
+        let lo = &w[0];
+        let hi = &w[1];
+        for i in 0..n {
+            let j = (i + 1) % n;
+            let n_tri = tri_normal(lo[i], lo[j], hi[j]);
+            write_tri(out, n_tri, lo[i], lo[j], hi[j]);
+            write_tri(out, n_tri, lo[i], hi[j], hi[i]);
         }
     }
 }
@@ -2171,5 +2293,60 @@ mod tests {
         assert!(md.contains("Step 1:"));
         assert!(md.contains("Step 5:"));
         assert!(md.contains("plate_clearance_coupon.stl"));
+    }
+
+    #[test]
+    fn m4_shaped_dwell_cam_stl_is_watertight_and_tracks_cam_spec_radius_and_backlash() {
+        use steric_sim::{
+            CamFollowerSpec, ClockTrainPhysicsMode, MaterialPreset, PresetCircuit,
+            build_preset_circuit,
+        };
+
+        let mut small_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::PolymerMm);
+        let mut small_cam = CamFollowerSpec::polymer_pla_default();
+        small_cam.base_radius_strokes = 0.80;
+        small_cam.backlash_strokes = 0.04;
+        small_spec.clock = small_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(small_cam));
+
+        let mut large_spec = small_spec.clone();
+        let mut large_cam = small_cam;
+        large_cam.base_radius_strokes = 2.60;
+        large_cam.backlash_strokes = 0.14;
+        large_spec.clock = large_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(large_cam));
+
+        let opts = StlExportOptions::default();
+        let small_plates = export_split_plates_stl(&small_spec, opts);
+        let large_plates = export_split_plates_stl(&large_spec, opts);
+
+        let a_small = audit_ascii_stl_mesh(&small_plates["plate_camshaft.stl"]);
+        let a_large = audit_ascii_stl_mesh(&large_plates["plate_camshaft.stl"]);
+        assert!(
+            a_small.is_watertight_manifold(),
+            "small shaped dwell-cam plate_camshaft.stl not watertight: {a_small:?}"
+        );
+        assert!(
+            a_large.is_watertight_manifold(),
+            "large shaped dwell-cam plate_camshaft.stl not watertight: {a_large:?}"
+        );
+        assert!(a_small.min_mm[2].abs() < 0.05 && a_large.min_mm[2].abs() < 0.05);
+        assert!(
+            a_small.triangle_count >= 1000 && a_large.triangle_count >= 1000,
+            "shaped dwell-cam plate should emit high-resolution lobe + yoke geometry: small={} large={}",
+            a_small.triangle_count,
+            a_large.triangle_count
+        );
+        assert!(
+            a_large.max_mm[0] > a_small.max_mm[0] + 10.0,
+            "enlarged CamFollowerSpec base_radius + backlash must widen exported shaped dwell-cam plate: small=({:.1}x{:.1}) large=({:.1}x{:.1})",
+            a_small.max_mm[0],
+            a_small.max_mm[1],
+            a_large.max_mm[0],
+            a_large.max_mm[1]
+        );
     }
 }

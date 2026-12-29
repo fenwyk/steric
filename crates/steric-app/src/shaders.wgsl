@@ -414,6 +414,11 @@ fn cam_phase_color(phase: u32) -> vec3<f32> {
     return base;
 }
 
+fn is_phase_wedged(phase: u32) -> bool {
+    let mask = u32(round(max(u.clock_kin.w, 0.0)));
+    return (mask & (1u << min(phase, 23u))) != 0u;
+}
+
 fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     let kind_bits = (flags >> 4u) & 15u;
     let role_bits = (flags >> 8u) & 15u;
@@ -429,11 +434,23 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
             return vec3<f32>(0.28, 0.32, 0.38);
         }
         if kind_bits == 10u {
+            if is_phase_wedged(phase_bits) {
+                return vec3<f32>(0.98, 0.22, 0.18);
+            }
+            if mode == 4 {
+                return vec3<f32>(0.18, 0.78, 0.62);
+            }
             let phase_col = cam_phase_color(phase_bits);
             let blend = select(0.48, 0.90, mode == 1);
             return mix(vec3<f32>(0.42, 0.47, 0.54), phase_col, blend);
         }
-        // Machined titanium-steel Scotch-yoke cheeks and transfer pushrods.
+        // Machined titanium-steel Scotch-yoke cheeks and transfer pushrods (crimson hazard if wedged).
+        if is_phase_wedged(phase_bits) {
+            return vec3<f32>(0.95, 0.30, 0.22);
+        }
+        if mode == 4 {
+            return mix(vec3<f32>(0.44, 0.52, 0.56), vec3<f32>(0.18, 0.78, 0.62), 0.38);
+        }
         return vec3<f32>(0.56, 0.61, 0.68);
     }
     if clock_part == 2u {
@@ -441,12 +458,18 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
             // Machined dark titanium wrist pin at the phase bus-rail joint.
             return vec3<f32>(0.28, 0.32, 0.38);
         }
+        if is_phase_wedged(phase_bits) {
+            return vec3<f32>(0.95, 0.26, 0.20);
+        }
         let phase_col = cam_phase_color(phase_bits);
         let blend = select(select(0.42, 0.90, mode == 1), 0.22, mode >= 2);
         return mix(vec3<f32>(0.24, 0.28, 0.34), phase_col, blend);
     }
     if clock_part == 4u {
         // Brushed steel articulated connecting link between drop-leg pin and bus-rail pin.
+        if is_phase_wedged(phase_bits) {
+            return vec3<f32>(0.96, 0.32, 0.22);
+        }
         let phase_col = cam_phase_color(phase_bits);
         let blend = select(0.18, 0.85, mode == 1);
         return mix(vec3<f32>(0.68, 0.73, 0.80), phase_col, blend);
@@ -519,7 +542,13 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
             return mix(nominal, dev_col, abs(dev_sig) * 0.82);
         }
         if kind_bits == 10u {
-            // Phase-offset eccentric cam lobe: phase-coded anodized metallic finish.
+            // Phase-offset eccentric cam lobe: crimson hazard when wedged, safe emerald in Jam Margin.
+            if is_phase_wedged(phase_bits) {
+                return vec3<f32>(0.98, 0.22, 0.18);
+            }
+            if mode == 4 {
+                return vec3<f32>(0.18, 0.78, 0.62);
+            }
             let phase_col = cam_phase_color(phase_bits);
             let blend = select(0.56, 0.92, mode == 1);
             return mix(vec3<f32>(0.48, 0.53, 0.60), phase_col, blend);
@@ -648,6 +677,10 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     } else if clock_part == 3u {
         let strain = clamp(frag.stress * 1.15, 0.0, 1.0);
         col += albedo * (0.28 * strain);
+    } else if (kind_bits == 10u || clock_part == 1u || clock_part == 2u || clock_part == 4u)
+        && is_phase_wedged((frag.flags >> 12u) & 15u)
+    {
+        col += albedo * 0.34;
     } else if kind_bits == 9u {
         let dev_mag = abs(flywheel_dev_signal());
         col += albedo * (0.14 + 0.24 * dev_mag);

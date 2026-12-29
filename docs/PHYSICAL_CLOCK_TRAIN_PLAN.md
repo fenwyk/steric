@@ -1,6 +1,6 @@
 # Physical Clock-Train & Cam-Follower Transmission Plan (`steric`)
 
-> **Status:** Level 1 (Physically Faithful 3D Mechanical Transmission driven by the live `ResonantFlywheel`) and **Level 2 Milestones M1–M3** (M1 `PhysicalCamLumped` cam contact/wedging/backlash, M2 GPU WGSL 16-bar workgroup reduction & zero-copy 100k-rod cam solver, M3 `PhysicalCamElastic` multi-segment axially elastic clock-bus wave skew & `PDK-2` MEMS cam-follower Hertzian PV Archard wear analyzer) implemented; Milestone M4 (3D cam-lobe jam heatmap & matched shaped dwell-cam STL export) designed for next stage.
+> **Status:** Complete across **Level 1** (Physically Faithful 3D Mechanical Transmission driven by the live `ResonantFlywheel`) and **Level 2 Milestones M1–M4** (M1 `PhysicalCamLumped` cam contact/wedging/backlash, M2 GPU WGSL 16-bar workgroup reduction & zero-copy 100k-rod cam solver, M3 `PhysicalCamElastic` multi-segment axially elastic clock-bus wave skew & `PDK-2` MEMS cam-follower Hertzian PV Archard wear analyzer, M4 3D cam-lobe wedge/jam-margin heatmap, cam-aware Jam-Margin sweep verdict, and watertight shaped raised-cosine dwell-cam + desmodromic Scotch-yoke STL export in `plate_camshaft.stl`).
 
 ## 1. Motivation & User Workflows
 

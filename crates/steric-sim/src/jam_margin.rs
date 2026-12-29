@@ -124,6 +124,14 @@ pub struct JamMarginReport {
     pub points: Vec<JamMarginPoint>,
     /// Per-rod jam margins indexed `0..spec.rods.len()`.
     pub rods: Vec<RodJamMargin>,
+    /// Bitmask of clock phases whose cam-follower self-locks (`mu_s * tan(alpha) >= 1`) under the
+    /// active Level-2 `CamFollowerSpec` (or `0` when no cam wedging occurs).
+    #[serde(default)]
+    pub cam_wedged_phase_mask: u32,
+    /// Analytical static anti-wedging safety factor `1 / (mu_s * tan(alpha_max))` for the active
+    /// cam-follower spec (`f64::INFINITY` in frictionless or `IdealSpring` mode).
+    #[serde(default)]
+    pub cam_wedge_safety_factor: f64,
 }
 
 impl JamMarginReport {
@@ -314,7 +322,23 @@ pub fn run_jam_margin_sweep(spec: &CircuitSpec, cfg: &JamMarginSweepConfig) -> J
         })
         .collect();
 
-    let verdict = if max_circuit_safe_mu >= 0.30 {
+    let (cam_wedged_phase_mask, cam_wedge_safety_factor) =
+        if let Some(cam) = spec.clock.train_mode.cam_spec() {
+            let sf = cam.wedge_safety_factor(&spec.clock);
+            let mask = if sf <= 1.0 {
+                let n_ph = spec.clock.num_phases().clamp(1, 16);
+                (1u32 << n_ph).saturating_sub(1)
+            } else {
+                0
+            };
+            (mask, sf)
+        } else {
+            (0, f64::INFINITY)
+        };
+
+    let verdict = if cam_wedge_safety_factor <= 1.0 {
+        JamVerdict::LikelyJam
+    } else if max_circuit_safe_mu >= 0.30 {
         JamVerdict::PrintReady
     } else if max_circuit_safe_mu >= 0.20 {
         JamVerdict::Marginal
@@ -336,6 +360,8 @@ pub fn run_jam_margin_sweep(spec: &CircuitSpec, cfg: &JamMarginSweepConfig) -> J
         verdict,
         points,
         rods,
+        cam_wedged_phase_mask,
+        cam_wedge_safety_factor,
     }
 }
 
@@ -512,5 +538,31 @@ mod tests {
         );
         assert!(kinetic_mu > 0.0 && kinetic_mu < static_mu);
         assert!(sleeve_preload_n > 0.0);
+    }
+
+    #[test]
+    fn jam_margin_sweep_flags_wedged_cam_lobes_and_downgrades_verdict() {
+        use crate::clock::{CamFollowerSpec, ClockTrainPhysicsMode};
+
+        let mut spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::PolymerMm);
+        let mut wedging_cam = CamFollowerSpec::polymer_pla_default();
+        wedging_cam.base_radius_strokes = 0.25;
+        wedging_cam.cam_mu_static = 0.40;
+        spec.clock = spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(wedging_cam));
+
+        let rep = run_jam_margin_sweep(&spec, &JamMarginSweepConfig::default());
+        assert_ne!(
+            rep.cam_wedged_phase_mask, 0,
+            "steep low-R0 polymer cam must flag wedged phases"
+        );
+        assert!(
+            rep.cam_wedge_safety_factor <= 1.0,
+            "expected cam wedge safety factor <= 1.0, got {}",
+            rep.cam_wedge_safety_factor
+        );
+        assert_eq!(rep.verdict, JamVerdict::LikelyJam);
     }
 }
