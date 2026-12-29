@@ -579,489 +579,477 @@ impl LatticeTheme {
 
         Self {
             variant,
-            colors: ThemeColors {
-                primary: p.accent,
-                secondary: p.text_secondary,
-                background: p.background,
-                surface: p.surface,
-                surface_elevated: p.elevated,
-                text: p.text_primary,
-                text_secondary: p.text_secondary,
-                text_tertiary: p.text_tertiary,
-                disabled: p.disabled_bg,
-                error: p.error,
-                success: p.success,
-                warning: p.warning,
-                border: p.border,
-                divider: p.divider,
-                focus_ring: p.focus_ring,
-                selection: p.selection,
-                hover_overlay: p.hover_overlay,
-                press_overlay: p.press_overlay,
-                row_stripe: p.row_stripe,
-            },
-            spacing: SpacingScale {
-                xs: 4.0,
-                sm: 8.0,
-                md: 12.0,
-                lg: 16.0,
-                xl: 24.0,
-                xxl: 32.0,
-            },
-            radii: RadiusScale {
-                none: 0.0,
-                sm: 2.0,
-                md: ctrl_r,
-                lg: panel_r,
-                xl: 6.0,
-                full: 9999.0,
-            },
-            timing: ThemeTiming {
-                fast: Duration::from_millis(70),
-                normal: Duration::from_millis(120),
-                slow: Duration::from_millis(180),
-                tooltip_delay: Duration::from_millis(350),
-            },
-            focus_ring: FocusRingTheme {
-                style: FocusIndicatorStyle::Ring,
-                width: 2.0,
-                offset: 1.0,
-                color: p.focus_ring,
-                danger_color: p.error.with_alpha(if is_hc { 0.85 } else { 0.55 }),
-                keyboard_only: !is_hc,
-            },
-            button: ButtonTheme {
-                height: 32.0,
-                padding_horizontal: 12.0,
-                padding_vertical: 6.0,
-                corner_radius: ctrl_r,
-                border_width: 1.0,
-                primary_background: Some(p.accent),
-                primary_hover: Some(p.accent_hover),
-                primary_pressed: Some(p.accent_pressed),
-                primary_text: Some(p.accent_ink),
-                secondary_background: Some(p.elevated),
-                secondary_hover: Some(p.hover),
-                secondary_pressed: Some(p.surface),
-                secondary_text: Some(p.text_primary),
-                secondary_border: Some((1.0, p.control_border)),
-                ghost_text_color: Some(p.text_secondary),
-                ghost_hover_background: Some(p.hover),
-                ghost_border_color: None,
-                disabled_background: Some(p.disabled_bg),
-                disabled_text: Some(p.disabled_text),
-                text: TextTier::Control,
-                gradient_strength: 0.0,
-                primary_surface: None,
-                secondary_surface: None,
-                danger_surface: None,
-                ..Default::default()
-            },
-            text_input: TextInputTheme {
-                height: 32.0,
-                padding_horizontal: 8.0,
-                padding_vertical: 6.0,
-                corner_radius: ctrl_r,
-                border_width: 1.0,
-                background: Some(p.well),
-                border_color: Some(p.control_border),
-                focus_border_color: Some(p.accent),
-                text_color: Some(p.text_primary),
-                placeholder_color: Some(p.text_tertiary),
-                selection_color: Some(p.selection),
-                cursor_color: Some(p.accent),
-                cursor_width: 1.5,
-                cursor_blink_ms: 530,
-                text: TextTier::Control,
-                line_height_multiplier: None,
-                stepper_width: 28.0,
-                field_gloss: None,
-                ..Default::default()
-            },
-            checkbox: CheckboxTheme {
-                size: 16.0,
-                corner_radius: 2.0,
-                border_width: 1.5,
-                label_gap: 8.0,
-                unchecked_background: Some(p.well),
-                unchecked_border: Some(p.control_border),
-                checked_background: Some(p.accent),
-                check_color: Some(p.accent_ink),
-                hover_background: Some(p.hover_overlay),
-                unchecked_gloss: None,
-                checked_gloss: None,
-                text: TextTier::Control,
-            },
-            slider: SliderTheme {
-                track_height: 3.0,
-                track_radius: 1.5,
-                track_background: Some(p.border),
-                track_fill: Some(p.accent),
-                thumb: InteractionStates {
-                    idle: ThumbVisuals {
-                        size: 14.0,
-                        color: if is_dark {
-                            p.text_primary
-                        } else {
-                            Color::WHITE
-                        },
-                        border_width: if is_dark { 1.0 } else { 1.5 },
-                        border_color: p.control_border,
-                        shadow_softness: if is_hc { 0.0 } else { 2.0 },
-                        shadow_color: shadow_sm.color,
-                        shadow_offset: [0.0, 1.0],
-                        material: ThumbMaterial::Solid,
-                    },
-                    hover: None,
-                    pressed: Some(ThumbVisuals {
-                        size: 16.0,
-                        color: p.accent,
-                        border_width: 0.0,
-                        border_color: Color::TRANSPARENT,
-                        shadow_softness: if is_hc { 0.0 } else { 3.0 },
-                        shadow_color: if is_hc {
+            colors: ThemeColors::build(|c| {
+                c.primary = p.accent;
+                c.secondary = p.text_secondary;
+                c.background = p.background;
+                c.surface = p.surface;
+                c.surface_elevated = p.elevated;
+                c.text = p.text_primary;
+                c.text_secondary = p.text_secondary;
+                c.text_tertiary = p.text_tertiary;
+                c.disabled = p.disabled_bg;
+                c.error = p.error;
+                c.success = p.success;
+                c.warning = p.warning;
+                c.border = p.border;
+                c.divider = p.divider;
+                c.focus_ring = p.focus_ring;
+                c.selection = p.selection;
+                c.hover_overlay = p.hover_overlay;
+                c.press_overlay = p.press_overlay;
+                c.row_stripe = p.row_stripe;
+            }),
+            spacing: SpacingScale::build(|s| {
+                s.xs = 4.0;
+                s.sm = 8.0;
+                s.md = 12.0;
+                s.lg = 16.0;
+                s.xl = 24.0;
+                s.xxl = 32.0;
+            }),
+            radii: RadiusScale::build(|r| {
+                r.none = 0.0;
+                r.sm = 2.0;
+                r.md = ctrl_r;
+                r.lg = panel_r;
+                r.xl = 6.0;
+                r.full = 9999.0;
+            }),
+            timing: ThemeTiming::build(|t| {
+                t.fast = Duration::from_millis(70);
+                t.normal = Duration::from_millis(120);
+                t.slow = Duration::from_millis(180);
+                t.tooltip_delay = Duration::from_millis(350);
+            }),
+            focus_ring: FocusRingTheme::build(|f| {
+                f.style = FocusIndicatorStyle::Ring;
+                f.width = 2.0;
+                f.offset = 1.0;
+                f.color = p.focus_ring;
+                f.danger_color = p.error.with_alpha(if is_hc { 0.85 } else { 0.55 });
+                f.keyboard_only = !is_hc;
+            }),
+            button: ButtonTheme::build(|b| {
+                b.height = 32.0;
+                b.padding_horizontal = 12.0;
+                b.padding_vertical = 6.0;
+                b.corner_radius = ctrl_r;
+                b.border_width = 1.0;
+                b.primary_background = Some(p.accent);
+                b.primary_hover = Some(p.accent_hover);
+                b.primary_pressed = Some(p.accent_pressed);
+                b.primary_text = Some(p.accent_ink);
+                b.secondary_background = Some(p.elevated);
+                b.secondary_hover = Some(p.hover);
+                b.secondary_pressed = Some(p.surface);
+                b.secondary_text = Some(p.text_primary);
+                b.secondary_border = Some((1.0, p.control_border));
+                b.ghost_text_color = Some(p.text_secondary);
+                b.ghost_hover_background = Some(p.hover);
+                b.ghost_border_color = None;
+                b.disabled_background = Some(p.disabled_bg);
+                b.disabled_text = Some(p.disabled_text);
+                b.text = TextTier::Control;
+                b.gradient_strength = 0.0;
+                b.primary_surface = None;
+                b.secondary_surface = None;
+                b.danger_surface = None;
+            }),
+            text_input: TextInputTheme::build(|ti| {
+                ti.height = 32.0;
+                ti.padding_horizontal = 8.0;
+                ti.padding_vertical = 6.0;
+                ti.corner_radius = ctrl_r;
+                ti.border_width = 1.0;
+                ti.background = Some(p.well);
+                ti.border_color = Some(p.control_border);
+                ti.focus_border_color = Some(p.accent);
+                ti.text_color = Some(p.text_primary);
+                ti.placeholder_color = Some(p.text_tertiary);
+                ti.selection_color = Some(p.selection);
+                ti.cursor_color = Some(p.accent);
+                ti.cursor_width = 1.5;
+                ti.cursor_blink_ms = 530;
+                ti.text = TextTier::Control;
+                ti.line_height_multiplier = None;
+                ti.stepper_width = 28.0;
+                ti.field_gloss = None;
+            }),
+            checkbox: CheckboxTheme::build(|cb| {
+                cb.size = 16.0;
+                cb.corner_radius = 2.0;
+                cb.border_width = 1.5;
+                cb.label_gap = 8.0;
+                cb.unchecked_background = Some(p.well);
+                cb.unchecked_border = Some(p.control_border);
+                cb.checked_background = Some(p.accent);
+                cb.check_color = Some(p.accent_ink);
+                cb.hover_background = Some(p.hover_overlay);
+                cb.unchecked_gloss = None;
+                cb.checked_gloss = None;
+                cb.text = TextTier::Control;
+            }),
+            slider: SliderTheme::build(|sl| {
+                sl.track_height = 3.0;
+                sl.track_radius = 1.5;
+                sl.track_background = Some(p.border);
+                sl.track_fill = Some(p.accent);
+                sl.thumb = InteractionStates::uniform(ThumbVisuals::build(|tv| {
+                    tv.size = 14.0;
+                    tv.color = if is_dark {
+                        p.text_primary
+                    } else {
+                        Color::WHITE
+                    };
+                    tv.border_width = if is_dark { 1.0 } else { 1.5 };
+                    tv.border_color = p.control_border;
+                    tv.shadow_softness = if is_hc { 0.0 } else { 2.0 };
+                    tv.shadow_color = shadow_sm.color;
+                    tv.shadow_offset = [0.0, 1.0];
+                    tv.material = ThumbMaterial::Solid;
+                }))
+                .with(|st| {
+                    st.pressed = Some(ThumbVisuals::build(|tv| {
+                        tv.size = 16.0;
+                        tv.color = p.accent;
+                        tv.border_width = 0.0;
+                        tv.border_color = Color::TRANSPARENT;
+                        tv.shadow_softness = if is_hc { 0.0 } else { 3.0 };
+                        tv.shadow_color = if is_hc {
                             Color::TRANSPARENT
                         } else {
                             p.accent.with_alpha(0.32)
-                        },
-                        shadow_offset: [0.0, 1.0],
-                        material: ThumbMaterial::Solid,
-                    }),
-                    disabled: Some(ThumbVisuals {
-                        size: 14.0,
-                        color: p.disabled_bg,
-                        border_width: 1.0,
-                        border_color: p.border,
-                        shadow_softness: 0.0,
-                        shadow_color: Color::TRANSPARENT,
-                        shadow_offset: [0.0, 0.0],
-                        material: ThumbMaterial::Solid,
-                    }),
-                    focused: None,
-                },
-                ..Default::default()
-            },
-            label: LabelTheme {
-                color: Some(p.text_primary),
-                secondary_color: Some(p.text_secondary),
-            },
-            panel: PanelTheme {
-                padding: 12.0,
-                gap: 8.0,
-                corner_radius: panel_r,
-                border_width: 1.0,
-                background: Some(p.surface),
-                border_color: Some(p.border),
-                shadow: 0.0,
-                shadow_color: None,
-                glass_blur: 0.0,
-                material: None,
-                clear_material: None,
-                elevated_material: None,
-                content_background: None,
-                content_border_width: None,
-            },
-            list: ListTheme {
-                item_height: 28.0,
-                item_padding: 8.0,
-                gap: 1.0,
-                item_radius: ctrl_r,
-                highlight_inset: 4.0,
-                hover_background: Some(p.hover),
-                selected_background: Some(p.accent_subtle),
-                selected_text: Some(p.text_primary),
-                selected_gloss: None,
-                striped: false,
-                stripe_color: None,
-            },
-            select: SelectTheme {
-                trigger_min_width: 132.0,
-                ..Default::default()
-            },
-            scroll_view: ScrollViewTheme {
-                scrollbar_width: 6.0,
-                min_thumb_height: 28.0,
-                scrollbar_radius: 3.0,
-                track_color: Some(Color::TRANSPARENT),
-                thumb_color: Some(if is_dark {
+                        };
+                        tv.shadow_offset = [0.0, 1.0];
+                        tv.material = ThumbMaterial::Solid;
+                    }));
+                    st.disabled = Some(ThumbVisuals::build(|tv| {
+                        tv.size = 14.0;
+                        tv.color = p.disabled_bg;
+                        tv.border_width = 1.0;
+                        tv.border_color = p.border;
+                        tv.shadow_softness = 0.0;
+                        tv.shadow_color = Color::TRANSPARENT;
+                        tv.shadow_offset = [0.0, 0.0];
+                        tv.material = ThumbMaterial::Solid;
+                    }));
+                });
+            }),
+            label: LabelTheme::build(|l| {
+                l.color = Some(p.text_primary);
+                l.secondary_color = Some(p.text_secondary);
+            }),
+            panel: PanelTheme::build(|pn| {
+                pn.padding = 12.0;
+                pn.gap = 8.0;
+                pn.corner_radius = panel_r;
+                pn.border_width = 1.0;
+                pn.background = Some(p.surface);
+                pn.border_color = Some(p.border);
+                pn.shadow = 0.0;
+                pn.shadow_color = None;
+                pn.glass_blur = 0.0;
+                pn.material = None;
+                pn.clear_material = None;
+                pn.elevated_material = None;
+                pn.content_background = None;
+                pn.content_border_width = None;
+            }),
+            list: ListTheme::build(|ls| {
+                ls.item_height = 28.0;
+                ls.item_padding = 8.0;
+                ls.gap = 1.0;
+                ls.item_radius = ctrl_r;
+                ls.highlight_inset = 4.0;
+                ls.hover_background = Some(p.hover);
+                ls.selected_background = Some(p.accent_subtle);
+                ls.selected_text = Some(p.text_primary);
+                ls.selected_gloss = None;
+                ls.striped = false;
+                ls.stripe_color = None;
+            }),
+            select: SelectTheme::build(|sel| {
+                sel.trigger_min_width = 132.0;
+            }),
+            scroll_view: ScrollViewTheme::build(|sv| {
+                sv.scrollbar_width = 6.0;
+                sv.min_thumb_height = 28.0;
+                sv.scrollbar_radius = 3.0;
+                sv.track_color = Some(Color::TRANSPARENT);
+                sv.thumb_color = Some(if is_dark {
                     Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.45 } else { 0.22 })
                 } else {
                     Color::hex(0x131B24).with_alpha(if is_hc { 0.55 } else { 0.28 })
-                }),
-                thumb_hover_color: Some(if is_dark {
+                });
+                sv.thumb_hover_color = Some(if is_dark {
                     Color::hex(0xD8E6F5).with_alpha(if is_hc { 0.65 } else { 0.38 })
                 } else {
                     Color::hex(0x131B24).with_alpha(if is_hc { 0.75 } else { 0.48 })
-                }),
-                track_gloss: None,
-                thumb_gloss: None,
-                thumb_hover_gloss: None,
-                auto_hide: true,
-                fade_duration: 0.12,
-            },
-            tabs: TabsTheme {
-                height: 32.0,
-                padding_horizontal: 12.0,
-                gap: 0.0,
-                indicator_height: 2.0,
-                indicator_color: Some(p.accent),
-                active_text: Some(p.text_primary),
-                inactive_text: Some(p.text_secondary),
-                hover_background: Some(p.hover),
-                border_top: None,
-                border_right: None,
-                border_bottom: Some((1.0, p.divider)),
-                border_left: None,
-                indicator_radius: 1.0,
-                active_gloss: None,
-                active_border: None,
-                tab_corner_radii: [0.0; 4],
-                text: TextTier::Control,
-                ..Default::default()
-            },
-            toast: ToastTheme {
-                min_height: 34.0,
-                padding_horizontal: 12.0,
-                padding_vertical: 7.0,
-                corner_radius: panel_r,
-                background: Some(p.elevated),
-                text_color: Some(p.text_primary),
-                shadow: shadow_md.softness,
-                shadow_color: Some(shadow_md.color),
-                text: TextTier::Body,
-                max_width: 360.0,
-                dismiss_placement: ControlPlacement::Inline,
-                dismiss_inset: 6.0,
-                info_background: Some(p.accent_subtle),
-                success_background: Some(p.success_subtle),
-                warning_background: Some(p.warning_subtle),
-                error_background: Some(p.error_subtle),
-                border_width: 1.0,
-                material: None,
-            },
-            menu: MenuTheme {
-                corner_radius: panel_r,
-                border_width: 1.0,
-                padding: 4.0,
-                min_width: 148.0,
-                shadow: shadow_lg.softness,
-                shadow_color: shadow_lg.color,
-                background: Some(p.elevated),
-                background_gradient: None,
-                border_color: Some(p.border),
-                glass_blur: 0.0,
-                material: None,
-                item_height: 28.0,
-                item_padding: 8.0,
-                item_radius: ctrl_r,
-                highlight_inset: 4.0,
-                hover_background: Some(p.hover),
-                hover_text: Some(p.text_primary),
-                selected_background: Some(p.accent),
-                selected_text: Some(p.accent_ink),
-                shortcut_color: Some(p.text_tertiary),
-                hover_shortcut_color: Some(p.text_secondary),
-                selected_shortcut_color: Some(p.accent_ink),
-                chevron_color: Some(p.text_tertiary),
-                hover_chevron_color: Some(p.text_secondary),
-                selected_chevron_color: Some(p.accent_ink),
-                separator_height: 1.0,
-                separator_color: Some(p.divider),
-                separator_inset: 8.0,
-                separator_padding: 4.0,
-                item_text: TextTier::Control,
-                section_text: TextTier::Footnote,
-                section_color: Some(p.text_secondary),
-                section_padding_top: 8.0,
-                checkmark_glyph: '\u{2713}',
-            },
-            menu_bar: MenuBarTheme {
-                height: 28.0,
-                background: Some(p.surface),
-                border_width: 1.0,
-                border_color: Some(p.divider),
-                title_padding_horizontal: 10.0,
-                title_text: TextTier::Callout,
-                title_color: Some(p.text_primary),
-                active_background: Some(p.hover),
-                active_text: Some(p.text_primary),
-                hover_background: Some(p.hover_overlay),
-                gap: 0.0,
-                ..Default::default()
-            },
-            toggle: ToggleTheme {
-                on_color: Some(p.accent),
-                on_hover_color: Some(p.accent_hover),
-                off_color: Some(p.toggle_off),
-                knob_color: Some(Color::WHITE),
-                on_knob_color: Some(p.accent_ink),
-                ..ToggleTheme::default()
-            },
-            radio: RadioTheme {
-                unchecked_border: Some(p.control_border),
-                checked_border: Some(p.accent),
-                dot_color: Some(p.accent),
-                hover_color: Some(p.hover_overlay),
-                text: TextTier::Control,
-                ..RadioTheme::default()
-            },
-            progress: ProgressTheme {
-                bar_height: 4.0,
-                bar_radius: 1.5,
-                track_color: Some(p.border),
-                fill_color: Some(p.accent),
-                spinner_size: 18.0,
-                spinner_stroke_width: 2.0,
-                spinner_color: Some(p.accent),
-                spinner_style: SpinnerStyle::Arc {
+                });
+                sv.track_gloss = None;
+                sv.thumb_gloss = None;
+                sv.thumb_hover_gloss = None;
+                sv.auto_hide = true;
+                sv.fade_duration = 0.12;
+            }),
+            tabs: TabsTheme::build(|tb| {
+                tb.height = 32.0;
+                tb.padding_horizontal = 12.0;
+                tb.gap = 0.0;
+                tb.indicator_height = 2.0;
+                tb.indicator_color = Some(p.accent);
+                tb.active_text = Some(p.text_primary);
+                tb.inactive_text = Some(p.text_secondary);
+                tb.hover_background = Some(p.hover);
+                tb.border_top = None;
+                tb.border_right = None;
+                tb.border_bottom = Some((1.0, p.divider));
+                tb.border_left = None;
+                tb.indicator_radius = 1.0;
+                tb.active_gloss = None;
+                tb.active_border = None;
+                tb.tab_corner_radii = [0.0; 4];
+                tb.text = TextTier::Control;
+            }),
+            toast: ToastTheme::build(|ts| {
+                ts.min_height = 34.0;
+                ts.padding_horizontal = 12.0;
+                ts.padding_vertical = 7.0;
+                ts.corner_radius = panel_r;
+                ts.background = Some(p.elevated);
+                ts.text_color = Some(p.text_primary);
+                ts.shadow = shadow_md.softness;
+                ts.shadow_color = Some(shadow_md.color);
+                ts.text = TextTier::Body;
+                ts.max_width = 360.0;
+                ts.dismiss_placement = ControlPlacement::Inline;
+                ts.dismiss_inset = 6.0;
+                ts.info_background = Some(p.accent_subtle);
+                ts.success_background = Some(p.success_subtle);
+                ts.warning_background = Some(p.warning_subtle);
+                ts.error_background = Some(p.error_subtle);
+                ts.border_width = 1.0;
+                ts.material = None;
+            }),
+            menu: MenuTheme::build(|m| {
+                m.corner_radius = panel_r;
+                m.border_width = 1.0;
+                m.padding = 4.0;
+                m.min_width = 148.0;
+                m.shadow = shadow_lg.softness;
+                m.shadow_color = shadow_lg.color;
+                m.background = Some(p.elevated);
+                m.background_gradient = None;
+                m.border_color = Some(p.border);
+                m.glass_blur = 0.0;
+                m.material = None;
+                m.item_height = 28.0;
+                m.item_padding = 8.0;
+                m.item_radius = ctrl_r;
+                m.highlight_inset = 4.0;
+                m.hover_background = Some(p.hover);
+                m.hover_text = Some(p.text_primary);
+                m.selected_background = Some(p.accent);
+                m.selected_text = Some(p.accent_ink);
+                m.shortcut_color = Some(p.text_tertiary);
+                m.hover_shortcut_color = Some(p.text_secondary);
+                m.selected_shortcut_color = Some(p.accent_ink);
+                m.chevron_color = Some(p.text_tertiary);
+                m.hover_chevron_color = Some(p.text_secondary);
+                m.selected_chevron_color = Some(p.accent_ink);
+                m.separator_height = 1.0;
+                m.separator_color = Some(p.divider);
+                m.separator_inset = 8.0;
+                m.separator_padding = 4.0;
+                m.item_text = TextTier::Control;
+                m.section_text = TextTier::Footnote;
+                m.section_color = Some(p.text_secondary);
+                m.section_padding_top = 8.0;
+                m.checkmark_glyph = '\u{2713}';
+            }),
+            menu_bar: MenuBarTheme::build(|mb| {
+                mb.height = 28.0;
+                mb.background = Some(p.surface);
+                mb.border_width = 1.0;
+                mb.border_color = Some(p.divider);
+                mb.title_padding_horizontal = 10.0;
+                mb.title_text = TextTier::Callout;
+                mb.title_color = Some(p.text_primary);
+                mb.active_background = Some(p.hover);
+                mb.active_text = Some(p.text_primary);
+                mb.hover_background = Some(p.hover_overlay);
+                mb.gap = 0.0;
+            }),
+            toggle: ToggleTheme::build(|tg| {
+                tg.on_color = Some(p.accent);
+                tg.on_hover_color = Some(p.accent_hover);
+                tg.off_color = Some(p.toggle_off);
+                tg.knob_color = Some(Color::WHITE);
+                tg.on_knob_color = Some(p.accent_ink);
+            }),
+            radio: RadioTheme::build(|rd| {
+                rd.unchecked_border = Some(p.control_border);
+                rd.checked_border = Some(p.accent);
+                rd.dot_color = Some(p.accent);
+                rd.hover_color = Some(p.hover_overlay);
+                rd.text = TextTier::Control;
+            }),
+            progress: ProgressTheme::build(|pr| {
+                pr.bar_height = 4.0;
+                pr.bar_radius = 1.5;
+                pr.track_color = Some(p.border);
+                pr.fill_color = Some(p.accent);
+                pr.spinner_size = 18.0;
+                pr.spinner_stroke_width = 2.0;
+                pr.spinner_color = Some(p.accent);
+                pr.spinner_style = SpinnerStyle::Arc {
                     sweep: 0.75,
                     gradient: false,
-                },
-                ..ProgressTheme::default()
-            },
-            split_view: SplitViewTheme {
-                divider_width: 1.0,
-                divider_color: Some(p.divider),
-                divider_hover_color: Some(p.accent.with_alpha(0.55)),
-                divider_drag_color: Some(p.accent),
-                show_handle: false,
-                handle_color: None,
-                handle_length: 24.0,
-            },
-            table: TableTheme {
-                header_background: Some(p.surface),
-                header_text_color: Some(p.text_secondary),
-                header_text: TextTier::Caption,
-                cell_text: TextTier::Body,
-                header_height: 28.0,
-                row_height: 30.0,
-                cell_padding_h: 10.0,
-                cell_padding_v: 5.0,
-                border_color: Some(p.divider),
-                border_width: 1.0,
-                striped: false,
-                stripe_color: None,
-                resize_handle_width: 5.0,
-                resize_handle_color: Some(p.accent.with_alpha(0.45)),
-                sort_indicator_color: Some(p.text_secondary),
-            },
-            icon_button: IconButtonMetrics {
-                visual_size: 24.0,
-                corner_radius: ctrl_r,
-                hover_opacity: if is_dark { 0.08 } else { 0.06 },
-            },
-            badge: BadgeTheme {
-                height: 18.0,
-                padding_horizontal: 6.0,
-                corner_radius: Some(2.0),
-                text: TextTier::Footnote,
-                border_width: 1.0,
-                chip_height: 22.0,
-                chip_padding_horizontal: 8.0,
-                chip_corner_radius: Some(2.0),
-                chip_text: TextTier::Callout,
-                chip_border_width: 1.0,
-            },
-            toolbar: ToolbarTheme {
-                height: 38.0,
-                background: Some(p.surface),
-                border_width: 1.0,
-                border_color: Some(p.divider),
-                item_gap: 4.0,
-                padding_horizontal: 8.0,
-                separator_color: Some(p.divider),
-                separator_width: 1.0,
-                separator_margin: 6.0,
-                icon_size: 14.0,
-                text: TextTier::Callout,
-                item_padding: 6.0,
-                item_radius: ctrl_r,
-                active_background: Some(p.accent_subtle),
-                active_text: Some(p.accent),
-                material: None,
-            },
-            breadcrumb: BreadcrumbTheme {
-                text: TextTier::Callout,
-                separator: "\u{203A}".to_owned(),
-                gap: 4.0,
-            },
-            status_bar: StatusBarTheme {
-                height: 24.0,
-                background: Some(p.background),
-                border_width: 1.0,
-                border_color: Some(p.divider),
-                text_color: Some(p.text_secondary),
-                padding_horizontal: 10.0,
-                text: TextTier::Caption,
-                item_gap: 10.0,
-                material: None,
-            },
-            tooltip: TooltipTheme {
-                background: Some(p.elevated),
-                text_color: Some(p.text_primary),
-                text: TextTier::Caption,
-                padding_horizontal: 8.0,
-                padding_vertical: 4.0,
-                corner_radius: ctrl_r,
-                shadow_level: if is_hc {
+                };
+            }),
+            split_view: SplitViewTheme::build(|sp| {
+                sp.divider_width = 1.0;
+                sp.divider_color = Some(p.divider);
+                sp.divider_hover_color = Some(p.accent.with_alpha(0.55));
+                sp.divider_drag_color = Some(p.accent);
+                sp.show_handle = false;
+                sp.handle_color = None;
+                sp.handle_length = 24.0;
+            }),
+            table: TableTheme::build(|tbl| {
+                tbl.header_background = Some(p.surface);
+                tbl.header_text_color = Some(p.text_secondary);
+                tbl.header_text = TextTier::Caption;
+                tbl.cell_text = TextTier::Body;
+                tbl.header_height = 28.0;
+                tbl.row_height = 30.0;
+                tbl.cell_padding_h = 10.0;
+                tbl.cell_padding_v = 5.0;
+                tbl.border_color = Some(p.divider);
+                tbl.border_width = 1.0;
+                tbl.striped = false;
+                tbl.stripe_color = None;
+                tbl.resize_handle_width = 5.0;
+                tbl.resize_handle_color = Some(p.accent.with_alpha(0.45));
+                tbl.sort_indicator_color = Some(p.text_secondary);
+            }),
+            icon_button: IconButtonMetrics::build(|ib| {
+                ib.visual_size = 24.0;
+                ib.corner_radius = ctrl_r;
+                ib.hover_opacity = if is_dark { 0.08 } else { 0.06 };
+            }),
+            badge: BadgeTheme::build(|bg| {
+                bg.height = 18.0;
+                bg.padding_horizontal = 6.0;
+                bg.corner_radius = Some(2.0);
+                bg.text = TextTier::Footnote;
+                bg.border_width = 1.0;
+                bg.chip_height = 22.0;
+                bg.chip_padding_horizontal = 8.0;
+                bg.chip_corner_radius = Some(2.0);
+                bg.chip_text = TextTier::Callout;
+                bg.chip_border_width = 1.0;
+            }),
+            toolbar: ToolbarTheme::build(|tb| {
+                tb.height = 38.0;
+                tb.background = Some(p.surface);
+                tb.border_width = 1.0;
+                tb.border_color = Some(p.divider);
+                tb.item_gap = 4.0;
+                tb.padding_horizontal = 8.0;
+                tb.separator_color = Some(p.divider);
+                tb.separator_width = 1.0;
+                tb.separator_margin = 6.0;
+                tb.icon_size = 14.0;
+                tb.text = TextTier::Callout;
+                tb.item_padding = 6.0;
+                tb.item_radius = ctrl_r;
+                tb.active_background = Some(p.accent_subtle);
+                tb.active_text = Some(p.accent);
+                tb.material = None;
+            }),
+            breadcrumb: BreadcrumbTheme::build(|bc| {
+                bc.text = TextTier::Callout;
+                bc.separator = "\u{203A}".to_owned();
+                bc.gap = 4.0;
+            }),
+            status_bar: StatusBarTheme::build(|sb| {
+                sb.height = 24.0;
+                sb.background = Some(p.background);
+                sb.border_width = 1.0;
+                sb.border_color = Some(p.divider);
+                sb.text_color = Some(p.text_secondary);
+                sb.padding_horizontal = 10.0;
+                sb.text = TextTier::Caption;
+                sb.item_gap = 10.0;
+                sb.material = None;
+            }),
+            tooltip: TooltipTheme::build(|tt| {
+                tt.background = Some(p.elevated);
+                tt.text_color = Some(p.text_primary);
+                tt.text = TextTier::Caption;
+                tt.padding_horizontal = 8.0;
+                tt.padding_vertical = 4.0;
+                tt.corner_radius = ctrl_r;
+                tt.shadow_level = if is_hc {
                     ShadowLevel::None
                 } else {
                     ShadowLevel::Sm
-                },
-                arrow_size: 5.0,
-                border_width: 1.0,
-                border_color: Some(p.border),
-                arrow_width: None,
-                material: None,
-            },
-            popover: PopoverTheme {
-                background: Some(p.elevated),
-                border_width: 1.0,
-                border_color: Some(p.border),
-                corner_radius: panel_r,
-                shadow_level: if is_hc {
+                };
+                tt.arrow_size = 5.0;
+                tt.border_width = 1.0;
+                tt.border_color = Some(p.border);
+                tt.arrow_width = None;
+                tt.material = None;
+            }),
+            popover: PopoverTheme::build(|po| {
+                po.background = Some(p.elevated);
+                po.border_width = 1.0;
+                po.border_color = Some(p.border);
+                po.corner_radius = panel_r;
+                po.shadow_level = if is_hc {
                     ShadowLevel::None
                 } else {
                     ShadowLevel::Md
-                },
-                padding: 8.0,
-                ..PopoverTheme::default()
-            },
-            shortcut: ShortcutTheme {
-                text: TextTier::Caption,
-                overlay_title: TextTier::Subtitle,
-                text_color: Some(p.text_tertiary),
-                overlay_width: 360.0,
-                overlay_padding: 20.0,
-                overlay_row_height: 28.0,
-                overlay_row_gap: 2.0,
-            },
-            drag: DragTheme {
-                preview_opacity: 0.78,
-                drop_highlight_color: Some(p.accent),
-                drop_highlight_border_width: 2.0,
-                drop_highlight_background_alpha: 0.14,
-                drop_highlight_glow: if is_hc { 0.0 } else { 6.0 },
-                invalid_indicator_color: Some(p.error),
-                source_drag_scale: 0.98,
-                source_drag_opacity: 0.65,
-            },
-            dialog: DialogTheme {
-                width: 420.0,
-                padding: 16.0,
-                title_text: TextTier::Subtitle,
-                body_text: TextTier::Body,
-                corner_radius: panel_r,
-                button_gap: 8.0,
-                section_gap: 14.0,
-                shadow: shadow_lg.softness,
-                background: Some(p.elevated),
-                title_color: Some(p.text_primary),
-                body_color: Some(p.text_secondary),
-                border_color: Some(p.border),
-                border_width: 1.0,
-                material: None,
-            },
+                };
+                po.padding = 8.0;
+            }),
+            shortcut: ShortcutTheme::build(|sc| {
+                sc.text = TextTier::Caption;
+                sc.overlay_title = TextTier::Subtitle;
+                sc.text_color = Some(p.text_tertiary);
+                sc.overlay_width = 360.0;
+                sc.overlay_padding = 20.0;
+                sc.overlay_row_height = 28.0;
+                sc.overlay_row_gap = 2.0;
+            }),
+            drag: DragTheme::build(|dg| {
+                dg.preview_opacity = 0.78;
+                dg.drop_highlight_color = Some(p.accent);
+                dg.drop_highlight_border_width = 2.0;
+                dg.drop_highlight_background_alpha = 0.14;
+                dg.drop_highlight_glow = if is_hc { 0.0 } else { 6.0 };
+                dg.invalid_indicator_color = Some(p.error);
+                dg.source_drag_scale = 0.98;
+                dg.source_drag_opacity = 0.65;
+            }),
+            dialog: DialogTheme::build(|dl| {
+                dl.width = 420.0;
+                dl.padding = 16.0;
+                dl.title_text = TextTier::Subtitle;
+                dl.body_text = TextTier::Body;
+                dl.corner_radius = panel_r;
+                dl.button_gap = 8.0;
+                dl.section_gap = 14.0;
+                dl.shadow = shadow_lg.softness;
+                dl.background = Some(p.elevated);
+                dl.title_color = Some(p.text_primary);
+                dl.body_color = Some(p.text_secondary);
+                dl.border_color = Some(p.border);
+                dl.border_width = 1.0;
+                dl.material = None;
+            }),
             code_editor,
         }
     }
@@ -1080,31 +1068,25 @@ impl LatticeTheme {
         let mult = if variant.is_dark() { 2.4 } else { 1.0 };
         match level {
             ShadowLevel::None => ShadowPreset::NONE,
-            ShadowLevel::Xs => ShadowPreset {
-                softness: 1.5,
-                color: Color::srgba(0.02, 0.05, 0.10, 0.08 * mult),
-                offset: [0.0, 0.5],
-            },
-            ShadowLevel::Sm => ShadowPreset {
-                softness: 3.0,
-                color: Color::srgba(0.02, 0.05, 0.10, 0.10 * mult),
-                offset: [0.0, 1.0],
-            },
-            ShadowLevel::Md => ShadowPreset {
-                softness: 6.0,
-                color: Color::srgba(0.02, 0.05, 0.10, 0.13 * mult),
-                offset: [0.0, 2.0],
-            },
-            ShadowLevel::Lg => ShadowPreset {
-                softness: 12.0,
-                color: Color::srgba(0.02, 0.05, 0.10, 0.16 * mult),
-                offset: [0.0, 4.0],
-            },
-            ShadowLevel::Xl => ShadowPreset {
-                softness: 18.0,
-                color: Color::srgba(0.02, 0.05, 0.10, 0.20 * mult),
-                offset: [0.0, 6.0],
-            },
+            ShadowLevel::Xs => {
+                ShadowPreset::new(1.5, Color::srgba(0.02, 0.05, 0.10, 0.08 * mult), [0.0, 0.5])
+            }
+            ShadowLevel::Sm => {
+                ShadowPreset::new(3.0, Color::srgba(0.02, 0.05, 0.10, 0.10 * mult), [0.0, 1.0])
+            }
+            ShadowLevel::Md => {
+                ShadowPreset::new(6.0, Color::srgba(0.02, 0.05, 0.10, 0.13 * mult), [0.0, 2.0])
+            }
+            ShadowLevel::Lg => ShadowPreset::new(
+                12.0,
+                Color::srgba(0.02, 0.05, 0.10, 0.16 * mult),
+                [0.0, 4.0],
+            ),
+            ShadowLevel::Xl => ShadowPreset::new(
+                18.0,
+                Color::srgba(0.02, 0.05, 0.10, 0.20 * mult),
+                [0.0, 6.0],
+            ),
             _ => ShadowPreset::NONE,
         }
     }
@@ -1252,11 +1234,11 @@ impl Theme for LatticeTheme {
     }
 
     fn density(&self) -> Density {
-        Density {
-            scale: 1.0,
-            min_target_size: 24.0,
-            text: TextDensity::Compact,
-        }
+        Density::build(|d| {
+            d.scale = 1.0;
+            d.min_target_size = 24.0;
+            d.text = TextDensity::Compact;
+        })
     }
 
     fn control_shape(&self) -> ControlShape {
@@ -1291,11 +1273,11 @@ impl Theme for LatticeTheme {
 
     fn type_scale(&self) -> TypeScale {
         let neutral = TypeRamp::neutral();
-        TypeScale {
-            body_weight: 400,
-            heading_weight: 600,
-            label_weight: 500,
-            ramp: neutral
+        TypeScale::build(|ts| {
+            ts.body_weight = 400;
+            ts.heading_weight = 600;
+            ts.label_weight = 500;
+            ts.ramp = neutral
                 .with_size(TextTier::Display, 24.0)
                 .with_size(TextTier::Title, 18.0)
                 .with_size(TextTier::Subtitle, 16.0)
@@ -1305,15 +1287,15 @@ impl Theme for LatticeTheme {
                 .with_size(TextTier::Control, 12.0)
                 .with_size(TextTier::Callout, 11.5)
                 .with_size(TextTier::Caption, 11.0)
-                .with_size(TextTier::Footnote, 10.0),
-        }
+                .with_size(TextTier::Footnote, 10.0);
+        })
     }
 
     fn motion_profile(&self) -> MotionProfile {
-        MotionProfile {
-            spring_duration: Duration::from_millis(180),
-            spring_bounce: 0.0,
-        }
+        MotionProfile::build(|m| {
+            m.spring_duration = Duration::from_millis(180);
+            m.spring_bounce = 0.0;
+        })
     }
 
     fn shadow_preset(&self, level: ShadowLevel) -> ShadowPreset {
@@ -1330,14 +1312,13 @@ pub fn apply_theme(
     accent: Option<Color>,
     custom_source: Option<(&str, &str)>,
 ) -> AppliedTheme {
-    lumina_ui::set_preference_overrides(PreferenceOverrides {
-        color_scheme: Some(if dark_mode {
+    lumina_ui::set_preference_overrides(PreferenceOverrides::new().with_color_scheme(
+        if dark_mode {
             ColorScheme::Dark
         } else {
             ColorScheme::Light
-        }),
-        ..Default::default()
-    });
+        },
+    ));
 
     let mut error: Option<String> = None;
     let mut use_lattice_stage = false;
