@@ -6199,10 +6199,15 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     }
 
     // Clean plain-language card for the GPU-accelerated unified streaming computer + coupled SRAM
-    // (avoids flooding the sidebar with internal Beneš / zero-clamp control pins).
-    let is_streaming_computer_preset = {
+    // and the 102,400-rod wafer-scale GPU compute benchmark (avoids flooding the sidebar with
+    // thousands of per-tile output badges that crush UI layout).
+    let (is_streaming_computer_preset, is_gpu_fabric_preset) = {
         let st = state.borrow();
-        st.custom_circuit_spec.is_none() && st.preset == WorkbenchCircuit::StreamingComputerSram
+        let is_builtin = st.custom_circuit_spec.is_none();
+        (
+            is_builtin && st.preset == WorkbenchCircuit::StreamingComputerSram,
+            is_builtin && st.preset == WorkbenchCircuit::GpuFabric100k,
+        )
     };
     if is_streaming_computer_preset {
         return vstack([
@@ -6212,6 +6217,21 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .build(),
             badge("Press P to assemble & step EXCH / XORL programs")
                 .variant(BadgeVariant::Default)
+                .build(),
+        ])
+        .gap(Space::Xs)
+        .build()
+        .fill_width();
+    }
+    if is_gpu_fabric_preset {
+        return vstack([
+            alert("6,400 parallel 16-rod shift-register tiles")
+                .variant(AlertVariant::Info)
+                .compact()
+                .build(),
+            label("Wafer-scale GPU compute benchmark. Zoom in to inspect individual 16-rod tiles and moving brass steric knobs.")
+                .caption()
+                .secondary()
                 .build(),
         ])
         .gap(Space::Xs)
@@ -6333,7 +6353,9 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 .with_style(|s| s.flex_shrink(0.0)),
         );
 
-        for out in output_buses {
+        const MAX_VISIBLE_OUTPUT_BUSES: usize = 16;
+        let hidden_buses = output_buses.len().saturating_sub(MAX_VISIBLE_OUTPUT_BUSES);
+        for out in output_buses.into_iter().take(MAX_VISIBLE_OUTPUT_BUSES) {
             let OutputBusSnapshot {
                 port_name,
                 display_label,
@@ -6371,9 +6393,23 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
             );
         }
 
+        if hidden_buses > 0 {
+            sections.push(
+                label(format!("+ {hidden_buses} more output buses"))
+                    .caption()
+                    .tertiary()
+                    .build(),
+            );
+        }
+
         if !scalar_outputs.is_empty() {
-            let mut out_rows: Vec<View> = Vec::with_capacity(scalar_outputs.len());
-            for (port_name, val) in scalar_outputs {
+            const MAX_VISIBLE_SCALAR_OUTPUTS: usize = 16;
+            let hidden_scalars = scalar_outputs
+                .len()
+                .saturating_sub(MAX_VISIBLE_SCALAR_OUTPUTS);
+            let mut out_rows: Vec<View> =
+                Vec::with_capacity(scalar_outputs.len().min(MAX_VISIBLE_SCALAR_OUTPUTS));
+            for (port_name, val) in scalar_outputs.into_iter().take(MAX_VISIBLE_SCALAR_OUTPUTS) {
                 let meta = io_meta_map.get(&port_name);
                 let display = meta
                     .map(|m| m.label.clone())
@@ -6423,6 +6459,17 @@ fn build_circuit_controls(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
                 out_rows.push(Tooltip::new(tip).trigger(row).build());
             }
             sections.push(vstack(out_rows).gap(Space::Px(3.0)).build().fill_width());
+            if hidden_scalars > 0 {
+                sections.push(
+                    label(format!(
+                        "+ {} more outputs (filter in Rod List below)",
+                        format_thousands(hidden_scalars)
+                    ))
+                    .caption()
+                    .tertiary()
+                    .build(),
+                );
+            }
         }
     }
 

@@ -283,6 +283,9 @@ pub struct StericRenderer {
     opaque_instances: wgpu::Buffer,
     opaque_count: u32,
     opaque_instances_cpu: Vec<BoxInstance>,
+    knob_instances: wgpu::Buffer,
+    knob_count: u32,
+    knob_instances_cpu: Vec<BoxInstance>,
     pin_instances: wgpu::Buffer,
     pin_count: u32,
     pin_instances_cpu: Vec<BoxInstance>,
@@ -678,6 +681,12 @@ impl StericRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dummy_knob = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_knob"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let dummy_guide = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_dummy_guide"),
             size: std::mem::size_of::<BoxInstance>() as u64,
@@ -808,6 +817,9 @@ impl StericRenderer {
             opaque_instances: dummy_buf,
             opaque_count: 0,
             opaque_instances_cpu: Vec::new(),
+            knob_instances: dummy_knob,
+            knob_count: 0,
+            knob_instances_cpu: Vec::new(),
             pin_instances: dummy_pin,
             pin_count: 0,
             pin_instances_cpu: Vec::new(),
@@ -1092,11 +1104,8 @@ impl StericRenderer {
         }
 
         let high_density = spec.rods.len() > 16_000;
-        let mut opaque = Vec::with_capacity(if high_density {
-            spec.rods.len()
-        } else {
-            spec.rods.len() + spec.knobs.len()
-        });
+        let mut opaque = Vec::with_capacity(spec.rods.len());
+        let mut knob_insts = Vec::with_capacity(spec.knobs.len());
 
         for (rod_idx, rod) in spec.rods.iter().enumerate() {
             let axis_bits = match rod.axis {
@@ -1159,50 +1168,53 @@ impl StericRenderer {
             });
         }
 
-        if !high_density {
-            for knob in &spec.knobs {
-                let Some(rod) = spec.rods.get(knob.rod) else {
-                    continue;
-                };
-                let axis_bits = match rod.axis {
-                    Axis::X => 0_u32,
-                    Axis::Y => 1_u32,
-                    Axis::Z => 2_u32,
-                };
-                let role_bits = match rod.role {
-                    RodRole::Input => 0_u32,
-                    RodRole::Logic => 1_u32,
-                    RodRole::Output => 2_u32,
-                    RodRole::ClockBar => 3_u32,
-                };
-                let motion_bits = match rod.motion {
-                    MotionKind::Linear(_) => 0_u32,
-                    MotionKind::Rotary { .. } => 1_u32,
-                    MotionKind::ParallelCrank { .. } => 2_u32,
-                };
-                let phase_bits = (rod.phase as u32) & 15;
-                let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
-                // kind = 1 (Knob)
-                let meta = axis_bits
-                    | (1 << 4)
-                    | (role_bits << 8)
-                    | (phase_bits << 12)
-                    | (motion_bits << 16)
-                    | explode_bits;
-                let center = [
-                    rod.origin[0] + knob.local_offset[0],
-                    rod.origin[1] + knob.local_offset[1],
-                    rod.origin[2] + knob.local_offset[2],
-                ];
-                opaque.push(BoxInstance {
-                    base_center: center,
-                    size: knob.size,
-                    meta,
-                    rod_id: knob.rod as u32,
-                    extra: 0.0,
-                });
-            }
+        // Always upload steric interlock knobs into a dedicated buffer so even >16k-rod CPUs
+        // and wafer fabrics show physically touching brass knobs automatically when zoomed in
+        // while staying zero-cost at overview distance (`camera.distance > 180.0`).
+        for knob in &spec.knobs {
+            let Some(rod) = spec.rods.get(knob.rod) else {
+                continue;
+            };
+            let axis_bits = match rod.axis {
+                Axis::X => 0_u32,
+                Axis::Y => 1_u32,
+                Axis::Z => 2_u32,
+            };
+            let role_bits = match rod.role {
+                RodRole::Input => 0_u32,
+                RodRole::Logic => 1_u32,
+                RodRole::Output => 2_u32,
+                RodRole::ClockBar => 3_u32,
+            };
+            let motion_bits = match rod.motion {
+                MotionKind::Linear(_) => 0_u32,
+                MotionKind::Rotary { .. } => 1_u32,
+                MotionKind::ParallelCrank { .. } => 2_u32,
+            };
+            let phase_bits = (rod.phase as u32) & 15;
+            let explode_bits = rod_explode_layer(rod) << EXPLODE_LAYER_SHIFT;
+            // kind = 1 (Knob)
+            let meta = axis_bits
+                | (1 << 4)
+                | (role_bits << 8)
+                | (phase_bits << 12)
+                | (motion_bits << 16)
+                | explode_bits;
+            let center = [
+                rod.origin[0] + knob.local_offset[0],
+                rod.origin[1] + knob.local_offset[1],
+                rod.origin[2] + knob.local_offset[2],
+            ];
+            knob_insts.push(BoxInstance {
+                base_center: center,
+                size: knob.size,
+                meta,
+                rod_id: knob.rod as u32,
+                extra: 0.0,
+            });
+        }
 
+        if !high_density {
             // Emit precision top-mounted brass actuator engagement lugs on every input rod so
             // the overhead Stewart Platform hexapod's stylus visibly contacts each physical switch.
             for (rod_idx, rod) in spec.rods.iter().enumerate() {
@@ -1224,7 +1236,7 @@ impl StericRenderer {
                 let lug_base = rod_actuator_lug_base(rod);
                 let meta =
                     axis_bits | (1 << 4) | (phase_bits << 12) | (motion_bits << 16) | explode_bits;
-                opaque.push(BoxInstance {
+                knob_insts.push(BoxInstance {
                     base_center: [lug_base[0] as f32, lug_base[1] as f32, lug_base[2] as f32],
                     size: [0.28, 0.28, 0.54],
                     meta,
@@ -1313,6 +1325,10 @@ impl StericRenderer {
         self.opaque_instances =
             upload_instances(&self.device, &self.queue, "steric_opaque", &opaque);
         self.opaque_instances_cpu = opaque;
+        self.knob_count = knob_insts.len() as u32;
+        self.knob_instances =
+            upload_instances(&self.device, &self.queue, "steric_knobs", &knob_insts);
+        self.knob_instances_cpu = knob_insts;
         self.pin_count = pins.len() as u32;
         self.pin_instances = upload_instances(&self.device, &self.queue, "steric_pins", &pins);
         self.pin_instances_cpu = pins;
@@ -1396,12 +1412,20 @@ impl StericRenderer {
             }
         };
         update_vec(&mut self.opaque_instances_cpu);
+        update_vec(&mut self.knob_instances_cpu);
         update_vec(&mut self.pin_instances_cpu);
         if !self.opaque_instances_cpu.is_empty() {
             self.queue.write_buffer(
                 &self.opaque_instances,
                 0,
                 bytemuck::cast_slice(&self.opaque_instances_cpu),
+            );
+        }
+        if !self.knob_instances_cpu.is_empty() {
+            self.queue.write_buffer(
+                &self.knob_instances,
+                0,
+                bytemuck::cast_slice(&self.knob_instances_cpu),
             );
         }
         if !self.pin_instances_cpu.is_empty() {
@@ -1527,6 +1551,20 @@ impl StericRenderer {
                     pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
                     pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
+                }
+                if self.knob_count > 0
+                    && (self.knob_count <= 16_000 || self.camera.distance <= 180.0)
+                {
+                    let mesh = if self.knob_count > 16_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.knob_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.knob_count);
                 }
                 if self.pin_count > 0 {
                     pass.set_pipeline(&self.cad_pipeline);
@@ -3063,6 +3101,21 @@ impl StericRenderer {
                     pass.set_vertex_buffer(1, self.opaque_instances.slice(..));
                     pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..mesh.index_count, 0, 0..self.opaque_count);
+                }
+
+                if self.knob_count > 0
+                    && (self.knob_count <= 16_000 || self.camera.distance <= 180.0)
+                {
+                    let mesh = if self.knob_count > 16_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.knob_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.knob_count);
                 }
 
                 if self.pin_count > 0 {

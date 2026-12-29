@@ -855,20 +855,25 @@ pub fn synthesize_rev_sram(
         0.0
     };
 
-    // DRC-clean geometric strides:
-    // - Each (even X, odd Y) column pair occupies `col_stride = 4.0 * pitch` along X.
-    // - Each bit-lane occupies `lane_stride = 4.0 * pitch` along Y (two rails at +0 and +pitch,
-    //   odd Y-rods span 2.4 stroke cleanly inside [lane_y - 0.3, lane_y + 2.1], well inside 4*pitch = 4.8).
-    let col_stride = 4.0 * pitch;
-    let lane_stride = 4.5 * pitch;
-    let rod_len = 2.4_f32;
+    // Physically interlocking 2-Tier 3D ring strides:
+    // - Each bit-lane uses 4 ping-pong X-tracks (`(0, 2)` for even columns, `(1, 3)` for odd
+    //   columns) plus 1 gap track (`lane_stride = 5.0 * pitch`) so adjacent even stages cross
+    //   each odd stage's Y-rods at true orthogonal `(x_cross, y_cross)` intersections with zero
+    //   same-track body collisions!
+    // - Each odd stage occupies `col_stride = 3.0 * pitch` along X (`x_p` at +0, `x_n` at +pitch).
+    let col_stride = 3.0 * pitch;
+    let lane_stride = 5.0 * pitch;
+    let min_rod_len = 2.4_f32;
+    let min_w = rules.rod_cross_section[0]
+        .min(rules.rod_cross_section[1])
+        .max(1.0e-4);
+    let max_single_len = (rules.max_slenderness_single_seg * min_w - 0.5).max(3.5);
 
     let total_rods = bits * stages_per_lane * 2;
     let mut rods: Vec<RodSpec> = Vec::with_capacity(total_rods);
-    let mut knobs: Vec<KnobSpec> = Vec::with_capacity(total_rods * 2);
+    let mut local_knobs: Vec<Vec<(f32, f32, [f32; 3])>> = Vec::with_capacity(total_rods);
     let mut drives: Vec<ClockDriveSpec> = Vec::with_capacity(total_rods);
     let mut interlocks: Vec<InterlockSpec> = Vec::with_capacity(total_rods);
-    let mut guides: Vec<GuideSpec> = Vec::with_capacity(total_rods);
 
     let mut lane_stage_rods: Vec<Vec<(usize, usize)>> = Vec::with_capacity(bits);
     let mut dual_rail_pairs: Vec<(usize, usize)> = Vec::with_capacity(bits * stages_per_lane);
@@ -895,18 +900,19 @@ pub fn synthesize_rev_sram(
             let col_x = (col_idx as f32) * col_stride;
 
             let (axis, orig_p, orig_n) = if is_even {
-                // Even stage: X-axis dual-rail rods at `z = tier_z`.
+                // Even stage: X-axis dual-rail rods ping-ponging between tracks `(0, 2)` and `(1, 3)`.
+                let pp = ((s / 2) % 2) as f32;
                 (
                     Axis::X,
-                    [col_x, base_y, tier_z],
-                    [col_x, base_y + pitch, tier_z],
+                    [col_x, base_y + pp * pitch, tier_z],
+                    [col_x, base_y + (pp + 2.0) * pitch, tier_z],
                 )
             } else {
-                // Odd stage: Y-axis dual-rail rods at `z = tier_z + layer_z`.
+                // Odd stage: Y-axis dual-rail rods at `x_p = col_x`, `x_n = col_x + pitch`.
                 (
                     Axis::Y,
-                    [col_x + pitch, base_y - 0.25, tier_z + layer_z],
-                    [col_x + 2.0 * pitch, base_y - 0.25, tier_z + layer_z],
+                    [col_x, base_y, tier_z + layer_z],
+                    [col_x + pitch, base_y, tier_z + layer_z],
                 )
             };
 
@@ -927,7 +933,7 @@ pub fn synthesize_rev_sram(
                     axis,
                     phase,
                     origin,
-                    rod_len,
+                    min_rod_len,
                     scale,
                 );
                 r.cross_section = rules.rod_cross_section;
@@ -940,28 +946,7 @@ pub fn synthesize_rev_sram(
                     None
                 };
                 rods.push(r);
-
-                let g_size = match axis {
-                    Axis::X => [rod_len + 1.0, 0.52, 0.14],
-                    Axis::Y => [0.52, rod_len + 1.0, 0.14],
-                    Axis::Z => [0.52, 0.14, rod_len + 1.0],
-                };
-                let g_z = match axis {
-                    Axis::X => origin[2] - 0.28,
-                    Axis::Y => origin[2] + 0.28,
-                    Axis::Z => origin[2],
-                };
-                let g_center = match axis {
-                    Axis::X => [origin[0] + 0.5 * rod_len + 0.5, origin[1], g_z],
-                    Axis::Y => [origin[0], origin[1] + 0.5 * rod_len + 0.5, g_z],
-                    Axis::Z => [origin[0], origin[1], origin[2] + 0.5 * rod_len],
-                };
-                if options.material != MaterialPreset::SiliconMemsUm {
-                    guides.push(GuideSpec {
-                        center: g_center,
-                        size: g_size,
-                    });
-                }
+                local_knobs.push(Vec::new());
 
                 drives.push(ClockDriveSpec {
                     rod: id,
@@ -987,52 +972,35 @@ pub fn synthesize_rev_sram(
             dual_rail_pairs.push((p_id, n_id));
         }
 
-        // Wire symmetric mutual-exclusion steric locks along the closed ring:
-        // Stage `s` -> Stage `(s + 1) % stages_per_lane` (pos blocks next_neg; neg blocks next_pos).
+        // Wire symmetric mutual-exclusion steric locks at true orthogonal `(x_cross, y_cross)`
+        // intersections along the closed 2-Tier ring (`s -> (s + 1) % stages_per_lane`).
+        let k_size = [0.24_f32, 0.24, 0.15];
         for s in 0..stages_per_lane {
             let next_s = (s + 1) % stages_per_lane;
             let (p_cur, n_cur) = stage_pairs[s];
             let (p_nxt, n_nxt) = stage_pairs[next_s];
 
-            let crosses_z = (s + 1 == half_stages) || (s + 1 == stages_per_lane);
-            let is_tier1 = s >= half_stages;
-            let anchor_z = if crosses_z {
-                z_coupler_count += 2;
-                0.5 * (layer_z + TIER1_Z_OFFSET)
-            } else if is_tier1 {
-                TIER1_Z_OFFSET + knob_z
-            } else {
-                knob_z
-            };
-
-            let col_idx = if !is_tier1 {
-                s / 2
-            } else {
-                pairs_per_tier - 1 - ((s - half_stages) / 2)
-            };
-            let anchor_x = (col_idx as f32) * col_stride + 1.5 * pitch;
-
-            for &(a, b_rod, y_off) in &[(p_cur, n_nxt, 0.0_f32), (n_cur, p_nxt, pitch)] {
-                let anchor = [anchor_x, base_y + y_off, anchor_z];
-                let k_size = [0.28_f32, 0.28, 0.22];
-                knobs.push(KnobSpec {
-                    rod: a,
-                    local_offset: if rods[a].axis == Axis::X {
-                        [0.5 * rod_len, 0.0, 0.5 * knob_z]
-                    } else {
-                        [0.0, 0.5 * rod_len, -0.5 * knob_z]
-                    },
-                    size: k_size,
-                });
-                knobs.push(KnobSpec {
-                    rod: b_rod,
-                    local_offset: if rods[b_rod].axis == Axis::X {
-                        [0.5 * rod_len, 0.0, 0.5 * knob_z]
-                    } else {
-                        [0.0, 0.5 * rod_len, -0.5 * knob_z]
-                    },
-                    size: k_size,
-                });
+            for &(a, b_rod) in &[(p_cur, n_nxt), (n_cur, p_nxt)] {
+                let (x_rod, y_rod) = if rods[a].axis == Axis::X {
+                    (a, b_rod)
+                } else {
+                    (b_rod, a)
+                };
+                let x_cross = rods[y_rod].origin[0];
+                let y_cross = rods[x_rod].origin[1];
+                let zx = rods[x_rod].origin[2];
+                let zy = rods[y_rod].origin[2];
+                let crosses_z = (zy - zx).abs() > layer_z + 0.25;
+                let anchor_z = if crosses_z {
+                    z_coupler_count += 1;
+                    0.5 * (zx + zy)
+                } else {
+                    zx + knob_z
+                };
+                let dz_x = (anchor_z - zx).clamp(-knob_z, knob_z);
+                let dz_y = (anchor_z - zy).clamp(-knob_z, knob_z);
+                local_knobs[x_rod].push((x_cross, dz_x, k_size));
+                local_knobs[y_rod].push((y_cross, dz_y, k_size));
                 interlocks.push(InterlockSpec {
                     rod_a: a,
                     seg_a: 0,
@@ -1043,13 +1011,107 @@ pub fn synthesize_rev_sram(
                     bevel_radius: 0.22,
                     stiffness_npm: 480.0 * k0,
                     pressure_angle_rad: 0.0,
-                    world_anchor: anchor,
+                    world_anchor: [x_cross, y_cross, anchor_z],
                 });
             }
         }
 
         lane_stage_rods.push(stage_pairs);
     }
+
+    // Size every rod tightly across its actual interlock crossings, emit matched knobs & guides,
+    // and auto-segment long rods for 0 slenderness warnings.
+    let mut knobs: Vec<KnobSpec> = Vec::with_capacity(interlocks.len() * 2);
+    let mut guides: Vec<GuideSpec> = Vec::with_capacity(total_rods);
+    for (rod_idx, k_list) in local_knobs.iter().enumerate() {
+        let rod = &mut rods[rod_idx];
+        let is_x = rod.axis == Axis::X;
+        let mut lo = f32::INFINITY;
+        let mut hi = f32::NEG_INFINITY;
+        for &(c, _, _) in k_list {
+            lo = lo.min(c);
+            hi = hi.max(c);
+        }
+        if !lo.is_finite() {
+            lo = 0.0;
+            hi = 0.0;
+        }
+        let mut body_min = lo - 0.55;
+        let mut body_max = hi + 0.55;
+        if body_max - body_min < min_rod_len {
+            let mid = 0.5 * (body_min + body_max);
+            body_min = mid - 0.5 * min_rod_len;
+            body_max = mid + 0.5 * min_rod_len;
+        }
+        let length = body_max - body_min;
+        rod.length = length;
+        if is_x {
+            rod.origin[0] = body_min;
+        } else {
+            rod.origin[1] = body_min;
+        }
+        rod.segments = if length > max_single_len { 2 } else { 1 };
+        rod.axial_stiffness_npm = 420.0 * k0;
+
+        for &(c, dz, ks) in k_list {
+            let off = c - body_min;
+            let local_offset = if is_x { [off, 0.0, dz] } else { [0.0, off, dz] };
+            knobs.push(KnobSpec {
+                rod: rod_idx,
+                local_offset,
+                size: ks,
+            });
+        }
+
+        if options.material != MaterialPreset::SiliconMemsUm {
+            let g_z = if is_x {
+                rod.origin[2] - 0.28
+            } else {
+                rod.origin[2] + 0.28
+            };
+            let guide = if is_x {
+                GuideSpec {
+                    center: [rod.origin[0] + 0.5 * length + 0.5, rod.origin[1], g_z],
+                    size: [length + 1.0, 0.52, 0.14],
+                }
+            } else {
+                GuideSpec {
+                    center: [rod.origin[0], rod.origin[1] + 0.5 * length + 0.5, g_z],
+                    size: [0.52, length + 1.0, 0.14],
+                }
+            };
+            guides.push(guide);
+        }
+    }
+
+    let mut split_drives: Vec<ClockDriveSpec> = Vec::with_capacity(drives.len() * 2);
+    for d in drives {
+        let segs = rods[d.rod].segments.max(1);
+        let seg_k = d.stiffness_npm / (segs as f64);
+        for seg in 0..segs {
+            let mut sd = d.clone();
+            sd.segment = seg;
+            sd.stiffness_npm = seg_k;
+            split_drives.push(sd);
+        }
+    }
+    let seg_for = |r: &RodSpec, anchor: [f32; 3]| -> usize {
+        if r.segments <= 1 {
+            return 0;
+        }
+        let (coord, orig) = if r.axis == Axis::X {
+            (anchor[0], r.origin[0])
+        } else {
+            (anchor[1], r.origin[1])
+        };
+        let frac = ((coord - orig) / r.length.max(1.0e-4)).clamp(0.0, 0.999);
+        ((frac * (r.segments as f32)) as usize).min(r.segments - 1)
+    };
+    for il in &mut interlocks {
+        il.seg_a = seg_for(&rods[il.rod_a], il.world_anchor);
+        il.seg_b = seg_for(&rods[il.rod_b], il.world_anchor);
+    }
+    let drives = split_drives;
 
     // Collect per-word readout rod maps at phase `φ7` of each 8-stage word slot.
     let mut word_readout_rods = Vec::with_capacity(words);
