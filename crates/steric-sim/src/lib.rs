@@ -37,7 +37,10 @@ pub use calibrate::{
 pub use checkpoint::{
     EntropyScrubConfig, EntropyScrubTracker, ScrubGroup, ScrubReport, syndrome_landauer_kt,
 };
-pub use clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
+pub use clock::{
+    CamFollowerSpec, CamWedgeDiagnostic, ClockChannel, ClockDriveMode, ClockSchedule,
+    ClockTopology, ClockTrainDiagnostics, ClockTrainPhysicsMode,
+};
 #[cfg(feature = "gpu")]
 pub use gpu::{GpuRodRenderState, GpuSimError, GpuSimWorld, GpuWorldState, PHYSICS_WGSL};
 pub use hexapod::{

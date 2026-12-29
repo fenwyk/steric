@@ -117,7 +117,10 @@ impl FastRng {
 use crate::checkpoint::{
     ScrubGroup, ScrubReport, evaluate_scrub_plan, kt_to_reduced, syndrome_landauer_kt,
 };
-use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule};
+use crate::clock::{
+    CamFollowerSpec, CamWedgeDiagnostic, ClockChannel, ClockDriveMode, ClockSchedule,
+    ClockTrainDiagnostics, ClockTrainPhysicsMode,
+};
 use crate::hexapod::{HexapodRuntime, HexapodSnapshot, HexapodSpec};
 use crate::mechanisms::{MechanismRuntime, MechanismSnapshot};
 use crate::model::{CircuitSpec, DriveKind, Regime, RodRole};
@@ -231,19 +234,41 @@ pub struct EnergyTelemetry {
     /// Coupled hexapod actuator compliant strut spring potential energy.
     #[serde(default)]
     pub u_actuator: f64,
+    /// Physical lumped clock-bar kinetic energy (`0.0` in `IdealSpring` mode).
+    #[serde(default)]
+    pub clock_bar_kinetic: f64,
+    /// Cam-to-follower contact & return-spring potential energy (`0.0` in `IdealSpring` mode).
+    #[serde(default)]
+    pub u_cam: f64,
+    /// Cumulative heat dissipated in cam-follower sliding & guideway friction (`0.0` in `IdealSpring` mode).
+    #[serde(default)]
+    pub clock_train_dissipation: f64,
+    /// Instantaneous maximum physical bar tracking lag `max |b_c - s_c(theta)|` in stroke units.
+    #[serde(default)]
+    pub max_clock_skew_strokes: f64,
 }
 
 impl EnergyTelemetry {
     /// Total potential energy `U`.
     #[must_use]
     pub fn potential(self) -> f64 {
-        self.u_axial + self.u_detent + self.u_stop + self.u_clock + self.u_steric + self.u_actuator
+        self.u_axial
+            + self.u_detent
+            + self.u_stop
+            + self.u_clock
+            + self.u_steric
+            + self.u_actuator
+            + self.u_cam
     }
 
-    /// Total mechanical energy `E = K_rods + K_flywheel + K_actuator + U`.
+    /// Total mechanical energy `E = K_rods + K_flywheel + K_actuator + K_clock_bars + U`.
     #[must_use]
     pub fn mechanical(self) -> f64 {
-        self.kinetic + self.flywheel_kinetic + self.actuator_kinetic + self.potential()
+        self.kinetic
+            + self.flywheel_kinetic
+            + self.actuator_kinetic
+            + self.clock_bar_kinetic
+            + self.potential()
     }
 
     /// Fraction of peak flywheel-injected spring energy recycled back into the flywheel (`[0, 1]`).
@@ -263,7 +288,8 @@ impl EnergyTelemetry {
         (self.mechanical() - self.initial_mechanical)
             - (self.cumulative_clock_work + self.external_drive_work
                 - self.cumulative_dissipation
-                - self.flywheel_bearing_loss)
+                - self.flywheel_bearing_loss
+                - self.clock_train_dissipation)
     }
 }
 
@@ -321,6 +347,26 @@ struct CompiledDrive {
     kind: DriveKind,
     constant_target: f64,
     stiffness: f64,
+    /// Index into `SimWorld::clock_bars` when `ClockTrainPhysicsMode::PhysicalCamLumped` is active.
+    bar_idx: Option<usize>,
+}
+
+/// Physical lumped rigid `ClockBar` DOF driven by cam-to-follower contact (Level-2 M1).
+#[derive(Debug, Clone, Copy)]
+struct ClockBarRuntime {
+    phase: usize,
+    channel: ClockChannel,
+    q: f64,
+    v: f64,
+    f_cons: f64,
+    mass: f64,
+    inv_mass: f64,
+    f_cam_normal: f64,
+    tan_alpha: f64,
+    cam_r_eff: f64,
+    ds_dtheta: f64,
+    stuck: bool,
+    wedged: bool,
 }
 
 /// Internal compiled steric interlock.
@@ -437,6 +483,11 @@ pub struct SimWorld {
     // Optional tactile virtual-spring mouse handle ("Poke" tool).
     poke_handle: Option<PokeHandle>,
 
+    // Optional Level-2 physical cam-follower lumped clock bars (`IdealSpring` => empty).
+    clock_bars: Vec<ClockBarRuntime>,
+    clock_train_substeps: u32,
+    clock_train_diag: ClockTrainDiagnostics,
+
     trace: VecDeque<TraceFrame>,
     trace_capacity: usize,
     trace_stride: u64,
@@ -534,6 +585,7 @@ impl SimWorld {
                 kind: d.kind,
                 constant_target: d.constant_target,
                 stiffness: scale.stiffness_to_reduced(d.stiffness_npm),
+                bar_idx: None,
             });
         }
 
@@ -687,6 +739,9 @@ impl SimWorld {
             saved_input_detents: Vec::new(),
             mechanisms: Vec::new(),
             poke_handle: None,
+            clock_bars: Vec::new(),
+            clock_train_substeps: 1,
+            clock_train_diag: ClockTrainDiagnostics::default(),
             trace: VecDeque::with_capacity(512),
             trace_capacity: 512,
             trace_stride: 10,
@@ -711,16 +766,87 @@ impl SimWorld {
                 )
             })
             .collect();
+        world.rebuild_clock_bars_at_current_phase();
         world.evaluate_forces_and_potentials(0.0);
         world.energy.kinetic = world.compute_kinetic();
         world.energy.flywheel_kinetic =
             0.5 * world.fw_inertia_red * world.fw_omega * world.fw_omega;
         world.energy.actuator_kinetic = world.compute_actuator_kinetic();
+        world.energy.clock_bar_kinetic = world.compute_clock_bar_kinetic();
         world.energy.initial_mechanical = world.energy.mechanical();
         world.energy.cumulative_clock_work = 0.0;
         world.energy.external_drive_work = 0.0;
         world.record_trace_frame();
         Ok(world)
+    }
+
+    fn compute_clock_bar_kinetic(&self) -> f64 {
+        let mut k = 0.0;
+        for bar in &self.clock_bars {
+            k += 0.5 * bar.mass * bar.v * bar.v;
+        }
+        k
+    }
+
+    fn rebuild_clock_bars_at_current_phase(&mut self) {
+        self.clock_bars.clear();
+        for d in &mut self.drives {
+            d.bar_idx = None;
+        }
+        self.clock_train_substeps = 1;
+        self.clock_train_diag = ClockTrainDiagnostics::default();
+
+        let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode else {
+            return;
+        };
+
+        let u_now = self.current_cycle_fraction(self.time);
+        let mass = cam.bar_mass_rods.max(0.25);
+        let inv_mass = 1.0 / mass;
+        let k_cam = cam.contact_stiffness_k0.max(0.1);
+        let omega_cam = (k_cam / mass).sqrt();
+        if omega_cam * self.dt > 0.20 {
+            self.clock_train_substeps =
+                ((omega_cam * self.dt) / 0.18).ceil().clamp(1.0, 16.0) as u32;
+        }
+
+        for d in &mut self.drives {
+            if matches!(d.kind, DriveKind::ConstantTarget)
+                || matches!(d.channel, ClockChannel::DetentGate)
+            {
+                continue;
+            }
+            let existing = self
+                .clock_bars
+                .iter()
+                .position(|b| b.phase == d.phase && b.channel == d.channel);
+            let idx = if let Some(i) = existing {
+                i
+            } else {
+                let (s0, _) = self
+                    .clock
+                    .value_and_deriv_at_cycle_fraction(d.phase, d.channel, u_now);
+                self.clock_bars.push(ClockBarRuntime {
+                    phase: d.phase,
+                    channel: d.channel,
+                    q: s0,
+                    v: 0.0,
+                    f_cons: 0.0,
+                    mass,
+                    inv_mass,
+                    f_cam_normal: 0.0,
+                    tan_alpha: 0.0,
+                    cam_r_eff: (cam.base_radius_strokes.max(0.05) + s0).max(0.05),
+                    ds_dtheta: 0.0,
+                    stuck: false,
+                    wedged: false,
+                });
+                self.clock_bars.len() - 1
+            };
+            d.bar_idx = Some(idx);
+        }
+
+        self.clock_train_diag.active = true;
     }
 
     fn rebuild_thermostat_cache(&mut self) {
@@ -807,6 +933,13 @@ impl SimWorld {
     #[must_use]
     pub fn has_coupled_actuators(&self) -> bool {
         self.hexapod.is_some() || !self.mechanisms.is_empty()
+    }
+
+    /// Returns `true` when any coupled CPU-only physics subsystem (hexapod actuator, external
+    /// mechanisms, or Level-2 physical cam-follower clock train) is active.
+    #[must_use]
+    pub fn requires_cpu_solver(&self) -> bool {
+        self.has_coupled_actuators() || self.is_physical_clock_train()
     }
 
     /// Returns live solved snapshots of all coupled external nanomechanical assemblies.
@@ -1025,6 +1158,87 @@ impl SimWorld {
         self.clock.period_reduced = period_reduced.max(1.0e-6);
     }
 
+    /// Returns `true` when Level-2 physical cam-follower clock-train dynamics are active.
+    #[must_use]
+    pub fn is_physical_clock_train(&self) -> bool {
+        matches!(
+            self.clock.train_mode,
+            ClockTrainPhysicsMode::PhysicalCamLumped(_)
+        ) && !self.clock_bars.is_empty()
+    }
+
+    /// Switches the opt-in Level-2 clock-train physics mode live (e.g. toggling between
+    /// [`ClockTrainPhysicsMode::IdealSpring`] and [`ClockTrainPhysicsMode::PhysicalCamLumped`]),
+    /// seating physical clock bars at the current cam lift and re-closing First-Law accounting.
+    pub fn set_clock_train_mode(&mut self, mode: ClockTrainPhysicsMode) {
+        self.clock.train_mode = mode;
+        self.spec.clock.train_mode = mode;
+        self.rebuild_clock_bars_at_current_phase();
+        self.evaluate_forces_and_potentials(self.time);
+        self.energy.clock_bar_kinetic = self.compute_clock_bar_kinetic();
+        let res = self.energy.first_law_residual();
+        self.energy.initial_mechanical += res;
+    }
+
+    /// Live runtime diagnostics for opt-in Level-2 physical clock-train simulation.
+    #[must_use]
+    pub const fn clock_train_diagnostics(&self) -> ClockTrainDiagnostics {
+        self.clock_train_diag
+    }
+
+    /// Returns live simulated physical clock-bus rail displacements `0..8` (in stroke units) when
+    /// Level-2 physical cam-follower mode is active, or `None` in `IdealSpring` mode.
+    #[must_use]
+    pub fn clock_bar_displacements(&self) -> Option<[f32; 8]> {
+        if !self.is_physical_clock_train() {
+            return None;
+        }
+        let u_now = self.current_cycle_fraction(self.time);
+        let n = self.clock.num_phases().clamp(1, 8);
+        let mut out = [0.0_f32; 8];
+        for (p, slot) in out.iter_mut().enumerate().take(n) {
+            if let Some(main_bar) = self
+                .clock_bars
+                .iter()
+                .find(|b| b.phase == p && b.channel == ClockChannel::Main)
+            {
+                *slot = main_bar.q as f32;
+            } else {
+                // FourPhasePipelined uses distinct Push & Reset comb bars: map their physical lag
+                // directly onto the phase's Main rail displacement so wedging/backlash is visible.
+                let c_main = self
+                    .clock
+                    .value_and_deriv_at_cycle_fraction(p, ClockChannel::Main, u_now)
+                    .0;
+                let mut eff = c_main;
+                if let Some(push_bar) = self
+                    .clock_bars
+                    .iter()
+                    .find(|b| b.phase == p && b.channel == ClockChannel::Push)
+                {
+                    let s_push = self
+                        .clock
+                        .value_and_deriv_at_cycle_fraction(p, ClockChannel::Push, u_now)
+                        .0;
+                    eff -= (s_push - push_bar.q).max(0.0);
+                }
+                if let Some(reset_bar) = self
+                    .clock_bars
+                    .iter()
+                    .find(|b| b.phase == p && b.channel == ClockChannel::Reset)
+                {
+                    let s_reset = self
+                        .clock
+                        .value_and_deriv_at_cycle_fraction(p, ClockChannel::Reset, u_now)
+                        .0;
+                    eff += (s_reset - reset_bar.q).max(0.0);
+                }
+                *slot = eff.clamp(-0.1, 1.1) as f32;
+            }
+        }
+        Some(out)
+    }
+
     /// Updates the target displacement of any [`DriveKind::ConstantTarget`] drive on `rod`,
     /// crediting the exact step-change spring work to `cumulative_clock_work` so First-Law
     /// energy accounting remains exact across live interactive input toggles.
@@ -1051,15 +1265,22 @@ impl SimWorld {
         self.energy.kinetic = self.compute_kinetic();
         self.energy.flywheel_kinetic = 0.5 * self.fw_inertia_red * self.fw_omega * self.fw_omega;
         self.energy.actuator_kinetic = self.compute_actuator_kinetic();
+        self.energy.clock_bar_kinetic = self.compute_clock_bar_kinetic();
         self.energy.initial_mechanical = self.energy.mechanical();
         self.energy.cumulative_clock_work = 0.0;
         self.energy.cumulative_dissipation = 0.0;
         self.energy.flywheel_bearing_loss = 0.0;
+        self.energy.clock_train_dissipation = 0.0;
         self.energy.external_drive_work = 0.0;
         self.energy.flywheel_energy_injected = 0.0;
         self.energy.flywheel_energy_returned = 0.0;
         self.fw_omega_min = self.fw_omega;
         self.fw_omega_max = self.fw_omega;
+        let active = self.clock_train_diag.active;
+        self.clock_train_diag = ClockTrainDiagnostics {
+            active,
+            ..ClockTrainDiagnostics::default()
+        };
     }
 
     /// Returns the coupled resonant flywheel state `(theta_rad, omega_red)`, or `None` in
@@ -1235,9 +1456,16 @@ impl SimWorld {
         for mech in &mut self.mechanisms {
             mech.step_b_a1(half_dt);
         }
+        self.step_clock_bars_b_a1(half_dt);
 
         let dq_step = self.apply_o_step(dt, record_telemetry);
         self.energy.cumulative_dissipation += dq_step;
+        let angle_deg = self
+            .clock
+            .cycle_fraction(self.time + self.clock_phase_offset)
+            * 360.0;
+        let dq_cam = self.apply_clock_bar_o_step(dt, angle_deg);
+        self.energy.clock_train_dissipation += dq_cam;
 
         let t_eff_prev = self.time + self.clock_phase_offset;
         let t_eff_next = t_eff_prev + delta_phase_t;
@@ -1260,6 +1488,7 @@ impl SimWorld {
         for mech in &mut self.mechanisms {
             mech.step_a2(half_dt);
         }
+        self.step_clock_bars_a2(half_dt);
 
         self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
         for i in 0..n {
@@ -1273,7 +1502,9 @@ impl SimWorld {
         for mech in &mut self.mechanisms {
             mech.step_b2(half_dt);
         }
+        self.step_clock_bars_b2(half_dt);
         self.energy.actuator_kinetic = self.compute_actuator_kinetic();
+        self.energy.clock_bar_kinetic = self.compute_clock_bar_kinetic();
         self.step_count += 1;
         if record_telemetry {
             self.energy.kinetic = self.compute_kinetic();
@@ -1500,7 +1731,26 @@ impl SimWorld {
     }
 
     fn step_inner(&mut self, record_telemetry: bool) {
-        let dt = self.dt;
+        let sub = self.clock_train_substeps.max(1);
+        if sub == 1 {
+            self.step_inner_dt(self.dt, record_telemetry);
+        } else {
+            let sub_dt = self.dt / f64::from(sub);
+            for k in 0..sub {
+                self.step_inner_dt(sub_dt, record_telemetry && (k + 1 == sub));
+            }
+        }
+        self.step_count += 1;
+        if record_telemetry {
+            self.energy.kinetic = self.compute_kinetic();
+            self.energy.clock_bar_kinetic = self.compute_clock_bar_kinetic();
+            if self.trace_capacity > 0 && self.step_count.is_multiple_of(self.trace_stride) {
+                self.record_trace_frame();
+            }
+        }
+    }
+
+    fn step_inner_dt(&mut self, dt: f64, record_telemetry: bool) {
         let half_dt = 0.5 * dt;
         let n = self.q.len();
 
@@ -1520,10 +1770,17 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_b_a1(half_dt);
                 }
+                self.step_clock_bars_b_a1(half_dt);
 
-                // 2. O (exact Ornstein-Uhlenbeck thermostat or regularized macro Coulomb friction).
+                // 2. O (exact Ornstein-Uhlenbeck thermostat, macro Coulomb friction, & cam guideway friction).
                 let dq_step = self.apply_o_step(dt, record_telemetry);
                 self.energy.cumulative_dissipation += dq_step;
+                let angle_deg = self
+                    .clock
+                    .cycle_fraction(self.time + self.clock_phase_offset)
+                    * 360.0;
+                let dq_cam = self.apply_clock_bar_o_step(dt, angle_deg);
+                self.energy.clock_train_dissipation += dq_cam;
 
                 // 3. Exact clock, hexapod, and external mechanism midpoint advance at frozen q_1:
                 //    dW = U(q_1, t + dt) - U(q_1, t) guarantees exact First-Law energy balance.
@@ -1552,6 +1809,7 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_a2(half_dt);
                 }
+                self.step_clock_bars_a2(half_dt);
 
                 // 5. Recompute conservative forces at (q_{n+1}, t_{n+1}) and apply second half kick B.
                 self.evaluate_forces_with_clock(&clk_next, record_telemetry, false);
@@ -1566,6 +1824,7 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_b2(half_dt);
                 }
+                self.step_clock_bars_b2(half_dt);
                 self.energy.actuator_kinetic = self.compute_actuator_kinetic();
             }
             ClockDriveMode::ResonantFlywheel {
@@ -1577,7 +1836,7 @@ impl SimWorld {
                 let i_red = self.fw_inertia_red;
                 let inv_i = 1.0 / i_red;
 
-                // 1. Coupled B + A1 for all rods, flywheel rotational DOF, and hexapod tip.
+                // 1. Coupled B + A1 for all rods, flywheel rotational DOF, physical clock bars, and hexapod tip.
                 for i in 0..n {
                     self.v[i] += half_dt * self.f_cons[i] * self.seg_inv_mass[i];
                     self.q[i] += half_dt * self.v[i];
@@ -1591,12 +1850,15 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_b_a1(half_dt);
                 }
+                self.step_clock_bars_b_a1(half_dt);
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_theta += half_dt * self.fw_omega;
 
-                // 2. Midpoint O-step: rod + hexapod thermostat + flywheel Q-factor bearing drag + replenishment drive.
+                // 2. Midpoint O-step: rod + hexapod thermostat + clock-bar friction + flywheel Q-factor drag + cam sliding drag + replenishment drive.
                 let dq_step = self.apply_o_step(dt, record_telemetry);
                 self.energy.cumulative_dissipation += dq_step;
+                let angle_deg = (self.fw_theta / TAU).rem_euclid(1.0) * 360.0;
+                let dq_cam_bar = self.apply_clock_bar_o_step(dt, angle_deg);
 
                 let w_before = self.fw_omega;
                 let q_eff = quality_factor.max(1.0);
@@ -1605,16 +1867,34 @@ impl SimWorld {
                 let w_damped = w_before * c_fw;
                 let dq_bearing = 0.5 * i_red * (w_before * w_before - w_damped * w_damped);
 
+                // Cam-surface Coulomb sliding friction torque opposing flywheel rotation.
+                let mut w_after_slide = w_damped;
+                let mut dq_cam_slide = 0.0;
+                if let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode
+                    && cam.cam_mu_kinetic > 0.0
+                    && !self.clock_bars.is_empty()
+                {
+                    let mut tau_slide = 0.0;
+                    for bar in &self.clock_bars {
+                        tau_slide += cam.cam_mu_kinetic * bar.f_cam_normal.abs() * bar.cam_r_eff;
+                    }
+                    let dw_slide = (tau_slide * dt * inv_i).min(w_damped.abs());
+                    w_after_slide = w_damped - w_damped.signum() * dw_slide;
+                    dq_cam_slide =
+                        0.5 * i_red * (w_damped * w_damped - w_after_slide * w_after_slide);
+                }
+
                 // Low-bandwidth replenishment proportional controller keeps mean speed near target_omega
                 // while leaving intra-cycle load ripple physically faithful.
                 let kp = 0.02 * i_red * target_omega.abs();
-                let tau_drv =
-                    (kp * (target_omega - w_damped)).clamp(-drive_torque_limit, drive_torque_limit);
-                let w_new = w_damped + dt * tau_drv * inv_i;
-                let dw_ext = 0.5 * i_red * (w_new * w_new - w_damped * w_damped);
+                let tau_drv = (kp * (target_omega - w_after_slide))
+                    .clamp(-drive_torque_limit, drive_torque_limit);
+                let w_new = w_after_slide + dt * tau_drv * inv_i;
+                let dw_ext = 0.5 * i_red * (w_new * w_new - w_after_slide * w_after_slide);
 
                 self.fw_omega = w_new;
                 self.energy.flywheel_bearing_loss += dq_bearing;
+                self.energy.clock_train_dissipation += dq_cam_bar + dq_cam_slide;
                 self.energy.external_drive_work += dw_ext;
                 self.advance_hexapod_command_midpoint(dt);
                 self.step_mechanisms_midpoint(dt);
@@ -1631,16 +1911,17 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_a2(half_dt);
                 }
+                self.step_clock_bars_a2(half_dt);
                 self.fw_theta += half_dt * self.fw_omega;
                 self.time += dt;
 
-                // 4. Recompute conservative rod forces + reaction torque tau_load at (q_{n+1}, theta_{n+1}).
+                // 4. Recompute conservative rod forces, cam-follower forces & reaction torque at (q_{n+1}, b_{n+1}, theta_{n+1}).
                 let tau_prev = self.fw_tau_cons;
                 let u_next = (self.fw_theta / TAU).rem_euclid(1.0);
                 let clk_next = self.sample_clock_table_at_u(u_next);
                 self.evaluate_forces_with_clock(&clk_next, record_telemetry, true);
 
-                // Track elastic/kinetic energy exchanged between flywheel and clock springs.
+                // Track elastic/kinetic energy exchanged between flywheel and clock train.
                 let de_exchange = -0.5 * (tau_prev + self.fw_tau_cons) * self.fw_omega * dt;
                 if de_exchange > 0.0 {
                     self.energy.flywheel_energy_injected += de_exchange;
@@ -1660,6 +1941,7 @@ impl SimWorld {
                 for mech in &mut self.mechanisms {
                     mech.step_b2(half_dt);
                 }
+                self.step_clock_bars_b2(half_dt);
                 self.energy.actuator_kinetic = self.compute_actuator_kinetic();
                 self.fw_omega += half_dt * self.fw_tau_cons * inv_i;
                 self.fw_omega_min = self.fw_omega_min.min(self.fw_omega);
@@ -1667,14 +1949,149 @@ impl SimWorld {
                 self.energy.flywheel_kinetic = 0.5 * i_red * self.fw_omega * self.fw_omega;
             }
         }
+    }
 
-        self.step_count += 1;
-        if record_telemetry {
-            self.energy.kinetic = self.compute_kinetic();
-            if self.trace_capacity > 0 && self.step_count.is_multiple_of(self.trace_stride) {
-                self.record_trace_frame();
+    fn step_clock_bars_b_a1(&mut self, half_dt: f64) {
+        let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode else {
+            return;
+        };
+        for bar in &mut self.clock_bars {
+            let f_static = cam.cam_mu_static.max(0.0) * bar.f_cam_normal.abs() * bar.tan_alpha;
+            if (bar.stuck || bar.v == 0.0) && f_static > 0.0 && bar.f_cons.abs() <= f_static {
+                bar.stuck = true;
+                bar.v = 0.0;
+                continue;
+            }
+            bar.stuck = false;
+            bar.v += half_dt * bar.f_cons * bar.inv_mass;
+            bar.q += half_dt * bar.v;
+        }
+    }
+
+    fn step_clock_bars_a2(&mut self, half_dt: f64) {
+        for bar in &mut self.clock_bars {
+            if !bar.stuck {
+                bar.q += half_dt * bar.v;
             }
         }
+    }
+
+    fn step_clock_bars_b2(&mut self, half_dt: f64) {
+        let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode else {
+            return;
+        };
+        for bar in &mut self.clock_bars {
+            if bar.stuck {
+                let f_static = cam.cam_mu_static.max(0.0) * bar.f_cam_normal.abs() * bar.tan_alpha;
+                if bar.f_cons.abs() <= f_static {
+                    bar.v = 0.0;
+                    continue;
+                }
+                bar.stuck = false;
+            }
+            bar.v += half_dt * bar.f_cons * bar.inv_mass;
+        }
+    }
+
+    fn apply_clock_bar_o_step(&mut self, dt: f64, angle_deg: f64) -> f64 {
+        let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode else {
+            return 0.0;
+        };
+        if self.clock_bars.is_empty() {
+            return 0.0;
+        }
+
+        let (_, is_conservative) = self.regime_temp_and_conservative();
+        let has_friction = cam.cam_mu_static > 0.0 || cam.cam_mu_kinetic > 0.0;
+        let v_reg = 0.02_f64;
+        let mut total_dq = 0.0;
+        let mut any_wedged = false;
+
+        for bar in &mut self.clock_bars {
+            let m = bar.mass;
+            let f_n = bar.f_cam_normal.abs();
+            let tan_a = bar.tan_alpha;
+            let alpha_deg = tan_a.atan().to_degrees();
+            let mu_tan_a = cam.cam_mu_static.max(0.0) * tan_a;
+
+            self.clock_train_diag.peak_pressure_angle_deg =
+                self.clock_train_diag.peak_pressure_angle_deg.max(alpha_deg);
+            self.clock_train_diag.peak_mu_tan_alpha =
+                self.clock_train_diag.peak_mu_tan_alpha.max(mu_tan_a);
+            self.clock_train_diag.peak_contact_force =
+                self.clock_train_diag.peak_contact_force.max(f_n);
+
+            // Self-locking wedge condition: pushing against a cam ramp whose guideway static
+            // friction `mu_s * |F_N| * tan(alpha)` meets or exceeds the axial cam force `|F_N|`.
+            let is_pushing_ramp = bar.f_cam_normal * bar.ds_dtheta > 0.0 && f_n > 1.0e-6;
+            let wedged = is_pushing_ramp && mu_tan_a >= 1.0;
+            bar.wedged = wedged;
+            if wedged {
+                any_wedged = true;
+                if bar.phase < 32 {
+                    self.clock_train_diag.wedged_phase_mask |= 1u32 << bar.phase;
+                }
+                let torque = (bar.f_cam_normal * bar.ds_dtheta).abs();
+                let replace = self.clock_train_diag.worst_wedge.is_none_or(|prev| {
+                    mu_tan_a > prev.mu_tan_alpha + 1.0e-6 || f_n > prev.peak_contact_force
+                });
+                if replace {
+                    self.clock_train_diag.worst_wedge = Some(CamWedgeDiagnostic {
+                        phase: bar.phase,
+                        channel: bar.channel,
+                        angle_deg,
+                        pressure_angle_deg: alpha_deg,
+                        mu_tan_alpha: mu_tan_a,
+                        peak_contact_force: f_n,
+                        peak_torque: torque,
+                    });
+                }
+            }
+
+            let v_old = bar.v;
+            if !has_friction {
+                bar.stuck = false;
+                continue;
+            }
+
+            // Gentle guideway viscous damping only in non-conservative friction regimes.
+            let v_visc = if !is_conservative {
+                let c_visc = (-0.05 * dt).exp();
+                v_old * c_visc
+            } else {
+                v_old
+            };
+
+            let f_perp = f_n * tan_a;
+            let f_static = cam.cam_mu_static.max(0.0) * f_perp;
+            let speed = v_visc.abs();
+            let mu_eff = cam.cam_mu_kinetic.max(0.0)
+                + (cam.cam_mu_static.max(0.0) - cam.cam_mu_kinetic.max(0.0))
+                    * (-speed / v_reg).exp();
+            let f_fric_max = (mu_eff * f_perp).max(0.0);
+            let dv_max = f_fric_max * dt / m;
+
+            let v_new = if wedged || (speed <= dv_max && bar.f_cons.abs() <= f_static) {
+                bar.stuck = bar.f_cons.abs() <= f_static || wedged;
+                0.0
+            } else if speed > 0.0 {
+                bar.stuck = false;
+                let dv = dv_max * (speed / v_reg).tanh();
+                v_visc.signum() * (speed - dv).max(0.0)
+            } else {
+                bar.stuck = false;
+                0.0
+            };
+
+            let dq = 0.5 * m * (v_old * v_old - v_new * v_new);
+            bar.v = v_new;
+            total_dq += dq;
+        }
+
+        if any_wedged {
+            self.clock_train_diag.wedge_steps += 1;
+        }
+        total_dq
     }
 
     fn advance_hexapod_command_midpoint(&mut self, dt: f64) {
@@ -1942,23 +2359,63 @@ impl SimWorld {
         }
     }
 
-    /// Evaluates only the clock/input spring potential energy at time `t` (used on live input toggles).
+    /// Evaluates exact cam-to-follower contact `(u_contact, f_cam_to_bar)` for a given cam lift `s`
+    /// and physical bar coordinate `b`.
+    #[inline]
+    fn eval_cam_contact(cam: CamFollowerSpec, s: f64, b: f64) -> (f64, f64) {
+        let k_cam = cam.contact_stiffness_k0.max(0.1);
+        let half_gap = 0.5 * cam.backlash_strokes.max(0.0);
+        let delta = s - b;
+        if delta > half_gap {
+            let pen = delta - half_gap;
+            (0.5 * k_cam * pen * pen, k_cam * pen)
+        } else if delta < -half_gap && cam.desmodromic {
+            let pen = delta + half_gap;
+            (0.5 * k_cam * pen * pen, k_cam * pen)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Evaluates only the clock/input spring (plus cam contact) potential energy at time `t`
+    /// (used on live input toggles and hand-crank work accounting).
     fn evaluate_clock_energy_only(&self, t: f64) -> f64 {
         let clk = self.sample_clock_table_at_u(self.current_cycle_fraction(t));
         let mut u_clk = 0.0;
+        if let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode
+            && !self.clock_bars.is_empty()
+        {
+            for bar in &self.clock_bars {
+                let s = self.clock_from_table(&clk, bar.phase, bar.channel);
+                let (u_c, _) = Self::eval_cam_contact(cam, s, bar.q);
+                u_clk += u_c;
+            }
+        }
         for d in &self.drives {
             let qi = self.q[d.seg_idx];
             match d.kind {
                 DriveKind::Bidirectional => {
-                    let diff = qi - self.clock_from_table(&clk, d.phase, d.channel);
+                    let c = d.bar_idx.map_or_else(
+                        || self.clock_from_table(&clk, d.phase, d.channel),
+                        |bi| self.clock_bars[bi].q,
+                    );
+                    let diff = qi - c;
                     u_clk += 0.5 * d.stiffness * diff * diff;
                 }
                 DriveKind::PushForward => {
-                    let s = (self.clock_from_table(&clk, d.phase, d.channel) - qi).max(0.0);
+                    let c = d.bar_idx.map_or_else(
+                        || self.clock_from_table(&clk, d.phase, d.channel),
+                        |bi| self.clock_bars[bi].q,
+                    );
+                    let s = (c - qi).max(0.0);
                     u_clk += 0.5 * d.stiffness * s * s;
                 }
                 DriveKind::ResetBackward => {
-                    let s = (qi - (1.0 - self.clock_from_table(&clk, d.phase, d.channel))).max(0.0);
+                    let c = d.bar_idx.map_or_else(
+                        || self.clock_from_table(&clk, d.phase, d.channel),
+                        |bi| self.clock_bars[bi].q,
+                    );
+                    let s = (qi - (1.0 - c)).max(0.0);
                     u_clk += 0.5 * d.stiffness * s * s;
                 }
                 DriveKind::ConstantTarget => {
@@ -1970,40 +2427,56 @@ impl SimWorld {
         u_clk
     }
 
-    /// Evaluates exact clock work delta `U_clk(q, t_next) - U_clk(q, t_prev)` plus modulated
-    /// detent barrier work `U_det(q, t_next) - U_det(q, t_prev)` at frozen midpoint `q`.
+    /// Evaluates exact clock work delta `U_clk(q, t_next) - U_clk(q, t_prev)` (or cam-contact work
+    /// `U_cam(b, t_next) - U_cam(b, t_prev)` in `PhysicalCamLumped` mode) plus modulated detent
+    /// barrier work `U_det(q, t_next) - U_det(q, t_prev)` at frozen midpoint coordinates.
     fn clock_work_delta(
         &self,
         prev: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
         next: &(f64, [[f64; 4]; 64], [[f64; 4]; 64]),
     ) -> f64 {
         let mut dw = 0.0;
-        for d in &self.drives {
-            if matches!(d.kind, DriveKind::ConstantTarget) {
-                continue;
-            }
-            let c0 = self.clock_from_table(prev, d.phase, d.channel);
-            let c1 = self.clock_from_table(next, d.phase, d.channel);
-            if c0 == c1 {
-                continue;
-            }
-            let qi = self.q[d.seg_idx];
-            match d.kind {
-                DriveKind::ConstantTarget => {}
-                DriveKind::Bidirectional => {
-                    let d0 = qi - c0;
-                    let d1 = qi - c1;
-                    dw += 0.5 * d.stiffness * (d1 * d1 - d0 * d0);
+        if let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode
+            && !self.clock_bars.is_empty()
+        {
+            for bar in &self.clock_bars {
+                let s0 = self.clock_from_table(prev, bar.phase, bar.channel);
+                let s1 = self.clock_from_table(next, bar.phase, bar.channel);
+                if s0 == s1 {
+                    continue;
                 }
-                DriveKind::PushForward => {
-                    let s0 = (c0 - qi).max(0.0);
-                    let s1 = (c1 - qi).max(0.0);
-                    dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                let (u0, _) = Self::eval_cam_contact(cam, s0, bar.q);
+                let (u1, _) = Self::eval_cam_contact(cam, s1, bar.q);
+                dw += u1 - u0;
+            }
+        } else {
+            for d in &self.drives {
+                if matches!(d.kind, DriveKind::ConstantTarget) {
+                    continue;
                 }
-                DriveKind::ResetBackward => {
-                    let s0 = (qi - (1.0 - c0)).max(0.0);
-                    let s1 = (qi - (1.0 - c1)).max(0.0);
-                    dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                let c0 = self.clock_from_table(prev, d.phase, d.channel);
+                let c1 = self.clock_from_table(next, d.phase, d.channel);
+                if c0 == c1 {
+                    continue;
+                }
+                let qi = self.q[d.seg_idx];
+                match d.kind {
+                    DriveKind::ConstantTarget => {}
+                    DriveKind::Bidirectional => {
+                        let d0 = qi - c0;
+                        let d1 = qi - c1;
+                        dw += 0.5 * d.stiffness * (d1 * d1 - d0 * d0);
+                    }
+                    DriveKind::PushForward => {
+                        let s0 = (c0 - qi).max(0.0);
+                        let s1 = (c1 - qi).max(0.0);
+                        dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                    }
+                    DriveKind::ResetBackward => {
+                        let s0 = (qi - (1.0 - c0)).max(0.0);
+                        let s1 = (qi - (1.0 - c1)).max(0.0);
+                        dw += 0.5 * d.stiffness * (s1 * s1 - s0 * s0);
+                    }
                 }
             }
         }
@@ -2159,49 +2632,137 @@ impl SimWorld {
             }
         }
 
-        // 2. Clock and input spring drives (plus analytic reaction torque -dU_clk/dtheta).
-        for d in &self.drives {
-            let qi = self.q[d.seg_idx];
-            match d.kind {
-                DriveKind::Bidirectional => {
-                    let c = self.clock_from_table(clk, d.phase, d.channel);
-                    let diff = qi - c;
-                    u_clock += 0.5 * d.stiffness * diff * diff;
-                    self.f_cons[d.seg_idx] -= d.stiffness * diff;
-                    if compute_flywheel_torque {
-                        let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
-                        tau_load += d.stiffness * diff * dc;
-                    }
+        // 2. Clock and input spring drives (plus analytic reaction torque -dU_clk/dtheta,
+        //    or physical cam-to-follower contact & Newton's-3rd-law bar coupling in Level 2).
+        let mut u_cam = 0.0;
+        let mut max_skew = 0.0_f64;
+        if let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode
+            && !self.clock_bars.is_empty()
+        {
+            let k_ret = if cam.desmodromic {
+                0.0
+            } else {
+                0.08 * cam.contact_stiffness_k0.max(0.1)
+            };
+            let r0 = cam.base_radius_strokes.max(0.05);
+            for bar_idx in 0..self.clock_bars.len() {
+                let phase = self.clock_bars[bar_idx].phase;
+                let channel = self.clock_bars[bar_idx].channel;
+                let b_q = self.clock_bars[bar_idx].q;
+                let s = self.clock_from_table(clk, phase, channel);
+                let ds = self.clock_deriv_from_table(clk, phase, channel);
+                let (u_c, f_cam) = Self::eval_cam_contact(cam, s, b_q);
+                u_cam += u_c;
+                let mut f_bar = f_cam;
+                if k_ret > 0.0 {
+                    u_cam += 0.5 * k_ret * b_q * b_q;
+                    f_bar -= k_ret * b_q;
                 }
-                DriveKind::PushForward => {
-                    let c = self.clock_from_table(clk, d.phase, d.channel);
-                    let s = (c - qi).max(0.0);
-                    if s > 0.0 {
-                        u_clock += 0.5 * d.stiffness * s * s;
-                        self.f_cons[d.seg_idx] += d.stiffness * s;
-                        if compute_flywheel_torque {
-                            let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
-                            tau_load -= d.stiffness * s * dc;
+                if compute_flywheel_torque && f_cam != 0.0 {
+                    tau_load -= f_cam * ds;
+                }
+                let r_eff = (r0 + s).max(0.05);
+                let tan_a = ds.abs() / r_eff;
+                max_skew = max_skew.max((b_q - s).abs());
+                let bar = &mut self.clock_bars[bar_idx];
+                bar.f_cons = f_bar;
+                bar.f_cam_normal = f_cam;
+                bar.tan_alpha = tan_a;
+                bar.cam_r_eff = r_eff;
+                bar.ds_dtheta = ds;
+            }
+            self.clock_train_diag.max_skew_strokes = max_skew;
+            self.clock_train_diag.peak_skew_strokes =
+                self.clock_train_diag.peak_skew_strokes.max(max_skew);
+
+            for d in &self.drives {
+                let qi = self.q[d.seg_idx];
+                match d.kind {
+                    DriveKind::Bidirectional => {
+                        if let Some(bi) = d.bar_idx {
+                            let b = self.clock_bars[bi].q;
+                            let diff = qi - b;
+                            let f = d.stiffness * diff;
+                            u_clock += 0.5 * f * diff;
+                            self.f_cons[d.seg_idx] -= f;
+                            self.clock_bars[bi].f_cons += f;
                         }
                     }
-                }
-                DriveKind::ResetBackward => {
-                    let c = self.clock_from_table(clk, d.phase, d.channel);
-                    let target = 1.0 - c;
-                    let s = (qi - target).max(0.0);
-                    if s > 0.0 {
-                        u_clock += 0.5 * d.stiffness * s * s;
-                        self.f_cons[d.seg_idx] -= d.stiffness * s;
-                        if compute_flywheel_torque {
-                            let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
-                            tau_load -= d.stiffness * s * dc;
+                    DriveKind::PushForward => {
+                        if let Some(bi) = d.bar_idx {
+                            let b = self.clock_bars[bi].q;
+                            let s = (b - qi).max(0.0);
+                            if s > 0.0 {
+                                let f = d.stiffness * s;
+                                u_clock += 0.5 * f * s;
+                                self.f_cons[d.seg_idx] += f;
+                                self.clock_bars[bi].f_cons -= f;
+                            }
                         }
                     }
+                    DriveKind::ResetBackward => {
+                        if let Some(bi) = d.bar_idx {
+                            let b = self.clock_bars[bi].q;
+                            let s = (qi - (1.0 - b)).max(0.0);
+                            if s > 0.0 {
+                                let f = d.stiffness * s;
+                                u_clock += 0.5 * f * s;
+                                self.f_cons[d.seg_idx] -= f;
+                                self.clock_bars[bi].f_cons -= f;
+                            }
+                        }
+                    }
+                    DriveKind::ConstantTarget => {
+                        let diff = qi - d.constant_target;
+                        u_clock += 0.5 * d.stiffness * diff * diff;
+                        self.f_cons[d.seg_idx] -= d.stiffness * diff;
+                    }
                 }
-                DriveKind::ConstantTarget => {
-                    let diff = qi - d.constant_target;
-                    u_clock += 0.5 * d.stiffness * diff * diff;
-                    self.f_cons[d.seg_idx] -= d.stiffness * diff;
+            }
+        } else {
+            for d in &self.drives {
+                let qi = self.q[d.seg_idx];
+                match d.kind {
+                    DriveKind::Bidirectional => {
+                        let c = self.clock_from_table(clk, d.phase, d.channel);
+                        let diff = qi - c;
+                        u_clock += 0.5 * d.stiffness * diff * diff;
+                        self.f_cons[d.seg_idx] -= d.stiffness * diff;
+                        if compute_flywheel_torque {
+                            let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                            tau_load += d.stiffness * diff * dc;
+                        }
+                    }
+                    DriveKind::PushForward => {
+                        let c = self.clock_from_table(clk, d.phase, d.channel);
+                        let s = (c - qi).max(0.0);
+                        if s > 0.0 {
+                            u_clock += 0.5 * d.stiffness * s * s;
+                            self.f_cons[d.seg_idx] += d.stiffness * s;
+                            if compute_flywheel_torque {
+                                let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                                tau_load -= d.stiffness * s * dc;
+                            }
+                        }
+                    }
+                    DriveKind::ResetBackward => {
+                        let c = self.clock_from_table(clk, d.phase, d.channel);
+                        let target = 1.0 - c;
+                        let s = (qi - target).max(0.0);
+                        if s > 0.0 {
+                            u_clock += 0.5 * d.stiffness * s * s;
+                            self.f_cons[d.seg_idx] -= d.stiffness * s;
+                            if compute_flywheel_torque {
+                                let dc = self.clock_deriv_from_table(clk, d.phase, d.channel);
+                                tau_load -= d.stiffness * s * dc;
+                            }
+                        }
+                    }
+                    DriveKind::ConstantTarget => {
+                        let diff = qi - d.constant_target;
+                        u_clock += 0.5 * d.stiffness * diff * diff;
+                        self.f_cons[d.seg_idx] -= d.stiffness * diff;
+                    }
                 }
             }
         }
@@ -2429,6 +2990,8 @@ impl SimWorld {
         self.energy.u_clock = u_clock;
         self.energy.u_steric = u_steric;
         self.energy.u_actuator = u_actuator;
+        self.energy.u_cam = u_cam;
+        self.energy.max_clock_skew_strokes = max_skew;
         if compute_flywheel_torque {
             self.fw_tau_cons = tau_load;
         }
@@ -2753,5 +3316,235 @@ mod tests {
         world.step_n(20);
         assert!(world.energy().first_law_residual().is_finite());
         assert_eq!(world.spec().rods.len(), 0);
+    }
+
+    #[test]
+    fn physical_cam_lumped_preserves_first_law_in_kinematic_and_resonant_flywheel_modes() {
+        use crate::{MaterialPreset, PresetCircuit, build_preset_circuit};
+        // 1. Conservative zero-damping Kinematic mode with frictionless desmodromic cam.
+        let mut kin_spec =
+            build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::DiamondNm);
+        kin_spec.regime = Regime::conservative();
+        kin_spec.clock = kin_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(
+                CamFollowerSpec::frictionless(1.8),
+            ));
+        let mut kin_world = SimWorld::new(kin_spec, 11).unwrap();
+        kin_world.step_n(3_000);
+        let kin_e = kin_world.energy();
+        assert!(
+            kin_e.first_law_residual().abs() < 1.0e-4,
+            "Kinematic PhysicalCamLumped First-Law residual too large: {:.3e}",
+            kin_e.first_law_residual()
+        );
+        assert!(
+            kin_e.clock_train_dissipation.abs() < 1.0e-12,
+            "frictionless cam must have zero cam-train dissipation, got {}",
+            kin_e.clock_train_dissipation
+        );
+
+        // 2. Coupled ResonantFlywheel + dissipative PolymerMm PLA cam.
+        let mut fw_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::PolymerMm);
+        let period = fw_spec.clock.period_reduced;
+        fw_spec.clock = fw_spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                fw_spec.scale,
+                2.0e6,
+                1.0e5,
+                period,
+                500.0,
+            ))
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(
+                CamFollowerSpec::polymer_pla_default(),
+            ));
+        let mut fw_world = SimWorld::new(fw_spec, 22).unwrap();
+        fw_world.step_n(2_500);
+        let fw_e = fw_world.energy();
+        assert!(
+            fw_e.first_law_residual().abs() < 1.0e-2,
+            "ResonantFlywheel PhysicalCamLumped First-Law residual too large: {:.3e}",
+            fw_e.first_law_residual()
+        );
+        assert!(
+            fw_e.clock_train_dissipation > 0.0,
+            "dissipative PLA cam must report positive clock_train_dissipation"
+        );
+        assert!(fw_world.clock_bar_displacements().is_some());
+    }
+
+    #[test]
+    fn physical_cam_low_base_radius_wedges_while_properly_sized_cam_runs_cleanly() {
+        use crate::{MaterialPreset, PresetCircuit, build_preset_circuit};
+        let base_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::PolymerMm);
+        let steps_per_cycle =
+            (base_spec.clock.period_reduced / base_spec.dt_reduced).round() as u64;
+
+        // Steep low-R0 cam: max pressure angle yields mu_s * tan(alpha) > 1 -> self-locking wedge!
+        let mut steep_spec = base_spec.clone();
+        let steep_cam = CamFollowerSpec {
+            base_radius_strokes: 0.25,
+            backlash_strokes: 0.02,
+            contact_stiffness_k0: 300.0,
+            cam_mu_static: 0.38,
+            cam_mu_kinetic: 0.30,
+            bar_mass_rods: 4.0,
+            desmodromic: true,
+        };
+        assert!(
+            steep_cam.wedge_safety_factor(&steep_spec.clock) < 1.0,
+            "steep cam should analytically violate anti-wedging safety factor"
+        );
+        steep_spec.clock = steep_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(steep_cam));
+        let mut steep_world = SimWorld::new(steep_spec, 33).unwrap();
+        steep_world.step_n(steps_per_cycle);
+        let steep_diag = steep_world.clock_train_diagnostics();
+        assert!(
+            steep_diag.wedge_steps > 0,
+            "steep low-R0 cam must trigger self-locking wedge steps"
+        );
+        assert!(
+            steep_diag.wedged_phase_mask != 0 && steep_diag.worst_wedge.is_some(),
+            "steep cam must emit structured CamWedgeDiagnostic"
+        );
+        assert!(
+            steep_diag.peak_skew_strokes > 0.30,
+            "wedged follower must stall and accumulate large tracking skew, got {:.3}",
+            steep_diag.peak_skew_strokes
+        );
+        let steep_e = steep_world.energy();
+        let steep_scale = steep_e
+            .cumulative_clock_work
+            .abs()
+            .max(steep_e.initial_mechanical.abs())
+            .max(1.0);
+        let steep_rel = steep_e.first_law_residual().abs() / steep_scale;
+        assert!(
+            steep_rel < 2.0e-3,
+            "First-Law relative error must stay tight even during hard cam wedging: res={:.3e}, work={:.3}, rel={:.3e}",
+            steep_e.first_law_residual(),
+            steep_e.cumulative_clock_work,
+            steep_rel
+        );
+
+        // Properly sized cam (R0 = 3.5 strokes): mu_s * tan(alpha) < 1 -> smooth, zero wedging!
+        let mut safe_spec = base_spec;
+        let safe_cam = CamFollowerSpec {
+            base_radius_strokes: 3.5,
+            ..steep_cam
+        };
+        assert!(
+            safe_cam.wedge_safety_factor(&safe_spec.clock) > 1.0,
+            "properly sized cam should analytically pass anti-wedging safety factor"
+        );
+        safe_spec.clock = safe_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(safe_cam));
+        let mut safe_world = SimWorld::new(safe_spec, 33).unwrap();
+        safe_world.step_n(steps_per_cycle);
+        let safe_diag = safe_world.clock_train_diagnostics();
+        assert_eq!(
+            safe_diag.wedge_steps, 0,
+            "properly sized cam must run with zero wedging (peak mu*tan(alpha)={:.3})",
+            safe_diag.peak_mu_tan_alpha
+        );
+        assert!(
+            safe_diag.peak_skew_strokes < steep_diag.peak_skew_strokes * 0.40,
+            "properly sized cam skew ({:.3}) should be much lower than wedged cam ({:.3})",
+            safe_diag.peak_skew_strokes,
+            steep_diag.peak_skew_strokes
+        );
+    }
+
+    #[test]
+    fn physical_cam_excessive_backlash_increases_clock_skew_and_lag() {
+        use crate::{MaterialPreset, PresetCircuit, build_preset_circuit};
+        let base_spec =
+            build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::PolymerMm);
+        let steps_per_cycle =
+            (base_spec.clock.period_reduced / base_spec.dt_reduced).round() as u64;
+
+        let mut tight_spec = base_spec.clone();
+        tight_spec.clock =
+            tight_spec
+                .clock
+                .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(CamFollowerSpec {
+                    base_radius_strokes: 2.5,
+                    backlash_strokes: 0.0,
+                    ..CamFollowerSpec::polymer_pla_default()
+                }));
+        let mut tight_world = SimWorld::new(tight_spec, 44).unwrap();
+        tight_world.step_n(steps_per_cycle);
+        let tight_skew = tight_world.clock_train_diagnostics().peak_skew_strokes;
+
+        let mut sloppy_spec = base_spec;
+        sloppy_spec.clock =
+            sloppy_spec
+                .clock
+                .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(CamFollowerSpec {
+                    base_radius_strokes: 2.5,
+                    backlash_strokes: 0.45,
+                    ..CamFollowerSpec::polymer_pla_default()
+                }));
+        let mut sloppy_world = SimWorld::new(sloppy_spec, 44).unwrap();
+        sloppy_world.step_n(steps_per_cycle);
+        let sloppy_skew = sloppy_world.clock_train_diagnostics().peak_skew_strokes;
+
+        assert!(
+            sloppy_skew > tight_skew + 0.15,
+            "excessive print backlash must produce measurable tracking lag: tight={tight_skew:.3}, sloppy={sloppy_skew:.3}"
+        );
+    }
+
+    #[test]
+    fn frictionless_desmodromic_cam_retains_sub_kt_adiabatic_scaling() {
+        use crate::{MaterialPreset, PresetCircuit, build_preset_circuit};
+        // Use deterministic noiseless phonon drag (evaluated in 300 K k_B T units) across 4x
+        // increasing clock periods to verify true 1/T adiabatic sub-Landauer scaling through
+        // the physical frictionless cam-follower train.
+        let mut diss_kt = Vec::new();
+        for period in [40.0, 160.0, 640.0] {
+            let mut spec =
+                build_preset_circuit(PresetCircuit::AdiabaticInverter, MaterialPreset::DiamondNm);
+            spec.regime = Regime::Nanoscale {
+                temp_k: 0.0,
+                drag_kgps: 3.5e-13,
+            };
+            spec.dt_reduced = 0.005;
+            spec.clock.period_reduced = period;
+            spec.clock = spec
+                .clock
+                .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(
+                    CamFollowerSpec::frictionless(2.0),
+                ));
+            let steps_per_cycle = (period / spec.dt_reduced).round() as u64;
+            let mut world = SimWorld::new(spec, 55).unwrap();
+            world.set_trace_recording(0, 1);
+            world.step_n(steps_per_cycle);
+            world.reset_energy_counters();
+            world.step_n(steps_per_cycle);
+            let e = world.energy();
+            assert_eq!(e.clock_train_dissipation, 0.0);
+            assert!(
+                e.first_law_residual().abs() < 1.0e-3,
+                "adiabatic frictionless cam First-Law residual at T={period}: {:.3e}",
+                e.first_law_residual()
+            );
+            diss_kt.push(world.scale().energy_in_kt(e.cumulative_dissipation, 300.0));
+        }
+        assert!(
+            diss_kt[1] < diss_kt[0] * 0.45 && diss_kt[2] < diss_kt[1] * 0.45,
+            "expected ~1/T adiabatic scaling through frictionless cam: {diss_kt:?}"
+        );
+        assert!(
+            diss_kt[2] < crate::LANDAUER_LIMIT_KT,
+            "frictionless desmodromic cam must reach sub-Landauer (< 0.693 kT) at T=640, got {:.4} kT",
+            diss_kt[2]
+        );
     }
 }

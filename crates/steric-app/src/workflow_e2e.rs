@@ -445,3 +445,56 @@ fn e2e_authoring_testbench_reversible_debugger_and_project_roundtrip() {
         bundle.circuit.interlocks.len()
     );
 }
+
+#[test]
+fn e2e_level2_physical_cam_toggle_wedging_diagnostics_and_bar_sync() -> Result<(), TestError> {
+    let (mut harness, state, ui) = build_test_workbench_harness(1440, 900)?;
+    ui.insp_cal_open.set(true);
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    // Start in Diamond (nm), enable opt-in Physical Cam, then switch Scale to Polymer (mm)
+    // and confirm cam tribology automatically updates from Diamond (~0.02) to Polymer PLA (>= 0.20).
+    assert!(!state.borrow().world.is_physical_clock_train());
+    crate::set_clock_train_mode_action(&state, &ui, true);
+    assert!(state.borrow().cam_spec.cam_mu_static < 0.05);
+
+    load_preset_circuit(
+        &state,
+        &ui,
+        WorkbenchCircuit::ShiftRegister4Bit,
+        Some(steric_sim::MaterialPreset::PolymerMm),
+    );
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(state.borrow().world.is_physical_clock_train());
+    assert!(
+        state.borrow().cam_spec.cam_mu_static >= 0.20,
+        "Switching Scale to Polymer while Physical Cam is active must refresh cam tribology"
+    );
+    assert!(state.borrow().world.clock_bar_displacements().is_some());
+
+    // Shrink cam base radius into self-locking wedge territory, step 1 full cycle, verify wedge UI badge!
+    crate::update_cam_follower_params_action(&state, &ui, 0.22, 0.04);
+    {
+        let mut st = state.borrow_mut();
+        let steps = (st.world.clock().period_reduced / st.world.dt_reduced()).round() as u64;
+        st.world.step_n(steps);
+        let diag = st.world.clock_train_diagnostics();
+        assert!(diag.active && diag.wedge_steps > 0 && diag.worst_wedge.is_some());
+    }
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+
+    let status_node = harness.find(&by_key("clock-train-status-badge"))?;
+    assert!(
+        status_node.bounds.width > 0.0 && status_node.bounds.height > 0.0,
+        "Clock Train status badge should render cleanly when Physical Cam is active"
+    );
+
+    // Toggle back to Ideal Spring and confirm zero-overhead mode restores cleanly.
+    crate::set_clock_train_mode_action(&state, &ui, false);
+    harness.run_until_idle(Duration::from_secs(1))?;
+    assert!(!state.borrow().world.is_physical_clock_train());
+    assert!(state.borrow().world.clock_bar_displacements().is_none());
+
+    Ok(())
+}

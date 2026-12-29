@@ -81,14 +81,14 @@ use steric_eda::{
 #[cfg(not(target_arch = "wasm32"))]
 use steric_eda::{EngineeringPackageOptions, ReviewRenderSnapshots};
 use steric_sim::{
-    AdiabaticPoint, Axis, CalibratedMaterial, CircuitSpec, ClockChannel, ClockDriveMode,
-    GpuWorldState, HexapodPhase, HexapodSnapshot, JamMarginReport, JamMarginSweepConfig,
-    LANDAUER_LIMIT_KT, MaterialPreset, MechanismSnapshot, MemsCoating, PortMetadata, PresetCircuit,
-    Regime, RodRole, RodSnapshot, SimWorld, StericWallLaw, ThermalPoint, TraceFrame,
-    adiabatic_sweep_to_csv, analyze_mems_reliability, build_merkle_rotary_shift_register,
-    build_preset_circuit, build_reversible_fredkin_gate, build_reversible_pipelined_ring,
-    calibrate_from_maker_wizard, format_energy_si, format_force_si, format_freq_si,
-    format_length_si, run_jam_margin_sweep, thermal_sweep_to_csv,
+    AdiabaticPoint, Axis, CalibratedMaterial, CamFollowerSpec, CircuitSpec, ClockChannel,
+    ClockDriveMode, ClockTrainPhysicsMode, GpuWorldState, HexapodPhase, HexapodSnapshot,
+    JamMarginReport, JamMarginSweepConfig, LANDAUER_LIMIT_KT, MaterialPreset, MechanismSnapshot,
+    MemsCoating, PortMetadata, PresetCircuit, Regime, RodRole, RodSnapshot, SimWorld,
+    StericWallLaw, ThermalPoint, TraceFrame, adiabatic_sweep_to_csv, analyze_mems_reliability,
+    build_merkle_rotary_shift_register, build_preset_circuit, build_reversible_fredkin_gate,
+    build_reversible_pipelined_ring, calibrate_from_maker_wizard, format_energy_si,
+    format_force_si, format_freq_si, format_length_si, run_jam_margin_sweep, thermal_sweep_to_csv,
 };
 
 use crate::authoring::{
@@ -594,6 +594,12 @@ struct WorkbenchState {
     thermal_points: Vec<ThermalPoint>,
     /// Whether physical 6-DOF Stewart hexapod input actuation persists across resets/circuit loads.
     hexapod_enabled: bool,
+    /// Opt-in Level-2 physical cam-follower clock-train physics (`false` = zero-overhead IdealSpring).
+    clock_train_physical: bool,
+    /// Active Level-2 cam-follower contact specification when `clock_train_physical` is enabled.
+    cam_spec: CamFollowerSpec,
+    /// Material preset that `cam_spec`'s default geometry/tribology was last synced against.
+    cam_spec_material: MaterialPreset,
 
     // Persisted user preferences & cancel-safe Preferences dialog snapshot.
     preferences: UserPreferences,
@@ -633,6 +639,75 @@ const fn material_from_select_index(idx: usize) -> MaterialPreset {
         2 => MaterialPreset::PolymerMm,
         _ => MaterialPreset::DiamondNm,
     }
+}
+
+const fn default_cam_spec_for_material(material: MaterialPreset) -> CamFollowerSpec {
+    match material {
+        MaterialPreset::DiamondNm => CamFollowerSpec::diamond_default(),
+        MaterialPreset::SiliconMemsUm => CamFollowerSpec::silicon_mems_default(),
+        MaterialPreset::PolymerMm => CamFollowerSpec::polymer_pla_default(),
+    }
+}
+
+fn sync_cam_sliders_ui(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
+    let (r0, bl) = {
+        let st = state.borrow();
+        (
+            st.cam_spec.base_radius_strokes as f32,
+            st.cam_spec.backlash_strokes as f32,
+        )
+    };
+    ui.cam_base_radius_sig.set(r0);
+    ui.cam_backlash_sig.set(bl);
+}
+
+fn set_clock_train_mode_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    physical: bool,
+) {
+    {
+        let mut st = state.borrow_mut();
+        st.clock_train_physical = physical;
+        if physical {
+            let scale_len = st.world.scale().length_m;
+            st.sync_cam_spec_for_material(scale_len, true);
+            let cam = st.cam_spec;
+            st.world
+                .set_clock_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam));
+        } else {
+            st.world
+                .set_clock_train_mode(ClockTrainPhysicsMode::IdealSpring);
+        }
+    }
+    ui.clock_train_mode_sig.set(usize::from(physical));
+    sync_cam_sliders_ui(state, ui);
+    if physical {
+        ui.toasts
+            .info("Physical Cam clock-train physics enabled (cam contact, backlash & wedging)");
+    } else {
+        ui.toasts.info("Switched clock train to Ideal Spring mode");
+    }
+    ui.bump_hud();
+}
+
+fn update_cam_follower_params_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    base_radius: f32,
+    backlash: f32,
+) {
+    {
+        let mut st = state.borrow_mut();
+        st.cam_spec.base_radius_strokes = f64::from(base_radius).clamp(0.15, 5.0);
+        st.cam_spec.backlash_strokes = f64::from(backlash).clamp(0.0, 0.60);
+        if st.clock_train_physical {
+            let cam = st.cam_spec;
+            st.world
+                .set_clock_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam));
+        }
+    }
+    ui.bump_hud();
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
@@ -914,6 +989,9 @@ impl WorkbenchState {
             adiabatic_points: Vec::new(),
             thermal_points: Vec::new(),
             hexapod_enabled: false,
+            clock_train_physical: false,
+            cam_spec: default_cam_spec_for_material(material),
+            cam_spec_material: material,
             preferences: prefs,
             prefs_snapshot: None,
             persist_preferences,
@@ -1111,6 +1189,36 @@ impl WorkbenchState {
         self.reload_circuit(false, true);
     }
 
+    fn sync_cam_spec_for_material(&mut self, scale_length_m: f64, reset_geometry: bool) {
+        let defaults = default_cam_spec_for_material(self.material);
+        let material_changed = self.cam_spec_material != self.material;
+        let prev_r0 = self.cam_spec.base_radius_strokes;
+        let prev_bl = self.cam_spec.backlash_strokes;
+        let mut cam = defaults;
+        if let Some(mat) = &self.active_calibrated_material
+            && let Regime::Macro {
+                static_mu,
+                kinetic_mu,
+                ..
+            } = mat.regime
+        {
+            cam.cam_mu_static = static_mu;
+            cam.cam_mu_kinetic = kinetic_mu;
+        }
+        if material_changed || reset_geometry {
+            if self.material == MaterialPreset::PolymerMm {
+                let mm_per_stroke = (scale_length_m * 1000.0).max(0.5);
+                cam.backlash_strokes =
+                    (f64::from(self.cal_clearance_mm) / mm_per_stroke).clamp(0.0, 0.5);
+            }
+        } else {
+            cam.base_radius_strokes = prev_r0;
+            cam.backlash_strokes = prev_bl;
+        }
+        self.cam_spec = cam;
+        self.cam_spec_material = self.material;
+    }
+
     fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
         let mut spec = if let Some(custom) = self.custom_circuit_spec.clone() {
             custom
@@ -1119,6 +1227,12 @@ impl WorkbenchState {
         };
         if let Some(mat) = &self.active_calibrated_material {
             mat.apply_to_circuit(&mut spec);
+        }
+        self.sync_cam_spec_for_material(spec.scale.length_m, false);
+        if self.clock_train_physical {
+            spec.clock = spec
+                .clock
+                .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(self.cam_spec));
         }
         self.load_spec_into_world(spec, reset_camera, keep_inputs);
     }
@@ -1332,7 +1446,7 @@ impl WorkbenchState {
         self.scrub_index = None;
         if let Some(r) = self.renderer.as_mut()
             && r.has_gpu_sim()
-            && !self.world.has_coupled_actuators()
+            && !self.world.requires_cpu_solver()
         {
             r.step_gpu_phase_degrees(degrees, self.settings.selected_rod);
             return;
@@ -1353,7 +1467,7 @@ impl WorkbenchState {
             .renderer
             .as_ref()
             .is_some_and(StericRenderer::has_gpu_sim)
-            && !self.world.has_coupled_actuators()
+            && !self.world.requires_cpu_solver()
             && self.world.poke_handle().is_none();
         let mut gpu_substeps = 0_u32;
 
@@ -1432,7 +1546,7 @@ impl WorkbenchState {
         let settings = self.settings;
         let world = &self.world;
         self.renderer.as_mut().map(|r| {
-            if r.has_gpu_sim() && scrub.is_none() && !world.has_coupled_actuators() {
+            if r.has_gpu_sim() && scrub.is_none() && !world.requires_cpu_solver() {
                 r.step_gpu_compute(gpu_substeps, settings.selected_rod);
             }
             r.render_frame_with_gpu(world, scrub.as_ref(), settings, 0)
@@ -1521,6 +1635,9 @@ struct WorkbenchUi {
     insp_cal_open: Signal<bool>,
     insp_cam_open: Signal<bool>,
     insp_drc_open: Signal<bool>,
+    clock_train_mode_sig: Signal<usize>,
+    cam_base_radius_sig: Signal<f32>,
+    cam_backlash_sig: Signal<f32>,
 }
 
 impl WorkbenchUi {
@@ -1623,6 +1740,9 @@ impl WorkbenchUi {
             insp_cal_open: Signal::new(false),
             insp_cam_open: Signal::new(false),
             insp_drc_open: Signal::new(false),
+            clock_train_mode_sig: Signal::new(0_usize),
+            cam_base_radius_sig: Signal::new(1.6_f32),
+            cam_backlash_sig: Signal::new(0.01_f32),
         }
     }
 
@@ -3525,6 +3645,7 @@ fn apply_builtin_calibration_profile(
         material_to_select_index(st.material)
     };
     ui.material_select.set(Some(mat_idx));
+    sync_cam_sliders_ui(state, ui);
     ui.scrub_frac.set(1.0);
     ui.toasts.info(toast_msg);
     ui.bump_circuit();
@@ -5479,6 +5600,7 @@ fn build_top_toolbar(
                 }
             }
             ui.calibration_select.set(Some(0));
+            sync_cam_sliders_ui(&state, &ui);
             ui.scrub_frac.set(1.0);
             ui.bump_circuit();
         }))
@@ -8817,6 +8939,12 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         cal_name,
         cal_wall,
         cal_prov,
+        clock_train_physical,
+        clock_train_diag,
+        cam_spec_snap,
+        cam_diss_si,
+        cam_alpha_max_deg,
+        cam_safety_factor,
     ) = {
         let st = state.borrow();
         let neighbors: Vec<(usize, String)> = st
@@ -8834,24 +8962,58 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             .settings
             .selected_rod
             .is_some_and(|sel| st.pinned_rods.contains(&sel));
-        let wall_str = match st.world.spec().steric_wall_law {
-            StericWallLaw::Linear => "Linear Hookean".to_owned(),
-            StericWallLaw::AnharmonicCubic {
-                cubic_ratio_per_stroke2,
-            } => format!("Anharmonic Cubic (β={cubic_ratio_per_stroke2:.1})"),
-        };
-        let (cn, cw, cp) = if let Some(mat) = &st.active_calibrated_material {
-            let (k1, _) = mat.effective_wall();
+        let (
+            cal_name,
+            cal_wall,
+            cal_prov,
+            clock_train_physical,
+            clock_train_diag,
+            cam_spec_snap,
+            cam_diss_si,
+            cam_alpha_max_deg,
+            cam_safety_factor,
+        ) = {
+            let wall_str = match st.world.spec().steric_wall_law {
+                StericWallLaw::Linear => "Linear Hookean".to_owned(),
+                StericWallLaw::AnharmonicCubic {
+                    cubic_ratio_per_stroke2,
+                } => format!("Anharmonic Cubic (β={cubic_ratio_per_stroke2:.1})"),
+            };
+            let (cn, cw, cp) = if let Some(mat) = &st.active_calibrated_material {
+                let (k1, _) = mat.effective_wall();
+                (
+                    mat.name.clone(),
+                    format!("{wall_str} · {k1:.1} N/m"),
+                    mat.source.clone(),
+                )
+            } else {
+                (
+                    st.material.label().to_owned(),
+                    format!("{wall_str} · {:.1} N/m", st.material.steric_stiffness_npm()),
+                    st.material.calibration_provenance().to_owned(),
+                )
+            };
+            let ct_diag = st.world.clock_train_diagnostics();
+            let cam_diss = format_energy_si(
+                st.world
+                    .scale()
+                    .energy_to_si(st.world.energy().clock_train_dissipation),
+            );
+            let alpha_deg = st
+                .cam_spec
+                .max_pressure_angle_rad(&st.world.clock())
+                .to_degrees();
+            let sf = st.cam_spec.wedge_safety_factor(&st.world.clock());
             (
-                mat.name.clone(),
-                format!("{wall_str} · {k1:.1} N/m"),
-                mat.source.clone(),
-            )
-        } else {
-            (
-                st.material.label().to_owned(),
-                format!("{wall_str} · {:.1} N/m", st.material.steric_stiffness_npm()),
-                st.material.calibration_provenance().to_owned(),
+                cn,
+                cw,
+                cp,
+                st.clock_train_physical,
+                ct_diag,
+                st.cam_spec,
+                cam_diss,
+                alpha_deg,
+                sf,
             )
         };
         (
@@ -8860,9 +9022,15 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             st.camera_bookmarks.clone(),
             st.drc_issues.clone(),
             st.world.spec().clone(),
-            cn,
-            cw,
-            cp,
+            cal_name,
+            cal_wall,
+            cal_prov,
+            clock_train_physical,
+            clock_train_diag,
+            cam_spec_snap,
+            cam_diss_si,
+            cam_alpha_max_deg,
+            cam_safety_factor,
         )
     };
 
@@ -9172,6 +9340,22 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 fw_ink,
             ));
         }
+        if clock_train_physical {
+            let ct_ink = if clock_train_diag.wedge_steps > 0 {
+                accessible_ink(tc.error, tc.surface, 4.5)
+            } else {
+                tc.text
+            };
+            energy_rows.push(metric_row_with_detail(
+                "Cam-train friction",
+                &cam_diss_si,
+                Some(&format!(
+                    "skew {:.3} stroke",
+                    clock_train_diag.max_skew_strokes
+                )),
+                ct_ink,
+            ));
+        }
         energy_rows.push(
             Tooltip::new(
                 "Relative first-law energy balance residual (closer to 0 is tighter conservation)",
@@ -9208,7 +9392,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         "SOI Silicon MEMS (2 µm)",
         "FDM PLA Incline (0.25 mm)",
     ];
-    let cal_body = vstack([
+    let mut cal_rows: Vec<View> = vec![
         select(&cal_options, &ui.calibration_select, &ui.calibration_open)
             .placeholder("Custom JSON Material")
             .on_change(clone!([state, ui], move |idx, _| {
@@ -9228,10 +9412,141 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 open_material_dialog(&state, &ui);
             }))
             .fill_width(),
-    ])
-    .gap(Space::Xs)
-    .build()
-    .fill_width();
+        divider().build(),
+        hstack([
+            Tooltip::new(
+                "Opt-in physical cam-follower contact, backlash clearance, and pressure-angle wedging",
+            )
+            .trigger(label("Clock Train").caption().secondary().build())
+            .build(),
+            spacer().into(),
+            if clock_train_physical {
+                if clock_train_diag.wedge_steps > 0 {
+                    badge("Cam Wedged")
+                        .variant(BadgeVariant::Error)
+                        .build()
+                        .key("clock-train-status-badge")
+                } else {
+                    badge("Cam Smooth")
+                        .variant(BadgeVariant::Success)
+                        .build()
+                        .key("clock-train-status-badge")
+                }
+            } else {
+                badge("Ideal")
+                    .variant(BadgeVariant::Default)
+                    .build()
+                    .key("clock-train-status-badge")
+            },
+        ])
+        .align(AlignItems::Center)
+        .gap(Space::Xs)
+        .build()
+        .fill_width(),
+        with_control_size(ControlSize::Small, || {
+            segmented_control(
+                &["Ideal Spring", "Physical Cam"],
+                &ui.clock_train_mode_sig,
+            )
+            .key("clock-train-mode-seg")
+            .size(ControlSize::Small)
+            .on_change(clone!([state, ui], move |idx| {
+                set_clock_train_mode_action(&state, &ui, idx == 1);
+            }))
+            .build()
+            .fill_width()
+        }),
+    ];
+
+    if clock_train_physical {
+        let r0_val = ui.cam_base_radius_sig.get();
+        let bl_val = ui.cam_backlash_sig.get();
+        let sf_str = if cam_safety_factor.is_finite() {
+            format!("SF {:.2}×", cam_safety_factor)
+        } else {
+            "Frictionless".to_owned()
+        };
+        let wedge_ink = if clock_train_diag.wedge_steps > 0 || cam_safety_factor <= 1.0 {
+            accessible_ink(tc.error, tc.surface, 4.5)
+        } else {
+            accessible_ink(tc.success, tc.surface, 4.5)
+        };
+        cal_rows.push(
+            hstack([
+                label("Cam Base Radius").caption().secondary().build(),
+                spacer().into(),
+                label(format!("{r0_val:.2} stroke"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+            ])
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        cal_rows.push(
+            slider(&ui.cam_base_radius_sig)
+                .key("cam-base-radius-slider")
+                .range(0.20, 4.00)
+                .on_change(clone!([state, ui], move |v| {
+                    let bl = ui.cam_backlash_sig.get_untracked();
+                    update_cam_follower_params_action(&state, &ui, v, bl);
+                }))
+                .build()
+                .with_style(|s| s.min_height(20.0)),
+        );
+        cal_rows.push(
+            hstack([
+                label("Cam Backlash").caption().secondary().build(),
+                spacer().into(),
+                label(format!("{bl_val:.3} stroke"))
+                    .caption()
+                    .monospace()
+                    .tabular_nums()
+                    .build(),
+            ])
+            .align(AlignItems::Center)
+            .build()
+            .fill_width(),
+        );
+        cal_rows.push(
+            slider(&ui.cam_backlash_sig)
+                .key("cam-backlash-slider")
+                .range(0.0, 0.50)
+                .on_change(clone!([state, ui], move |v| {
+                    let r0 = ui.cam_base_radius_sig.get_untracked();
+                    update_cam_follower_params_action(&state, &ui, r0, v);
+                }))
+                .build()
+                .with_style(|s| s.min_height(20.0)),
+        );
+        cal_rows.push(metric_row_with_detail(
+            "Pressure angle",
+            &format!("{cam_alpha_max_deg:.1}°"),
+            Some(&format!("{sf_str} · μs {:.2}", cam_spec_snap.cam_mu_static)),
+            wedge_ink,
+        ));
+        cal_rows.push(metric_row_with_detail(
+            "Peak clock skew",
+            &format!("{:.3} stroke", clock_train_diag.peak_skew_strokes),
+            Some(&format!("{} wedge steps", clock_train_diag.wedge_steps)),
+            wedge_ink,
+        ));
+        if let Some(w) = clock_train_diag.worst_wedge {
+            cal_rows.push(
+                label(format!(
+                    "Wedge on φ{} at {:.0}° (α {:.1}°, μ tan α {:.2})",
+                    w.phase, w.angle_deg, w.pressure_angle_deg, w.mu_tan_alpha
+                ))
+                .caption()
+                .color(wedge_ink)
+                .build(),
+            );
+        }
+    }
+
+    let cal_body = vstack(cal_rows).gap(Space::Xs).build().fill_width();
 
     let cal_cell = RefCell::new(Some(cal_body));
     items.push(

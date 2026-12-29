@@ -2027,7 +2027,13 @@ pub fn synthesize_streaming_computer(
                     if e == odd_count - 1 && w < 4 * w_bits {
                         let r_idx = w / w_bits;
                         let bit = w % w_bits;
-                        Some(((program.initial_regs[r_idx] >> bit) & 1) == 1)
+                        Some(
+                            (u64::from(program.initial_regs[r_idx])
+                                .checked_shr(bit as u32)
+                                .unwrap_or(0)
+                                & 1)
+                                == 1,
+                        )
                     } else {
                         Some(false)
                     }
@@ -2097,7 +2103,7 @@ pub fn synthesize_streaming_computer(
                 let logical_w = sram_words - 1 - ring_slot;
                 let word_val = program.initial_mem.get(logical_w).copied().unwrap_or(0);
                 let init_bit = if phase >= 5 {
-                    Some(((word_val >> b) & 1) == 1)
+                    Some((u64::from(word_val).checked_shr(b as u32).unwrap_or(0) & 1) == 1)
                 } else {
                     None
                 };

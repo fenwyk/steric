@@ -156,6 +156,10 @@ impl GpuWorldState {
             entropy_scrub_dissipation: 0.0,
             actuator_kinetic: 0.0,
             u_actuator: 0.0,
+            clock_bar_kinetic: 0.0,
+            u_cam: 0.0,
+            clock_train_dissipation: 0.0,
+            max_clock_skew_strokes: 0.0,
         }
     }
 

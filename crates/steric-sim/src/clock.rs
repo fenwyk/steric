@@ -16,6 +16,182 @@ use serde::{Deserialize, Serialize};
 
 use crate::units::UnitScale;
 
+/// Physical parameters of the cam-to-follower contact interface for opt-in Level-2
+/// clock-train physics (`ClockTrainPhysicsMode::PhysicalCamLumped`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CamFollowerSpec {
+    /// Pitch-circle base radius of each cam lobe in stroke units (governs peak pressure angle).
+    pub base_radius_strokes: f64,
+    /// Total diametral backlash clearance between cam lobe and desmodromic yoke (stroke units).
+    pub backlash_strokes: f64,
+    /// Cam-to-follower contact stiffness in reduced `K0` multiples.
+    pub contact_stiffness_k0: f64,
+    /// Static Coulomb friction coefficient at the follower guideway & cam interface.
+    pub cam_mu_static: f64,
+    /// Kinetic Coulomb friction coefficient at the follower guideway & cam interface.
+    pub cam_mu_kinetic: f64,
+    /// Effective mass of each phase's follower yoke + rigid clock-bus bar (in rod-mass `M0` units).
+    pub bar_mass_rods: f64,
+    /// Desmodromic (captive push + pull yoke) vs. spring-return unilateral follower.
+    pub desmodromic: bool,
+}
+
+impl Default for CamFollowerSpec {
+    fn default() -> Self {
+        Self::diamond_default()
+    }
+}
+
+impl CamFollowerSpec {
+    /// Calibrated nanoscale diamondoid cam-follower defaults (low sliding friction, tight clearance).
+    #[must_use]
+    pub const fn diamond_default() -> Self {
+        Self {
+            base_radius_strokes: 1.6,
+            backlash_strokes: 0.01,
+            contact_stiffness_k0: 360.0,
+            cam_mu_static: 0.02,
+            cam_mu_kinetic: 0.01,
+            bar_mass_rods: 4.0,
+            desmodromic: true,
+        }
+    }
+
+    /// Calibrated SOI silicon MEMS cam-follower defaults.
+    #[must_use]
+    pub const fn silicon_mems_default() -> Self {
+        Self {
+            base_radius_strokes: 1.8,
+            backlash_strokes: 0.025,
+            contact_stiffness_k0: 360.0,
+            cam_mu_static: 0.08,
+            cam_mu_kinetic: 0.05,
+            bar_mass_rods: 4.0,
+            desmodromic: true,
+        }
+    }
+
+    /// Calibrated desktop 3D-printed PLA (`PolymerMm`) cam-follower defaults.
+    #[must_use]
+    pub const fn polymer_pla_default() -> Self {
+        Self {
+            base_radius_strokes: 2.0,
+            backlash_strokes: 0.06,
+            contact_stiffness_k0: 300.0,
+            cam_mu_static: 0.28,
+            cam_mu_kinetic: 0.22,
+            bar_mass_rods: 4.0,
+            desmodromic: true,
+        }
+    }
+
+    /// Frictionless, zero-backlash desmodromic cam baseline for conservative / adiabatic checks.
+    #[must_use]
+    pub const fn frictionless(base_radius_strokes: f64) -> Self {
+        Self {
+            base_radius_strokes,
+            backlash_strokes: 0.0,
+            contact_stiffness_k0: 360.0,
+            cam_mu_static: 0.0,
+            cam_mu_kinetic: 0.0,
+            bar_mass_rods: 4.0,
+            desmodromic: true,
+        }
+    }
+
+    /// Evaluates the peak geometric cam pressure angle `alpha_max` (in radians) across one full
+    /// revolution of `clock`.
+    #[must_use]
+    pub fn max_pressure_angle_rad(self, clock: &ClockSchedule) -> f64 {
+        let r0 = self.base_radius_strokes.max(0.05);
+        let n = clock.num_phases().clamp(1, 16);
+        let inv_tau = 1.0 / TAU;
+        let mut max_tan = 0.0_f64;
+        let samples = 360usize;
+        for s in 0..samples {
+            let u = (s as f64) / (samples as f64);
+            for p in 0..n {
+                for ch in [ClockChannel::Main, ClockChannel::Push, ClockChannel::Reset] {
+                    let (val, du) = clock.value_and_deriv_at_cycle_fraction(p, ch, u);
+                    let ds_dtheta = (du * inv_tau).abs();
+                    let tan_a = ds_dtheta / (r0 + val).max(0.05);
+                    if tan_a > max_tan {
+                        max_tan = tan_a;
+                    }
+                }
+            }
+        }
+        max_tan.atan()
+    }
+
+    /// Dimensionless static anti-wedging safety factor `1 / (mu_s * tan(alpha_max))`.
+    /// Values `> 1.0` run smoothly; values `<= 1.0` self-lock under static Coulomb friction.
+    #[must_use]
+    pub fn wedge_safety_factor(self, clock: &ClockSchedule) -> f64 {
+        let mu_tan = self.cam_mu_static.max(0.0) * self.max_pressure_angle_rad(clock).tan();
+        if mu_tan <= 1.0e-12 {
+            f64::INFINITY
+        } else {
+            1.0 / mu_tan
+        }
+    }
+}
+
+/// Opt-in physical fidelity for the mechanical power-clock transmission.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum ClockTrainPhysicsMode {
+    /// Default zero-overhead ideal-skew clock: every rod couples to `c_p(theta)` via its
+    /// compliant spring with exact reaction torque on the `ResonantFlywheel`.
+    #[default]
+    IdealSpring,
+    /// Explicit massive rigid `ClockBar` per active `(phase, channel)` comb driven by physical
+    /// cam-to-follower contact (pressure-angle wedging, backlash clearance, and sliding friction).
+    PhysicalCamLumped(CamFollowerSpec),
+}
+
+/// Structured diagnostic event emitted when a cam follower satisfies the self-locking
+/// wedging criterion (`mu_s * tan(alpha) >= 1.0`) under load.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CamWedgeDiagnostic {
+    /// Clock phase index that wedged.
+    pub phase: usize,
+    /// Clock sub-channel (`Main`, `Push`, or `Reset`) that wedged.
+    pub channel: ClockChannel,
+    /// Camshaft angle in degrees `[0, 360)` where wedging occurred.
+    pub angle_deg: f64,
+    /// Instantaneous cam pressure angle `alpha` in degrees.
+    pub pressure_angle_deg: f64,
+    /// Dimensionless wedging ratio `mu_s * tan(alpha)` (`>= 1.0` self-locks).
+    pub mu_tan_alpha: f64,
+    /// Peak normal cam-to-follower contact force in reduced units.
+    pub peak_contact_force: f64,
+    /// Peak reaction torque load on the camshaft in reduced units.
+    pub peak_torque: f64,
+}
+
+/// Live runtime diagnostics for opt-in Level-2 physical clock-train simulation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClockTrainDiagnostics {
+    /// Whether physical cam-follower dynamics (`PhysicalCamLumped`) are active.
+    pub active: bool,
+    /// Peak cam pressure angle observed across all active lobes (degrees).
+    pub peak_pressure_angle_deg: f64,
+    /// Peak dimensionless wedging ratio `mu_s * tan(alpha)` observed.
+    pub peak_mu_tan_alpha: f64,
+    /// Instantaneous maximum tracking lag `max |b_c - s_c(theta)|` across active bars (strokes).
+    pub max_skew_strokes: f64,
+    /// Peak tracking lag observed since reset (strokes).
+    pub peak_skew_strokes: f64,
+    /// Peak cam-to-follower normal contact force observed (reduced units).
+    pub peak_contact_force: f64,
+    /// Total integration steps on which at least one follower self-locked / wedged.
+    pub wedge_steps: u64,
+    /// Bitmask of phases (`1 << p`) that experienced self-locking wedging since reset.
+    pub wedged_phase_mask: u32,
+    /// Most severe cam-wedge event observed since reset.
+    pub worst_wedge: Option<CamWedgeDiagnostic>,
+}
+
 /// Clock actuation model: infinite-inertia kinematic prescription vs. coupled finite-inertia
 /// high-$Q$ resonant flywheel rotational DOF $(\theta, \dot\theta)$.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
@@ -103,6 +279,9 @@ pub struct ClockSchedule {
     /// Clock actuation mode (`Kinematic` default or `ResonantFlywheel` coupled rotational DOF).
     #[serde(default)]
     pub drive_mode: ClockDriveMode,
+    /// Opt-in clock-train mechanical fidelity (`IdealSpring` default or `PhysicalCamLumped`).
+    #[serde(default)]
+    pub train_mode: ClockTrainPhysicsMode,
 }
 
 impl ClockSchedule {
@@ -113,6 +292,7 @@ impl ClockSchedule {
             topology,
             period_reduced: period_reduced.max(1.0e-6),
             drive_mode: ClockDriveMode::Kinematic,
+            train_mode: ClockTrainPhysicsMode::IdealSpring,
         }
     }
 
@@ -120,6 +300,13 @@ impl ClockSchedule {
     #[must_use]
     pub const fn with_drive_mode(mut self, drive_mode: ClockDriveMode) -> Self {
         self.drive_mode = drive_mode;
+        self
+    }
+
+    /// Attaches an opt-in [`ClockTrainPhysicsMode`] (e.g. [`ClockTrainPhysicsMode::PhysicalCamLumped`]).
+    #[must_use]
+    pub const fn with_train_mode(mut self, train_mode: ClockTrainPhysicsMode) -> Self {
+        self.train_mode = train_mode;
         self
     }
 

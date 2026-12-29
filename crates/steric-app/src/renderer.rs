@@ -1560,7 +1560,7 @@ impl StericRenderer {
             alloc_msaa_color_target(&self.device, w, h, self.color_format, CAD_SAMPLE_COUNT);
         let (_depth, depth_view) = alloc_depth_target(&self.device, w, h, CAD_SAMPLE_COUNT);
 
-        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators() {
+        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.requires_cpu_solver() {
             self.upload_gpu_mode_uniforms(world, settings, true);
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings, true);
@@ -2968,7 +2968,16 @@ impl StericRenderer {
         // Update animated 3D flywheel & camshaft rotation angle and normalized speed deviation
         // directly in uniforms (zero per-frame instance buffer reallocations).
         let (fw_theta, fw_omega_dev) = compute_flywheel_kinematics(world, scrub_frame);
-        let (phase_disp_lo, phase_disp_hi) = compute_phase_displacements(&world.clock(), fw_theta);
+        let (phase_disp_lo, phase_disp_hi) = if scrub_frame.is_none()
+            && let Some(bars) = world.clock_bar_displacements()
+        {
+            (
+                [bars[0], bars[1], bars[2], bars[3]],
+                [bars[4], bars[5], bars[6], bars[7]],
+            )
+        } else {
+            compute_phase_displacements(&world.clock(), fw_theta)
+        };
 
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -3139,7 +3148,7 @@ impl StericRenderer {
 
         let use_gpu_zero_copy = self.gpu_sim.is_some()
             && scrub_frame.is_none()
-            && !world.has_coupled_actuators()
+            && !world.requires_cpu_solver()
             && settings.color_mode != ColorMode::JamMargin;
         if use_gpu_zero_copy {
             if !self.using_gpu_rod_binding
@@ -3432,7 +3441,7 @@ impl StericRenderer {
         let px = ((u.clamp(0.0, 1.0) * (self.width as f32)) as u32).min(self.width - 1);
         let py = ((v.clamp(0.0, 1.0) * (self.height as f32)) as u32).min(self.height - 1);
 
-        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.has_coupled_actuators() {
+        if self.gpu_sim.is_some() && scrub_frame.is_none() && !world.requires_cpu_solver() {
             self.upload_gpu_mode_uniforms(world, settings, false);
         } else {
             self.upload_dynamic_state(world, scrub_frame, settings, false);
