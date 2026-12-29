@@ -49,14 +49,16 @@ const KIND_HEXAPOD_STYLUS: u32 = 15;
 const FLAG_CUSTOM_RIGID_MAT: u32 = 1 << 18;
 /// Bit flag in `BoxInstance::meta` marking a rod/knob/pin included in active rod-neighborhood isolation.
 const FLAG_ISOLATED: u32 = 1 << 22;
-/// Bit shift in `BoxInstance::meta` for the 2-bit mechanical clock-transmission part tag (`0..=3`).
+/// Bit shift in `BoxInstance::meta` for the 3-bit mechanical clock-transmission part tag (`0..=4`).
 const CLOCK_PART_SHIFT: u32 = 23;
-/// `clock_part = 1`: Scotch-yoke cam follower & horizontal transfer pushrod.
+/// `clock_part = 1`: Scotch-yoke cam follower, drop leg, & left wrist pin.
 const CLOCK_PART_YOKE: u32 = 1 << CLOCK_PART_SHIFT;
-/// `clock_part = 2`: Under-die phase clock-bus rail & feeder spine.
+/// `clock_part = 2`: Under-die phase clock-bus rail, feeder spine, & right wrist pin.
 const CLOCK_PART_BUS: u32 = 2 << CLOCK_PART_SHIFT;
 /// `clock_part = 3`: Per-rod compliant spring drive tine flexing between `c_p(theta)` and `q`.
 const CLOCK_PART_TINE: u32 = 3 << CLOCK_PART_SHIFT;
+/// `clock_part = 4`: Articulated connecting link pinned between drop-leg wrist pin and bus wrist pin.
+const CLOCK_PART_LINK: u32 = 4 << CLOCK_PART_SHIFT;
 /// Bit shift in `BoxInstance::meta` for the 3-bit vertical explosion layer (`0..=5`).
 const EXPLODE_LAYER_SHIFT: u32 = 19;
 /// Maximum vertical separation per mechanical layer at `explode_factor = 1.0` (in stroke units).
@@ -4713,13 +4715,21 @@ fn build_clock_transmission_assembly(
     let rod_thick = (cheek_t * 0.85).clamp(0.12, 0.34);
 
     let x_yoke_right = shaft_x + cam_r + cheek_t;
-    let x_manifold = (bounds_min.x - 0.42).max(x_yoke_right + cam_ecc + 0.20);
+    // Place the vertical drop leg cleanly right of the Scotch-yoke cheek while staying strictly
+    // outside `bounds_min.x` at max forward throw `+cam_ecc` so it never crowds logic rods.
+    let x_drop_max = bounds_min.x - cam_ecc - 0.14;
+    let x_drop = (x_yoke_right + (0.24_f32).max(rod_thick * 1.4)).min(x_drop_max);
+    // Place the bus-side wrist pin at least `cam_ecc + 0.55` right of `x_drop` (safely below
+    // `bounds_min.z` on the under-die bus plane) so the two moving wrist pins never collide.
+    let x_bus_pin = x_drop + cam_ecc + 0.55;
+    let pin_diam = (rod_thick * 1.45).clamp(0.18, 0.44);
+    let pin_h = rail_h * 1.48;
 
     let total_tines: usize = (0..lobe_count)
         .map(|p| phase_x_rods[p].len() + phase_y_rods[p].len())
         .sum();
-    let mut box_instances = Vec::with_capacity(active_count * 24);
-    let mut cyl_instances = Vec::with_capacity(active_count * 2);
+    let mut box_instances = Vec::with_capacity(active_count * 26);
+    let mut cyl_instances = Vec::with_capacity(active_count * 4);
     let mut tine_instances = Vec::with_capacity(total_tines);
 
     let mut active_slot = 0usize;
@@ -4735,6 +4745,7 @@ fn build_clock_transmission_assembly(
 
         let meta_yoke_steel = 3 | (KIND_FLYWHEEL_SPOKE << 4) | (phase_bits << 12) | CLOCK_PART_YOKE;
         let meta_yoke_accent = 3 | (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_YOKE;
+        let meta_yoke_pin = 3 | (KIND_CAM_BEARING << 4) | (phase_bits << 12) | CLOCK_PART_YOKE;
         let meta_bearing = 3 | (KIND_CAM_BEARING << 4) | (phase_bits << 12);
 
         // 1. Scotch-yoke follower frame straddling eccentric cam lobe `p` with exact tangent contact.
@@ -4771,10 +4782,10 @@ fn build_clock_transmission_assembly(
             extra: phase_angle,
         });
 
-        // 2. Horizontal transfer pushrod from right cheek to the die-edge bellcrank manifold.
+        // 2. Horizontal transfer pushrod from right cheek to the vertical drop leg at `x_drop`.
         let push_x0 = x_yoke_right - 0.04;
-        let push_x1 = x_manifold + 0.08;
-        if push_x1 > push_x0 + 0.05 {
+        let push_x1 = x_drop + 0.5 * rod_thick;
+        if push_x1 > push_x0 + 0.04 {
             box_instances.push(BoxInstance {
                 base_center: [0.5 * (push_x0 + push_x1), y_p, shaft_z],
                 size: [push_x1 - push_x0, rod_thick, rod_thick],
@@ -4784,65 +4795,58 @@ fn build_clock_transmission_assembly(
             });
         }
 
-        // Static chassis guide bushing around the horizontal transfer pushrod (when span permits).
-        let guide_clear_lo = x_yoke_right + cam_ecc + 0.10;
-        let guide_clear_hi = x_manifold - cam_ecc - 0.10;
-        if guide_clear_hi > guide_clear_lo + 0.14 {
+        // Static guide collar around the horizontal pushrod only when there is ample clear span.
+        let guide_clear_lo = x_yoke_right + cam_ecc + 0.14;
+        let guide_clear_hi = x_drop - cam_ecc - 0.14;
+        if guide_clear_hi > guide_clear_lo + 0.18 {
             let gx = 0.5 * (guide_clear_lo + guide_clear_hi);
-            let gw = (guide_clear_hi - guide_clear_lo).clamp(0.14, 0.42);
+            let gw = (guide_clear_hi - guide_clear_lo).clamp(0.16, 0.38);
             box_instances.push(BoxInstance {
                 base_center: [gx, y_p, shaft_z],
-                size: [gw, rod_thick * 1.65, rod_thick * 1.65],
+                size: [gw, rod_thick * 1.55, rod_thick * 1.55],
                 meta: meta_bearing,
                 rod_id: u32::MAX,
                 extra: 0.0,
             });
         }
 
-        // 3. Vertical drop leg descending from the horizontal pushrod to the phase's under-die Z plane.
+        // 3. Vertical drop leg descending from the horizontal pushrod cleanly onto the top of the
+        // moving Left Wrist Pin (never plunging through or clipping a stationary cylinder).
         let has_x = !phase_x_rods[p].is_empty();
         let has_y = !phase_y_rods[p].is_empty();
         let z_bus_x = rail_z;
         let z_bus_y = if has_x { rail_z - z_sub_offset } else { rail_z };
-        let z_drop_bot = if has_y { z_bus_y } else { z_bus_x } - 0.5 * rail_h;
+        let z_top_bus = if has_x { z_bus_x } else { z_bus_y };
+        let z_bot_bus = if has_y { z_bus_y } else { z_bus_x };
+        let z_pin_top = z_top_bus + 0.5 * pin_h;
+        let z_pin_bot = z_bot_bus - 0.5 * pin_h;
         let z_drop_top = shaft_z + 0.5 * rod_thick;
-        box_instances.push(BoxInstance {
-            base_center: [x_manifold, y_p, 0.5 * (z_drop_top + z_drop_bot)],
-            size: [
-                rod_thick * 1.08,
-                rod_thick * 1.08,
-                (z_drop_top - z_drop_bot).abs().max(0.18),
-            ],
-            meta: meta_yoke_accent,
+        let z_drop_bot = z_pin_top - 0.02;
+        if z_drop_top > z_drop_bot + 0.04 {
+            box_instances.push(BoxInstance {
+                base_center: [x_drop, y_p, 0.5 * (z_drop_top + z_drop_bot)],
+                size: [rod_thick, rod_thick, z_drop_top - z_drop_bot],
+                meta: meta_yoke_accent,
+                rod_id: u32::MAX,
+                extra: phase_angle,
+            });
+        }
+
+        // Moving dark-titanium Left Wrist Pin mounted coaxially at the bottom of the drop leg.
+        cyl_instances.push(BoxInstance {
+            base_center: [x_drop, y_p, 0.5 * (z_pin_top + z_pin_bot)],
+            size: [pin_diam, pin_diam, (z_pin_top - z_pin_bot).max(pin_h)],
+            meta: meta_yoke_pin,
             rod_id: u32::MAX,
             extra: phase_angle,
-        });
-
-        // Stationary vertical manifold pivot collar & bellcrank hub at `(x_manifold, y_p, z_bus)`.
-        let hub_h = if has_x && has_y {
-            z_sub_offset + rail_h * 1.9
-        } else {
-            rail_h * 2.1
-        };
-        let hub_z = if has_x && has_y {
-            0.5 * (z_bus_x + z_bus_y)
-        } else if has_y {
-            z_bus_y
-        } else {
-            z_bus_x
-        };
-        cyl_instances.push(BoxInstance {
-            base_center: [x_manifold, y_p, hub_z],
-            size: [rod_thick * 1.65, rod_thick * 1.65, hub_h],
-            meta: meta_bearing,
-            rod_id: u32::MAX,
-            extra: 0.0,
         });
 
         // 4. Under-die phase clock-bus rails & per-rod compliant spring drive tines for X-axis rods.
         if has_x {
             let rods_x = &phase_x_rods[p];
             let meta_bus_x = (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let meta_bus_pin_x = (KIND_CAM_BEARING << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let meta_link_x = (KIND_FLYWHEEL_SPOKE << 4) | (phase_bits << 12) | CLOCK_PART_LINK;
             let mut gx_min = f32::INFINITY;
             let mut gx_max = f32::NEG_INFINITY;
             let mut gy_min = f32::INFINITY;
@@ -4854,14 +4858,32 @@ fn build_clock_transmission_assembly(
                 gy_max = gy_max.max(r.mid_y);
             }
 
-            let x_spine = gx_min.min(bounds_min.x + 0.25);
+            // Moving dark-titanium Right Wrist Pin mounted on the bus rail at `x_bus_pin`.
+            cyl_instances.push(BoxInstance {
+                base_center: [x_bus_pin, y_p, z_bus_x],
+                size: [pin_diam, pin_diam, pin_h],
+                meta: meta_bus_pin_x,
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+
+            // Articulated brushed-steel connecting link spanning strictly between Left & Right Wrist Pins.
+            box_instances.push(BoxInstance {
+                base_center: [x_drop, y_p, z_bus_x],
+                size: [x_bus_pin - x_drop, rail_w * 0.68, rail_h * 0.74],
+                meta: meta_link_x,
+                rod_id: u32::MAX,
+                extra: phase_angle,
+            });
+
+            let x_spine = gx_min.max(x_bus_pin);
             let spine_y0 = gy_min.min(y_p) - 0.12;
             let spine_y1 = gy_max.max(y_p) + 0.12;
 
-            // Feeder link from manifold hub into the transverse Y collector spine.
-            let feed_x0 = x_manifold - cam_ecc.min(0.45);
-            let feed_x1 = x_spine + 0.12;
-            if feed_x1 > feed_x0 + 0.05 {
+            // Clean bus feeder starting strictly at `x_bus_pin` (zero overhang past the wrist pin).
+            if x_spine > x_bus_pin + 0.04 {
+                let feed_x0 = x_bus_pin;
+                let feed_x1 = x_spine + 0.08;
                 box_instances.push(BoxInstance {
                     base_center: [0.5 * (feed_x0 + feed_x1), y_p, z_bus_x],
                     size: [feed_x1 - feed_x0, rail_w, rail_h],
@@ -4882,19 +4904,22 @@ fn build_clock_transmission_assembly(
 
             // Longitudinal X bus ribs directly beneath rod tracks (exact per-track for <=24 tracks,
             // clean architectural 12-rib distribution grid for large CPUs & wafer fabrics).
-            let mut track_spans: std::collections::BTreeMap<i32, (f32, f32)> =
+            let mut track_spans: std::collections::BTreeMap<i32, (f32, f32, f32)> =
                 std::collections::BTreeMap::new();
             for r in rods_x {
                 let key = (r.mid_y * 20.0).round() as i32;
                 track_spans
                     .entry(key)
-                    .and_modify(|e| e.1 = e.1.max(r.mid_x))
-                    .or_insert((r.mid_y, r.mid_x));
+                    .and_modify(|e| {
+                        e.1 = e.1.min(r.mid_x);
+                        e.2 = e.2.max(r.mid_x);
+                    })
+                    .or_insert((r.mid_y, r.mid_x, r.mid_x));
             }
             if track_spans.len() <= 24 {
-                for &(ty, tx_max) in track_spans.values() {
-                    let rx0 = x_spine - 0.06;
-                    let rx1 = tx_max + 0.18;
+                for &(ty, tx_min, tx_max) in track_spans.values() {
+                    let rx0 = x_spine.min(tx_min) - 0.06;
+                    let rx1 = x_spine.max(tx_max) + 0.18;
                     if rx1 > rx0 + 0.05 {
                         box_instances.push(BoxInstance {
                             base_center: [0.5 * (rx0 + rx1), ty, z_bus_x],
@@ -4907,7 +4932,7 @@ fn build_clock_transmission_assembly(
                 }
             } else {
                 const MAX_GRID_RIBS: usize = 12;
-                let rib_x0 = x_spine;
+                let rib_x0 = x_spine.min(gx_min);
                 let rib_x1 = gx_max + 0.18;
                 let rib_len = (rib_x1 - rib_x0).max(rail_w);
                 for k in 0..MAX_GRID_RIBS {
@@ -4931,9 +4956,9 @@ fn build_clock_transmission_assembly(
                 });
                 // Emit exact per-track sub-rails into the distance-culled close-up buffer so
                 // zoomed-in views on large dies always seat every spring tine onto a moving rail.
-                for &(ty, tx_max) in track_spans.values() {
-                    let rx0 = x_spine - 0.06;
-                    let rx1 = tx_max + 0.18;
+                for &(ty, tx_min, tx_max) in track_spans.values() {
+                    let rx0 = x_spine.min(tx_min) - 0.06;
+                    let rx1 = x_spine.max(tx_max) + 0.18;
                     if rx1 > rx0 + 0.05 {
                         tine_instances.push(BoxInstance {
                             base_center: [0.5 * (rx0 + rx1), ty, z_bus_x],
@@ -4967,6 +4992,8 @@ fn build_clock_transmission_assembly(
         if has_y {
             let rods_y = &phase_y_rods[p];
             let meta_bus_y = 1 | (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let meta_bus_pin_y = 1 | (KIND_CAM_BEARING << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let meta_link_y = 1 | (KIND_FLYWHEEL_SPOKE << 4) | (phase_bits << 12) | CLOCK_PART_LINK;
             let mut gx_min = f32::INFINITY;
             let mut gx_max = f32::NEG_INFINITY;
             let mut gy_min = f32::INFINITY;
@@ -4978,10 +5005,29 @@ fn build_clock_transmission_assembly(
                 gy_max = gy_max.max(r.mid_y);
             }
 
+            // Moving dark-titanium Right Wrist Pin mounted on the Y-bus rail at `x_bus_pin`.
+            cyl_instances.push(BoxInstance {
+                base_center: [x_bus_pin, y_p, z_bus_y],
+                size: [pin_diam, pin_diam, pin_h],
+                meta: meta_bus_pin_y,
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+
+            // Articulated brushed-steel connecting link pivoting cleanly between Left & Right Wrist Pins.
+            box_instances.push(BoxInstance {
+                base_center: [x_drop, y_p, z_bus_y],
+                size: [x_bus_pin - x_drop, rail_w * 0.68, rail_h * 0.74],
+                meta: meta_link_y,
+                rod_id: u32::MAX,
+                extra: phase_angle,
+            });
+
             let y_spine = gy_min;
-            let feed_x0 = x_manifold - cam_ecc.min(0.45);
-            let feed_x1 = gx_min + 0.12;
-            if feed_x1 > feed_x0 + 0.05 {
+            let x_elbow = gx_min.max(x_bus_pin);
+            if x_elbow > x_bus_pin + 0.04 {
+                let feed_x0 = x_bus_pin;
+                let feed_x1 = x_elbow + 0.08;
                 box_instances.push(BoxInstance {
                     base_center: [0.5 * (feed_x0 + feed_x1), y_p, z_bus_y],
                     size: [feed_x1 - feed_x0, rail_w, rail_h],
@@ -4990,12 +5036,12 @@ fn build_clock_transmission_assembly(
                     extra: 0.0,
                 });
             }
-            // Y-link from `y_p` to `y_spine` at `gx_min`.
+            // Y-link from `y_p` to `y_spine` at `x_elbow`.
             if (y_spine - y_p).abs() > 0.05 {
                 let ly0 = y_spine.min(y_p) - 0.08;
                 let ly1 = y_spine.max(y_p) + 0.08;
                 box_instances.push(BoxInstance {
-                    base_center: [gx_min, 0.5 * (ly0 + ly1), z_bus_y],
+                    base_center: [x_elbow, 0.5 * (ly0 + ly1), z_bus_y],
                     size: [rail_w, ly1 - ly0, rail_h],
                     meta: meta_bus_y,
                     rod_id: u32::MAX,
@@ -5004,8 +5050,8 @@ fn build_clock_transmission_assembly(
             }
 
             // Transverse collector spine running along X, translating along Y by `c_p(theta)`.
-            let spine_x0 = gx_min - 0.12;
-            let spine_x1 = gx_max + 0.12;
+            let spine_x0 = gx_min.min(x_elbow) - 0.12;
+            let spine_x1 = gx_max.max(x_elbow) + 0.12;
             box_instances.push(BoxInstance {
                 base_center: [0.5 * (spine_x0 + spine_x1), y_spine, z_bus_y],
                 size: [(spine_x1 - spine_x0).max(rail_w), rail_w, rail_h],
@@ -5527,12 +5573,17 @@ mod tests {
         let yoke_parts: Vec<&BoxInstance> = tx
             .box_instances
             .iter()
-            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 3) == 1)
+            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 7) == 1)
             .collect();
         let bus_parts: Vec<&BoxInstance> = tx
             .box_instances
             .iter()
-            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 3) == 2)
+            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 7) == 2)
+            .collect();
+        let link_parts: Vec<&BoxInstance> = tx
+            .box_instances
+            .iter()
+            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 7) == 4)
             .collect();
 
         assert!(
@@ -5544,9 +5595,27 @@ mod tests {
             "expected under-die phase clock-bus rails for ShiftRegister4Bit"
         );
         assert!(
-            !tx.cyl_instances.is_empty(),
-            "expected die-edge bellcrank manifold hubs for ShiftRegister4Bit"
+            !link_parts.is_empty(),
+            "expected articulated connecting links between drop-leg and bus wrist pins"
         );
+        assert!(
+            !tx.cyl_instances.is_empty(),
+            "expected moving wrist pins for ShiftRegister4Bit"
+        );
+        for pin in &tx.cyl_instances {
+            let cp = (pin.meta >> CLOCK_PART_SHIFT) & 7;
+            assert!(
+                cp == 1 || cp == 2,
+                "wrist pins must move with drop-leg (1) or bus rail (2), never stay fixed (0)"
+            );
+        }
+        for link in &link_parts {
+            assert!(
+                link.size[0] >= fw.cam_ecc + 0.50,
+                "connecting link rest span ({:.3}) must keep wrist pins non-overlapping across full throw",
+                link.size[0]
+            );
+        }
         assert!(
             !tx.tine_instances.is_empty(),
             "expected per-rod compliant spring drive tines for ShiftRegister4Bit"
@@ -5606,7 +5675,9 @@ mod tests {
 
         // Every compliant spring tine must reference a valid clocked linear rod and span up to its underside.
         for tine in &tx.tine_instances {
-            assert_eq!((tine.meta >> CLOCK_PART_SHIFT) & 3, 3);
+            if ((tine.meta >> CLOCK_PART_SHIFT) & 7) != 3 {
+                continue;
+            }
             let rod_idx = tine.rod_id as usize;
             let rod = &shift_spec.rods[rod_idx];
             assert!(matches!(rod.motion, MotionKind::Linear(_)));

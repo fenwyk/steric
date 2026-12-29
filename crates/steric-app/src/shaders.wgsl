@@ -71,7 +71,7 @@ struct InstanceIn {
     // bit 18: custom rigid material flag (reads rigid_materials[rod_id])
     // bits 19..21: explode_layer (0=GuideFrame, 1=Tier0Lo, 2=Tier0Hi, 3=ZCoupler, 4=Tier1Lo, 5=Tier1Hi)
     // bit 22: FLAG_ISOLATED (included in active rod-neighborhood isolation set)
-    // bits 23..24: clock_part (0=normal, 1=ScotchYokeFollower, 2=PhaseClockBus, 3=CompliantSpringTine)
+    // bits 23..25: clock_part (0=normal, 1=ScotchYokeFollower, 2=PhaseClockBus, 3=CompliantSpringTine, 4=ArticulatedLink)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
     @location(6) extra: f32,
@@ -119,7 +119,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     let phase_bits = (inst.flags >> 12u) & 15u;
     let motion_bits = (inst.flags >> 16u) & 3u;
     let explode_layer = (inst.flags >> 19u) & 7u;
-    let clock_part = (inst.flags >> 23u) & 3u;
+    let clock_part = (inst.flags >> 23u) & 7u;
     let is_plate_preview = u.flywheel_dyn.w > 0.5;
     let explode_z = select(u.flywheel_dyn.z, 0.0, is_plate_preview);
 
@@ -200,6 +200,31 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
         let shear = dq / max(inst_size.z, 0.25);
         world_normal = normalize(n0 - shear * dot(n0, dir) * vec3<f32>(0.0, 0.0, 1.0));
         stress = abs(dq);
+    } else if clock_part == 4u && !is_plate_preview {
+        // Articulated connecting link spanning cleanly between the Scotch-yoke drop-leg wrist pin
+        // (`base_center + [dx_yoke, 0, 0]`) and the phase bus-rail wrist pin
+        // (`base_center + [size.x, 0, 0] + axis_vec(axis_bits) * c_p(theta)`).
+        let dx_yoke = u.clock_kin.x * cos(u.flywheel_pose.w + inst.extra);
+        let cp = phase_disp(phase_bits);
+        var p_left = inst.base_center + vec3<f32>(dx_yoke, 0.0, 0.0);
+        var p_right = inst.base_center + vec3<f32>(inst.size.x, 0.0, 0.0) + axis_vec(axis_bits) * cp;
+        if explode_z > 0.0001 {
+            p_left.x -= 1.6 * explode_z;
+            p_right.z -= (1.5 + 0.35 * f32(phase_bits)) * explode_z;
+        }
+        let seg = p_right - p_left;
+        let seg_len = max(length(seg), 0.05);
+        let dir_x = seg / seg_len;
+        let ref_up = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(0.0, 1.0, 0.0), abs(dir_x.z) > 0.95);
+        let dir_y = normalize(cross(ref_up, dir_x));
+        let dir_z = cross(dir_x, dir_y);
+        let u_along = v.pos.x + 0.5;
+        world_pos = p_left
+            + dir_x * (u_along * seg_len)
+            + dir_y * (v.pos.y * inst.size.y)
+            + dir_z * (v.pos.z * inst.size.z);
+        world_normal = normalize(dir_x * v.normal.x + dir_y * v.normal.y + dir_z * v.normal.z);
+        out_rod_id = 0xffffffffu;
     } else if kind_bits >= 12u {
         // Coupled 6-DOF Stewart Platform hexapod, external mechanisms (sorting rotors, valves,
         // articulated arms), and data-driven custom visual rigs transformed by `rigid_transforms`.
@@ -295,6 +320,8 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
             let z_bot_off = -(1.5 + 0.35 * f32(phase_bits)) * explode_z;
             let z_top_off = select(0.0, f32(explode_layer - 1u) * explode_z, explode_layer > 1u);
             world_pos.z += mix(z_bot_off, z_top_off, t_vert);
+        } else if clock_part == 4u {
+            // Endpoint explosion already applied in exact pin-to-pin frame above.
         } else if kind_bits >= 7u && kind_bits <= 11u {
             world_pos.x -= 1.6 * explode_z;
         } else if kind_bits < 12u {
@@ -309,7 +336,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var out: VsOut;
     var culled = false;
     if !is_plate_preview {
-        if clock_part == 1u || clock_part == 2u {
+        if clock_part == 1u || clock_part == 2u || clock_part == 4u {
             if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
                 culled = true;
             }
@@ -391,12 +418,16 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     let kind_bits = (flags >> 4u) & 15u;
     let role_bits = (flags >> 8u) & 15u;
     let phase_bits = (flags >> 12u) & 15u;
-    let clock_part = (flags >> 23u) & 3u;
+    let clock_part = (flags >> 23u) & 7u;
     let mode = i32(round(u.params.x));
 
-    // Mechanical power-clock transmission (Scotch-yoke followers, under-die phase bus rails,
-    // and compliant spring drive tines flexing under steric load).
+    // Mechanical power-clock transmission (Scotch-yoke followers, moving wrist pins,
+    // articulated connecting links, under-die phase bus rails, and flexing spring tines).
     if clock_part == 1u {
+        if kind_bits == 11u {
+            // Machined dark titanium wrist pin at the Scotch-yoke drop-leg joint.
+            return vec3<f32>(0.28, 0.32, 0.38);
+        }
         if kind_bits == 10u {
             let phase_col = cam_phase_color(phase_bits);
             let blend = select(0.48, 0.90, mode == 1);
@@ -406,9 +437,19 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
         return vec3<f32>(0.56, 0.61, 0.68);
     }
     if clock_part == 2u {
+        if kind_bits == 11u {
+            // Machined dark titanium wrist pin at the phase bus-rail joint.
+            return vec3<f32>(0.28, 0.32, 0.38);
+        }
         let phase_col = cam_phase_color(phase_bits);
         let blend = select(select(0.42, 0.90, mode == 1), 0.22, mode >= 2);
         return mix(vec3<f32>(0.24, 0.28, 0.34), phase_col, blend);
+    }
+    if clock_part == 4u {
+        // Brushed steel articulated connecting link between drop-leg pin and bus-rail pin.
+        let phase_col = cam_phase_color(phase_bits);
+        let blend = select(0.18, 0.85, mode == 1);
+        return mix(vec3<f32>(0.68, 0.73, 0.80), phase_col, blend);
     }
     if clock_part == 3u {
         // Compliant spring drive tine: phase-coded spring steel when tracking freely,
@@ -561,7 +602,7 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let normal_var = dot(dn_x, dn_x) + dot(dn_y, dn_y);
 
     let kind_bits = (frag.flags >> 4u) & 15u;
-    let clock_part = (frag.flags >> 23u) & 3u;
+    let clock_part = (frag.flags >> 23u) & 7u;
     if u.flywheel_dyn.w <= 0.5 && kind_bits < 7u && clock_part == 0u && check_clip(frag.world_pos) {
         discard;
     }
