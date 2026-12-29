@@ -55,9 +55,11 @@ fn main() {
     let mut stl_chamfer_mm = 0.30_f32;
     let mut include_frame = true;
     let mut include_coupon = true;
-    let mut clock_train_physical = false;
+    let mut clock_train_cli: u8 = 0; // 0 = ideal, 1 = cam (lumped), 2 = elastic
     let mut cam_base_radius_override: Option<f64> = None;
     let mut cam_backlash_override: Option<f64> = None;
+    let mut cam_bus_segments: usize = 8;
+    let mut cam_axial_scale: f64 = 1.0;
 
     let mut i = 0;
     while i < args.len() {
@@ -219,7 +221,27 @@ fn main() {
             "--clock-train" => {
                 i += 1;
                 if let Some(m) = args.get(i) {
-                    clock_train_physical = matches!(m.as_str(), "cam" | "physical" | "lumped");
+                    clock_train_cli = match m.as_str() {
+                        "cam" | "physical" | "lumped" => 1,
+                        "elastic" | "skew" | "wave" => 2,
+                        _ => 0,
+                    };
+                }
+            }
+            "--bus-segments" => {
+                i += 1;
+                if let Some(p) = args.get(i)
+                    && let Ok(v) = p.parse::<usize>()
+                {
+                    cam_bus_segments = v.clamp(2, 64);
+                }
+            }
+            "--axial-scale" => {
+                i += 1;
+                if let Some(p) = args.get(i)
+                    && let Ok(v) = p.parse::<f64>()
+                {
+                    cam_axial_scale = v.clamp(0.05, 25.0);
                 }
             }
             "--cam-radius" => {
@@ -243,7 +265,7 @@ fn main() {
                     "Usage: steric-eda [--yosys FILE [--bennett] | --real FILE.real | --janus FILE.janus | --project FILE.steric |\n\
                      \x20                  --builtin full-adder|counter2|acc4|alu4|risc4|cuccaro1|cuccaro4|rev_fredkin|rev_alu4|rev_risc4|rev_alu16|rev_risc16|rev_sram|rev_sram_port|rev_risc16_soc|streaming_rev_risc4|streaming_rev_risc4_tmr|streaming_computer|streaming_computer_tmr|streaming_rev_risc16|autonomous_computer]\n\
                      \x20                 [--top MODULE] [--pdk pdk0|pdk1|pdk2] [--material diamond|mems|polymer] [--material-json FILE.json] [--period REDUCED_T]\n\
-                     \x20                 [--clock-train ideal|cam] [--cam-radius R0] [--cam-backlash DELTA]\n\
+                     \x20                 [--clock-train ideal|cam|elastic] [--cam-radius R0] [--cam-backlash DELTA] [--bus-segments N] [--axial-scale K]\n\
                      \x20                 [--circuit OUT.json] [--save-project OUT.steric] [--report-dir DIR] [--audit-presets]\n\
                      \x20                 [--stl OUT.stl] [--split-plates DIR] [--export-gds OUT.gds] [--export-svg OUT.svg]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
@@ -838,7 +860,7 @@ fn main() {
         println!("  [{:?}] {}: {}", issue.severity, issue.rule, issue.message);
     }
 
-    if clock_train_physical {
+    if clock_train_cli > 0 {
         let mut cam = match material {
             MaterialPreset::DiamondNm => CamFollowerSpec::diamond_default(),
             MaterialPreset::SiliconMemsUm => CamFollowerSpec::silicon_mems_default(),
@@ -850,9 +872,16 @@ fn main() {
         if let Some(bl) = cam_backlash_override {
             cam.backlash_strokes = bl;
         }
-        spec.clock = spec
-            .clock
-            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam));
+        let train_mode = if clock_train_cli == 2 {
+            ClockTrainPhysicsMode::PhysicalCamElastic {
+                cam,
+                bus_segments: cam_bus_segments,
+                axial_stiffness_scale: cam_axial_scale,
+            }
+        } else {
+            ClockTrainPhysicsMode::PhysicalCamLumped(cam)
+        };
+        spec.clock = spec.clock.with_train_mode(train_mode);
         let alpha_deg = cam.max_pressure_angle_rad(&spec.clock).to_degrees();
         let sf = cam.wedge_safety_factor(&spec.clock);
         if let Ok(mut sim) = SimWorld::new(spec.clone(), 2026) {
@@ -861,18 +890,37 @@ fn main() {
             sim.step_n(steps);
             let diag = sim.clock_train_diagnostics();
             let e = sim.energy();
-            println!(
-                "ClockTrain: PhysicalCamLumped (R0={:.2}, backlash={:.3}, mu_s={:.2}) | alpha_max={:.1} deg (SF={:.2}) | peak_skew={:.3} stroke | wedge_steps={} | cam_diss={:.3e} | residual={:+.2e}",
-                cam.base_radius_strokes,
-                cam.backlash_strokes,
-                cam.cam_mu_static,
-                alpha_deg,
-                sf,
-                diag.peak_skew_strokes,
-                diag.wedge_steps,
-                e.clock_train_dissipation,
-                e.first_law_residual()
-            );
+            if clock_train_cli == 2 {
+                println!(
+                    "ClockTrain: PhysicalCamElastic ({} seg, axial={:.2}x, R0={:.2}, backlash={:.3}, mu_s={:.2}) | alpha_max={:.1} deg (SF={:.2}) | peak_skew={:.3} | axial_skew={:.3} (tau/Tr={:.2}) | wedge_steps={} | cam_diss={:.3e} | residual={:+.2e}",
+                    diag.bus_segments,
+                    cam_axial_scale,
+                    cam.base_radius_strokes,
+                    cam.backlash_strokes,
+                    cam.cam_mu_static,
+                    alpha_deg,
+                    sf,
+                    diag.peak_skew_strokes,
+                    diag.peak_axial_skew_strokes,
+                    diag.acoustic_transit_ratio,
+                    diag.wedge_steps,
+                    e.clock_train_dissipation,
+                    e.first_law_residual()
+                );
+            } else {
+                println!(
+                    "ClockTrain: PhysicalCamLumped (R0={:.2}, backlash={:.3}, mu_s={:.2}) | alpha_max={:.1} deg (SF={:.2}) | peak_skew={:.3} stroke | wedge_steps={} | cam_diss={:.3e} | residual={:+.2e}",
+                    cam.base_radius_strokes,
+                    cam.backlash_strokes,
+                    cam.cam_mu_static,
+                    alpha_deg,
+                    sf,
+                    diag.peak_skew_strokes,
+                    diag.wedge_steps,
+                    e.clock_train_dissipation,
+                    e.first_law_residual()
+                );
+            }
         }
     }
 

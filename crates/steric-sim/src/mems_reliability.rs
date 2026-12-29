@@ -13,6 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::clock::CamFollowerSpec;
 use crate::model::{CircuitSpec, Regime};
 
 /// Young's modulus of single-crystal `<110>` silicon (Pa).
@@ -132,6 +133,30 @@ impl MemsVerdict {
     }
 }
 
+/// First-principles Archard PV sliding wear & Hertzian contact stress budget for a `PDK-2`
+/// silicon MEMS cam-to-follower clock transmission (Level-2 M3).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CamWearReport {
+    /// Active cam pitch-circle base radius in micrometers (`R0 * L0`).
+    pub cam_base_radius_um: f64,
+    /// Peak geometric cam pressure angle `alpha_max` in degrees.
+    pub max_pressure_angle_deg: f64,
+    /// Static anti-wedging safety factor `1 / (mu_coating * tan(alpha_max))`.
+    pub wedge_safety_factor: f64,
+    /// Mean cam-surface sliding velocity `v_slip = 2 * pi * f_clk * R_eff` in `m/s`.
+    pub sliding_velocity_mps: f64,
+    /// Peak normal cam-to-follower contact load per cam lobe in micro-newtons (`µN`).
+    pub peak_contact_load_un: f64,
+    /// Peak 2D cylindrical Hertzian line-contact pressure `p_0` in MPa.
+    pub hertz_pressure_mpa: f64,
+    /// Contact pressure × sliding velocity (`PV`) product in `MPa·m/s`.
+    pub pv_mpa_mps: f64,
+    /// Estimated cam revolutions before flank wear erodes `10%` of stroke clearance (`0.10 L0`).
+    pub cam_endurance_cycles: f64,
+    /// Estimated wall-clock cam lifetime at `clock_freq_hz` in seconds (`f64::INFINITY` for non-contact).
+    pub cam_lifetime_seconds: f64,
+}
+
 /// Complete physical reliability & tribology engineering audit for a `PDK-2` MEMS circuit.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemsReliabilityReport {
@@ -165,6 +190,8 @@ pub struct MemsReliabilityReport {
     pub endurance_cycles: f64,
     /// Estimated wall-clock lifetime at `clock_freq_hz` in seconds (`f64::INFINITY` for non-contact).
     pub lifetime_seconds: f64,
+    /// Level-2 M3 cam-to-follower Hertzian PV & Archard wear budget for the clock drive train.
+    pub cam_wear: CamWearReport,
     /// Overall engineering feasibility verdict.
     pub verdict: MemsVerdict,
     /// Concise actionable engineering notes highlighting dominant bottlenecks.
@@ -267,6 +294,61 @@ pub fn analyze_mems_reliability(spec: &CircuitSpec, coating: MemsCoating) -> Mem
         (cycles, life_s)
     };
 
+    // 4. Cam-follower Hertzian PV & Archard wear endurance (Level-2 M3).
+    let cam_spec = spec
+        .clock
+        .train_mode
+        .cam_spec()
+        .unwrap_or_else(CamFollowerSpec::silicon_mems_default);
+    let cam_r0_strokes = cam_spec.base_radius_strokes.max(0.05);
+    let cam_base_radius_um = cam_r0_strokes * stroke_um;
+    let r_eff_m = (cam_r0_strokes + 0.5) * stroke_m;
+    let alpha_max_rad = cam_spec.max_pressure_angle_rad(&spec.clock);
+    let max_pressure_angle_deg = alpha_max_rad.to_degrees();
+    let coating_mu = coating.friction_mu();
+    let mu_tan_max = coating_mu * alpha_max_rad.tan();
+    let cam_wedge_sf = if mu_tan_max <= 1.0e-12 {
+        f64::INFINITY
+    } else {
+        1.0 / mu_tan_max
+    };
+    let cam_perim_m = std::f64::consts::TAU * r_eff_m;
+    let sliding_velocity_mps = cam_perim_m * clock_freq_hz;
+    let n_phases = spec.clock.num_phases().max(1);
+    let rods_per_phase = (spec.rods.len() / n_phases).max(1) as f64;
+    let cos_alpha = alpha_max_rad.cos().max(0.15);
+    let peak_cam_load_n = ((1.5 * restore_force_n * rods_per_phase).max(0.5e-6)) / cos_alpha;
+    let peak_contact_load_un = peak_cam_load_n * 1.0e6;
+    // 2D cylindrical Hertzian line contact across 2 um SOI device thickness (nu_Si = 0.22).
+    let e_star_pa = SILICON_110_YOUNGS_MODULUS_PA / (2.0 * (1.0 - 0.22 * 0.22));
+    let soi_thickness_m = 2.0e-6;
+    let hertz_pressure_pa =
+        ((peak_cam_load_n * e_star_pa) / (std::f64::consts::PI * soi_thickness_m * r_eff_m)).sqrt();
+    let hertz_pressure_mpa = hertz_pressure_pa * 1.0e-6;
+    let pv_mpa_mps = hertz_pressure_mpa * sliding_velocity_mps;
+    let (cam_endurance_cycles, cam_lifetime_seconds) = if kw <= 0.0 {
+        (f64::INFINITY, f64::INFINITY)
+    } else {
+        // Allowable cam flank wear volume before 10% stroke clearance erosion over swept flank area.
+        let cam_flank_area_m2 = cam_perim_m * soi_thickness_m;
+        let cam_allowable_vol_m3 = cam_flank_area_m2 * (0.10 * stroke_m);
+        let mean_cam_load_n = 0.5 * peak_cam_load_n;
+        let cam_vol_per_rev = kw * mean_cam_load_n * cam_perim_m;
+        let cyc = (cam_allowable_vol_m3 / cam_vol_per_rev.max(1.0e-40)).min(1.0e18);
+        (cyc, cyc / clock_freq_hz.max(1.0))
+    };
+    let cam_wear = CamWearReport {
+        cam_base_radius_um,
+        max_pressure_angle_deg,
+        wedge_safety_factor: cam_wedge_sf,
+        sliding_velocity_mps,
+        peak_contact_load_un,
+        hertz_pressure_mpa,
+        pv_mpa_mps,
+        cam_endurance_cycles,
+        cam_lifetime_seconds,
+    };
+
     let mut notes = Vec::new();
     if fatigue_safety_factor < 3.0 {
         notes.push(format!(
@@ -302,13 +384,33 @@ pub fn analyze_mems_reliability(spec: &CircuitSpec, coating: MemsCoating) -> Mem
         ));
     }
 
+    if cam_wear.wedge_safety_factor.is_finite() && cam_wear.wedge_safety_factor <= 1.0 {
+        notes.push(format!(
+            "Cam-follower self-locks under {} (α_max {:.1}°, SF {:.2}×) — enlarge cam base radius R₀ or use UNCD/FDTS coating.",
+            coating.short_label(),
+            cam_wear.max_pressure_angle_deg,
+            cam_wear.wedge_safety_factor
+        ));
+    } else if cam_wear.cam_endurance_cycles.is_finite() && cam_wear.cam_endurance_cycles < 1.0e7 {
+        notes.push(format!(
+            "Cam flank wear limits clock drive to {:.1e} rev ({}, PV {:.2} MPa·m/s) under {}.",
+            cam_wear.cam_endurance_cycles,
+            format_duration_human(cam_wear.cam_lifetime_seconds),
+            cam_wear.pv_mpa_mps,
+            coating.short_label()
+        ));
+    }
+
     let verdict = if fatigue_safety_factor < 2.0
         || (stiction_safety_factor.is_finite() && stiction_safety_factor < 1.0)
         || (endurance_cycles.is_finite() && endurance_cycles < 1.0e5)
+        || (cam_wear.cam_endurance_cycles.is_finite() && cam_wear.cam_endurance_cycles < 1.0e5)
     {
         MemsVerdict::RedesignRequired
     } else if (stiction_safety_factor.is_finite() && stiction_safety_factor < 2.0)
         || (endurance_cycles.is_finite() && endurance_cycles < 1.0e8)
+        || (cam_wear.cam_endurance_cycles.is_finite() && cam_wear.cam_endurance_cycles < 1.0e8)
+        || (cam_wear.wedge_safety_factor.is_finite() && cam_wear.wedge_safety_factor <= 1.2)
     {
         MemsVerdict::CoatingOrTuningNeeded
     } else {
@@ -331,6 +433,7 @@ pub fn analyze_mems_reliability(spec: &CircuitSpec, coating: MemsCoating) -> Mem
         recommended_min_k_flex_npm,
         endurance_cycles,
         lifetime_seconds,
+        cam_wear,
         verdict,
         notes,
     }
@@ -395,6 +498,30 @@ mod tests {
         let cap = analyze_mems_reliability(&spec, MemsCoating::NonContactCapacitive);
         assert!(cap.stiction_safety_factor.is_infinite());
         assert!(cap.endurance_cycles.is_infinite());
+        assert!(cap.cam_wear.cam_endurance_cycles.is_infinite());
+        assert!(cap.cam_wear.wedge_safety_factor.is_infinite());
         assert_eq!(cap.verdict, MemsVerdict::Fabricable);
+
+        // Verify Level-2 M3 cam-follower Archard PV wear scaling across coatings & base radius.
+        assert!(
+            uncd.cam_wear.cam_endurance_cycles > bare.cam_wear.cam_endurance_cycles * 1_000.0,
+            "UNCD/DLC must deliver >1000x longer cam wear endurance than bare Si"
+        );
+        assert!(
+            bare.cam_wear.pv_mpa_mps > 0.0 && bare.cam_wear.hertz_pressure_mpa > 0.0,
+            "cam wear report must compute positive Hertzian stress and PV load"
+        );
+        let mut tight_spec = spec.clone();
+        let mut tight_cam = CamFollowerSpec::silicon_mems_default();
+        tight_cam.base_radius_strokes = 0.25;
+        tight_spec.clock = tight_spec.clock.with_train_mode(
+            crate::clock::ClockTrainPhysicsMode::PhysicalCamLumped(tight_cam),
+        );
+        let tight_bare = analyze_mems_reliability(&tight_spec, MemsCoating::BareSilicon);
+        assert!(
+            tight_bare.cam_wear.wedge_safety_factor < 1.0,
+            "tight R0=0.25 cam under bare Si (mu=0.65) must flag cam self-locking, got SF={}",
+            tight_bare.cam_wear.wedge_safety_factor
+        );
     }
 }

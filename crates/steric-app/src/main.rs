@@ -594,10 +594,15 @@ struct WorkbenchState {
     thermal_points: Vec<ThermalPoint>,
     /// Whether physical 6-DOF Stewart hexapod input actuation persists across resets/circuit loads.
     hexapod_enabled: bool,
-    /// Opt-in Level-2 physical cam-follower clock-train physics (`false` = zero-overhead IdealSpring).
-    clock_train_physical: bool,
-    /// Active Level-2 cam-follower contact specification when `clock_train_physical` is enabled.
+    /// Opt-in Level-2 clock-train mode index: `0` = IdealSpring, `1` = PhysicalCamLumped,
+    /// `2` = PhysicalCamElastic (axially elastic multi-segment bus wave skew).
+    clock_train_mode_idx: usize,
+    /// Active Level-2 cam-follower contact specification when `clock_train_mode_idx > 0`.
     cam_spec: CamFollowerSpec,
+    /// Number of axial elastic finite elements per clock-bus rail when `clock_train_mode_idx == 2`.
+    cam_bus_segments: usize,
+    /// Dimensionless axial wave stiffness scale when `clock_train_mode_idx == 2`.
+    cam_axial_scale: f64,
     /// Material preset that `cam_spec`'s default geometry/tribology was last synced against.
     cam_spec_material: MaterialPreset,
 
@@ -650,46 +655,52 @@ const fn default_cam_spec_for_material(material: MaterialPreset) -> CamFollowerS
 }
 
 fn sync_cam_sliders_ui(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
-    let (r0, bl) = {
+    let (r0, bl, segs, ax) = {
         let st = state.borrow();
         (
             st.cam_spec.base_radius_strokes as f32,
             st.cam_spec.backlash_strokes as f32,
+            st.cam_bus_segments as f32,
+            st.cam_axial_scale as f32,
         )
     };
     ui.cam_base_radius_sig.set(r0);
     ui.cam_backlash_sig.set(bl);
+    ui.cam_bus_segments_sig.set(segs);
+    ui.cam_axial_scale_sig.set(ax);
 }
 
 fn set_clock_train_mode_action(
     state: &Rc<RefCell<WorkbenchState>>,
     ui: &WorkbenchUi,
-    physical: bool,
+    mode_idx: usize,
 ) {
+    let clamped = mode_idx.min(2);
     {
         let mut st = state.borrow_mut();
-        st.clock_train_physical = physical;
-        let mode = if physical {
+        st.clock_train_mode_idx = clamped;
+        if clamped > 0 {
             let scale_len = st.world.scale().length_m;
             st.sync_cam_spec_for_material(scale_len, true);
-            ClockTrainPhysicsMode::PhysicalCamLumped(st.cam_spec)
-        } else {
-            ClockTrainPhysicsMode::IdealSpring
-        };
+        }
+        let mode = st.active_clock_train_mode();
         st.world.set_clock_train_mode(mode);
         let spec_snap = st.world.spec().clone();
         if let Some(r) = st.renderer.as_mut() {
             r.set_gpu_clock_train_mode(mode, &spec_snap);
         }
     }
-    ui.clock_train_mode_sig.set(usize::from(physical));
+    ui.clock_train_mode_sig.set(clamped);
     sync_cam_sliders_ui(state, ui);
-    if physical {
-        ui.toasts
-            .info("Physical Cam clock-train physics enabled (cam contact, backlash & wedging)");
-    } else {
-        ui.toasts.info("Switched clock train to Ideal Spring mode");
-    }
+    match clamped {
+        1 => ui
+            .toasts
+            .info("Physical Cam clock-train physics enabled (cam contact, backlash & wedging)"),
+        2 => ui.toasts.info(
+            "Elastic Skew clock-train physics enabled (multi-segment axial bus wave propagation)",
+        ),
+        _ => ui.toasts.info("Switched clock train to Ideal Spring mode"),
+    };
     ui.bump_hud();
 }
 
@@ -703,8 +714,32 @@ fn update_cam_follower_params_action(
         let mut st = state.borrow_mut();
         st.cam_spec.base_radius_strokes = f64::from(base_radius).clamp(0.15, 5.0);
         st.cam_spec.backlash_strokes = f64::from(backlash).clamp(0.0, 0.60);
-        if st.clock_train_physical {
-            let mode = ClockTrainPhysicsMode::PhysicalCamLumped(st.cam_spec);
+        if st.clock_train_mode_idx > 0 {
+            let mode = st.active_clock_train_mode();
+            st.world.set_clock_train_mode(mode);
+            let spec_snap = st.world.spec().clone();
+            if let Some(r) = st.renderer.as_mut() {
+                r.set_gpu_clock_train_mode(mode, &spec_snap);
+            }
+        }
+    }
+    ui.bump_hud();
+}
+
+fn update_elastic_bus_params_action(
+    state: &Rc<RefCell<WorkbenchState>>,
+    ui: &WorkbenchUi,
+    bus_segments: f32,
+    axial_scale: f32,
+) {
+    let segs = (bus_segments.round() as usize).clamp(2, 64);
+    let ax = f64::from(axial_scale).clamp(0.05, 10.0);
+    {
+        let mut st = state.borrow_mut();
+        st.cam_bus_segments = segs;
+        st.cam_axial_scale = ax;
+        if st.clock_train_mode_idx == 2 {
+            let mode = st.active_clock_train_mode();
             st.world.set_clock_train_mode(mode);
             let spec_snap = st.world.spec().clone();
             if let Some(r) = st.renderer.as_mut() {
@@ -994,8 +1029,10 @@ impl WorkbenchState {
             adiabatic_points: Vec::new(),
             thermal_points: Vec::new(),
             hexapod_enabled: false,
-            clock_train_physical: false,
+            clock_train_mode_idx: 0,
             cam_spec: default_cam_spec_for_material(material),
+            cam_bus_segments: 8,
+            cam_axial_scale: 1.0,
             cam_spec_material: material,
             preferences: prefs,
             prefs_snapshot: None,
@@ -1224,6 +1261,18 @@ impl WorkbenchState {
         self.cam_spec_material = self.material;
     }
 
+    const fn active_clock_train_mode(&self) -> ClockTrainPhysicsMode {
+        match self.clock_train_mode_idx {
+            1 => ClockTrainPhysicsMode::PhysicalCamLumped(self.cam_spec),
+            2 => ClockTrainPhysicsMode::PhysicalCamElastic {
+                cam: self.cam_spec,
+                bus_segments: self.cam_bus_segments,
+                axial_stiffness_scale: self.cam_axial_scale,
+            },
+            _ => ClockTrainPhysicsMode::IdealSpring,
+        }
+    }
+
     fn reload_circuit(&mut self, reset_camera: bool, keep_inputs: bool) {
         let mut spec = if let Some(custom) = self.custom_circuit_spec.clone() {
             custom
@@ -1234,10 +1283,9 @@ impl WorkbenchState {
             mat.apply_to_circuit(&mut spec);
         }
         self.sync_cam_spec_for_material(spec.scale.length_m, false);
-        if self.clock_train_physical {
-            spec.clock = spec
-                .clock
-                .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(self.cam_spec));
+        let train_mode = self.active_clock_train_mode();
+        if train_mode.is_physical() {
+            spec.clock = spec.clock.with_train_mode(train_mode);
         }
         self.load_spec_into_world(spec, reset_camera, keep_inputs);
     }
@@ -1643,6 +1691,8 @@ struct WorkbenchUi {
     clock_train_mode_sig: Signal<usize>,
     cam_base_radius_sig: Signal<f32>,
     cam_backlash_sig: Signal<f32>,
+    cam_bus_segments_sig: Signal<f32>,
+    cam_axial_scale_sig: Signal<f32>,
 }
 
 impl WorkbenchUi {
@@ -1748,6 +1798,8 @@ impl WorkbenchUi {
             clock_train_mode_sig: Signal::new(0_usize),
             cam_base_radius_sig: Signal::new(1.6_f32),
             cam_backlash_sig: Signal::new(0.01_f32),
+            cam_bus_segments_sig: Signal::new(8.0_f32),
+            cam_axial_scale_sig: Signal::new(1.0_f32),
         }
     }
 
@@ -8944,7 +8996,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         cal_name,
         cal_wall,
         cal_prov,
-        clock_train_physical,
+        clock_train_mode_idx,
         clock_train_diag,
         cam_spec_snap,
         cam_diss_si,
@@ -8971,7 +9023,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             cal_name,
             cal_wall,
             cal_prov,
-            clock_train_physical,
+            clock_train_mode_idx,
             clock_train_diag,
             cam_spec_snap,
             cam_diss_si,
@@ -9033,7 +9085,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 cn,
                 cw,
                 cp,
-                st.clock_train_physical,
+                st.clock_train_mode_idx,
                 ct_diag,
                 st.cam_spec,
                 cam_diss,
@@ -9050,7 +9102,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             cal_name,
             cal_wall,
             cal_prov,
-            clock_train_physical,
+            clock_train_mode_idx,
             clock_train_diag,
             cam_spec_snap,
             cam_diss_si,
@@ -9365,7 +9417,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 fw_ink,
             ));
         }
-        if clock_train_physical {
+        if clock_train_mode_idx > 0 {
             let ct_ink = if clock_train_diag.wedge_steps > 0 {
                 accessible_ink(tc.error, tc.surface, 4.5)
             } else {
@@ -9440,19 +9492,24 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         divider().build(),
         hstack([
             Tooltip::new(
-                "Opt-in physical cam-follower contact, backlash clearance, and pressure-angle wedging",
+                "Opt-in physical cam-follower contact, backlash clearance, pressure-angle wedging, and multi-segment elastic bus skew",
             )
             .trigger(label("Clock Train").caption().secondary().build())
             .build(),
             spacer().into(),
-            if clock_train_physical {
+            if clock_train_mode_idx > 0 {
+                let prefix = if clock_train_mode_idx == 2 {
+                    "Elastic"
+                } else {
+                    "Cam"
+                };
                 if clock_train_diag.wedge_steps > 0 {
-                    badge("Cam Wedged")
+                    badge(format!("{prefix} Wedged"))
                         .variant(BadgeVariant::Error)
                         .build()
                         .key("clock-train-status-badge")
                 } else {
-                    badge("Cam Smooth")
+                    badge(format!("{prefix} Smooth"))
                         .variant(BadgeVariant::Success)
                         .build()
                         .key("clock-train-status-badge")
@@ -9469,21 +9526,18 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         .build()
         .fill_width(),
         with_control_size(ControlSize::Small, || {
-            segmented_control(
-                &["Ideal Spring", "Physical Cam"],
-                &ui.clock_train_mode_sig,
-            )
-            .key("clock-train-mode-seg")
-            .size(ControlSize::Small)
-            .on_change(clone!([state, ui], move |idx| {
-                set_clock_train_mode_action(&state, &ui, idx == 1);
-            }))
-            .build()
-            .fill_width()
+            segmented_control(&["Ideal", "Cam", "Elastic"], &ui.clock_train_mode_sig)
+                .key("clock-train-mode-seg")
+                .size(ControlSize::Small)
+                .on_change(clone!([state, ui], move |idx| {
+                    set_clock_train_mode_action(&state, &ui, idx);
+                }))
+                .build()
+                .fill_width()
         }),
     ];
 
-    if clock_train_physical {
+    if clock_train_mode_idx > 0 {
         let r0_val = ui.cam_base_radius_sig.get();
         let bl_val = ui.cam_backlash_sig.get();
         let sf_str = if cam_safety_factor.is_finite() {
@@ -9546,6 +9600,60 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                 .build()
                 .with_style(|s| s.min_height(20.0)),
         );
+        if clock_train_mode_idx == 2 {
+            let segs_val = ui.cam_bus_segments_sig.get().round() as usize;
+            let ax_val = ui.cam_axial_scale_sig.get();
+            cal_rows.push(
+                hstack([
+                    label("Bus Segments").caption().secondary().build(),
+                    spacer().into(),
+                    label(format!("{segs_val} elems"))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                ])
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            cal_rows.push(
+                slider(&ui.cam_bus_segments_sig)
+                    .key("cam-bus-segments-slider")
+                    .range(4.0, 32.0)
+                    .on_change(clone!([state, ui], move |v| {
+                        let ax = ui.cam_axial_scale_sig.get_untracked();
+                        update_elastic_bus_params_action(&state, &ui, v, ax);
+                    }))
+                    .build()
+                    .with_style(|s| s.min_height(20.0)),
+            );
+            cal_rows.push(
+                hstack([
+                    label("Axial Stiffness").caption().secondary().build(),
+                    spacer().into(),
+                    label(format!("{ax_val:.2}×"))
+                        .caption()
+                        .monospace()
+                        .tabular_nums()
+                        .build(),
+                ])
+                .align(AlignItems::Center)
+                .build()
+                .fill_width(),
+            );
+            cal_rows.push(
+                slider(&ui.cam_axial_scale_sig)
+                    .key("cam-axial-scale-slider")
+                    .range(0.15, 4.00)
+                    .on_change(clone!([state, ui], move |v| {
+                        let segs = ui.cam_bus_segments_sig.get_untracked();
+                        update_elastic_bus_params_action(&state, &ui, segs, v);
+                    }))
+                    .build()
+                    .with_style(|s| s.min_height(20.0)),
+            );
+        }
         cal_rows.push(metric_row_with_detail(
             "Pressure angle",
             &format!("{cam_alpha_max_deg:.1}°"),
@@ -9558,6 +9666,18 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
             Some(&format!("{} wedge steps", clock_train_diag.wedge_steps)),
             wedge_ink,
         ));
+        if clock_train_mode_idx == 2 {
+            cal_rows.push(metric_row_with_detail(
+                "Axial wave skew",
+                &format!("{:.3} stroke", clock_train_diag.peak_axial_skew_strokes),
+                Some(&format!(
+                    "{} seg · τ/Tr {:.2}",
+                    clock_train_diag.bus_segments.max(2),
+                    clock_train_diag.acoustic_transit_ratio
+                )),
+                tc.text,
+            ));
+        }
         if let Some(w) = clock_train_diag.worst_wedge {
             cal_rows.push(
                 label(format!(

@@ -166,6 +166,59 @@ pub enum ClockTrainPhysicsMode {
     /// Explicit massive rigid `ClockBar` per active `(phase, channel)` comb driven by physical
     /// cam-to-follower contact (pressure-angle wedging, backlash clearance, and sliding friction).
     PhysicalCamLumped(CamFollowerSpec),
+    /// Multi-segment axially elastic `ClockBar` per active `(phase, channel)` comb capturing
+    /// GHz acoustic wave propagation lag (mechanical clock skew across the die), bus elastic
+    /// sag, and longitudinal bus resonance (Level-2 M3).
+    PhysicalCamElastic {
+        /// Cam-to-follower contact specification acting on the cam-driven bus end (`segment 0`).
+        cam: CamFollowerSpec,
+        /// Number of axial elastic finite elements per clock-bus rail (clamped to `2..=64`).
+        bus_segments: usize,
+        /// Dimensionless axial wave stiffness scale (`1.0` = active material's nominal rod
+        /// longitudinal modulus; lower values model slender compliant bus rails with larger skew).
+        axial_stiffness_scale: f64,
+    },
+}
+
+impl ClockTrainPhysicsMode {
+    /// Returns the active [`CamFollowerSpec`] if either physical cam mode is enabled.
+    #[must_use]
+    pub const fn cam_spec(self) -> Option<CamFollowerSpec> {
+        match self {
+            Self::IdealSpring => None,
+            Self::PhysicalCamLumped(cam) | Self::PhysicalCamElastic { cam, .. } => Some(cam),
+        }
+    }
+
+    /// Returns `true` when any Level-2 physical cam-follower mode (`Lumped` or `Elastic`) is active.
+    #[must_use]
+    pub const fn is_physical(self) -> bool {
+        !matches!(self, Self::IdealSpring)
+    }
+
+    /// Returns `true` when multi-segment axially elastic bus wave propagation (`M3`) is active.
+    #[must_use]
+    pub const fn is_elastic(self) -> bool {
+        matches!(self, Self::PhysicalCamElastic { .. })
+    }
+
+    /// Returns the clamped number of finite elements per clock bar (`0` Ideal, `1` Lumped, `2..=64` Elastic).
+    #[must_use]
+    pub const fn bar_segments(self) -> usize {
+        match self {
+            Self::IdealSpring => 0,
+            Self::PhysicalCamLumped(_) => 1,
+            Self::PhysicalCamElastic { bus_segments, .. } => {
+                if bus_segments < 2 {
+                    2
+                } else if bus_segments > 64 {
+                    64
+                } else {
+                    bus_segments
+                }
+            }
+        }
+    }
 }
 
 /// Structured diagnostic event emitted when a cam follower satisfies the self-locking
@@ -191,7 +244,7 @@ pub struct CamWedgeDiagnostic {
 /// Live runtime diagnostics for opt-in Level-2 physical clock-train simulation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClockTrainDiagnostics {
-    /// Whether physical cam-follower dynamics (`PhysicalCamLumped`) are active.
+    /// Whether physical cam-follower dynamics (`PhysicalCamLumped` or `PhysicalCamElastic`) are active.
     pub active: bool,
     /// Peak cam pressure angle observed across all active lobes (degrees).
     pub peak_pressure_angle_deg: f64,
@@ -209,6 +262,18 @@ pub struct ClockTrainDiagnostics {
     pub wedged_phase_mask: u32,
     /// Most severe cam-wedge event observed since reset.
     pub worst_wedge: Option<CamWedgeDiagnostic>,
+    /// Instantaneous maximum end-to-end axial elastic bus skew `max |q_seg - q_cam_end|` (strokes).
+    #[serde(default)]
+    pub axial_skew_strokes: f64,
+    /// Peak end-to-end axial elastic bus skew observed since reset (strokes).
+    #[serde(default)]
+    pub peak_axial_skew_strokes: f64,
+    /// Number of axial elastic finite elements per clock-bus rail (`1` = Lumped, `2..=64` = Elastic).
+    #[serde(default)]
+    pub bus_segments: usize,
+    /// Dimensionless acoustic transit ratio `tau_wave / T_rise` across the widest active bus rail.
+    #[serde(default)]
+    pub acoustic_transit_ratio: f64,
 }
 
 /// Clock actuation model: infinite-inertia kinematic prescription vs. coupled finite-inertia

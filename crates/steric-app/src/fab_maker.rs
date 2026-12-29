@@ -1118,6 +1118,30 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
         format!("{:.1e} cyc", rep.endurance_cycles)
     };
 
+    let cam_wear_col = if (rep.cam_wear.cam_endurance_cycles.is_infinite()
+        || rep.cam_wear.cam_endurance_cycles >= 1.0e8)
+        && (rep.cam_wear.wedge_safety_factor.is_infinite()
+            || rep.cam_wear.wedge_safety_factor > 1.2)
+    {
+        tc.success
+    } else if (rep.cam_wear.cam_endurance_cycles.is_infinite()
+        || rep.cam_wear.cam_endurance_cycles >= 1.0e5)
+        && (rep.cam_wear.wedge_safety_factor.is_infinite()
+            || rep.cam_wear.wedge_safety_factor > 1.0)
+    {
+        tc.warning
+    } else {
+        tc.error
+    };
+    let cam_sf_str = if rep.cam_wear.wedge_safety_factor.is_infinite() {
+        "Zero-Touch".to_owned()
+    } else {
+        format!(
+            "PV {:.2} · SF {:.1}×",
+            rep.cam_wear.pv_mpa_mps, rep.cam_wear.wedge_safety_factor
+        )
+    };
+
     let tiles = hstack([
         make_stat_tile(
             "Flexure Bending",
@@ -1141,10 +1165,16 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
             stiction_col,
         ),
         make_stat_tile(
-            "Archard Wear Life",
+            "Sidewall Wear",
             format_duration_human(rep.lifetime_seconds),
             format!("{endurance_str} @ {}", format_freq_si(rep.clock_freq_hz)),
             wear_col,
+        ),
+        make_stat_tile(
+            "Cam-Follower Wear",
+            format_duration_human(rep.cam_wear.cam_lifetime_seconds),
+            cam_sf_str,
+            cam_wear_col,
         ),
     ])
     .align(AlignItems::Stretch)

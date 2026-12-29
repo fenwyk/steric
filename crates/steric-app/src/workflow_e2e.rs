@@ -455,7 +455,7 @@ fn e2e_level2_physical_cam_toggle_wedging_diagnostics_and_bar_sync() -> Result<(
     // Start in Diamond (nm), enable opt-in Physical Cam, then switch Scale to Polymer (mm)
     // and confirm cam tribology automatically updates from Diamond (~0.02) to Polymer PLA (>= 0.20).
     assert!(!state.borrow().world.is_physical_clock_train());
-    crate::set_clock_train_mode_action(&state, &ui, true);
+    crate::set_clock_train_mode_action(&state, &ui, 1);
     assert!(state.borrow().cam_spec.cam_mu_static < 0.05);
 
     load_preset_circuit(
@@ -490,8 +490,25 @@ fn e2e_level2_physical_cam_toggle_wedging_diagnostics_and_bar_sync() -> Result<(
         "Clock Train status badge should render cleanly when Physical Cam is active"
     );
 
+    // Switch to M3 Elastic Skew (multi-segment axially elastic bus), step 1/4 cycle, verify axial wave skew!
+    crate::set_clock_train_mode_action(&state, &ui, 2);
+    crate::update_elastic_bus_params_action(&state, &ui, 8.0, 0.35);
+    {
+        let mut st = state.borrow_mut();
+        assert!(st.world.requires_cpu_solver());
+        let steps =
+            ((st.world.clock().period_reduced / st.world.dt_reduced()) * 0.25).round() as u64;
+        st.world.step_n(steps);
+        let diag = st.world.clock_train_diagnostics();
+        assert!(diag.active && diag.bus_segments == 8 && diag.peak_axial_skew_strokes > 0.0);
+    }
+    ui.bump_hud();
+    harness.run_until_idle(Duration::from_secs(1))?;
+    let elastic_badge = harness.find(&by_key("clock-train-status-badge"))?;
+    assert!(elastic_badge.bounds.width > 0.0 && elastic_badge.bounds.height > 0.0);
+
     // Toggle back to Ideal Spring and confirm zero-overhead mode restores cleanly.
-    crate::set_clock_train_mode_action(&state, &ui, false);
+    crate::set_clock_train_mode_action(&state, &ui, 0);
     harness.run_until_idle(Duration::from_secs(1))?;
     assert!(!state.borrow().world.is_physical_clock_train());
     assert!(state.borrow().world.clock_bar_displacements().is_none());

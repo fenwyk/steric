@@ -237,6 +237,10 @@ impl GpuWorldState {
             wedge_steps: u64::from(self.wedge_steps),
             wedged_phase_mask: self.wedged_phase_mask,
             worst_wedge,
+            axial_skew_strokes: 0.0,
+            peak_axial_skew_strokes: 0.0,
+            bus_segments: 1,
+            acoustic_transit_ratio: 0.0,
         }
     }
 
@@ -1294,7 +1298,8 @@ impl GpuSimWorld {
         self.spec.clock.train_mode = mode;
 
         match mode {
-            ClockTrainPhysicsMode::IdealSpring => {
+            ClockTrainPhysicsMode::IdealSpring
+            | ClockTrainPhysicsMode::PhysicalCamElastic { .. } => {
                 self.cam_enabled = false;
                 self.sim_params.cam_enabled = 0;
                 self.queue.write_buffer(

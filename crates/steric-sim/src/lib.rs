@@ -58,7 +58,7 @@ pub use mechanisms::{
     resolve_rod_by_name,
 };
 pub use mems_reliability::{
-    MemsCoating, MemsReliabilityReport, MemsVerdict, SILICON_110_YOUNGS_MODULUS_PA,
+    CamWearReport, MemsCoating, MemsReliabilityReport, MemsVerdict, SILICON_110_YOUNGS_MODULUS_PA,
     SILICON_DRIE_FRACTURE_STRESS_PA, analyze_mems_reliability, format_duration_human,
 };
 pub use model::{
