@@ -38,9 +38,23 @@ struct SimParams {
     fw_torque_limit: f32,
     flexure_k_red: f32,
     flexure_rest_q: f32,
+    // Level-2 physical cam-follower clock train parameters (zero overhead when cam_enabled == 0).
+    cam_enabled: u32,
+    bar_count: u32,
+    cam_desmodromic: u32,
+    cam_is_conservative: u32,
+    cam_base_radius: f32,
+    cam_half_backlash: f32,
+    cam_mu_static: f32,
+    cam_mu_kinetic: f32,
+    cam_visc_c: f32,
+    // Exact f64-precomputed `1.0 - fw_c_damp = -expm1(-gamma_fw * dt / I)` (zero f32 cancellation).
+    fw_one_minus_c_damp: f32,
+    _cam_pad1: u32,
+    _cam_pad2: u32,
 }
 
-// GPU-resident dynamic world, flywheel, and First-Law energy telemetry (104->112 bytes).
+// GPU-resident dynamic world, flywheel, Level-2 clock-train telemetry & 8-phase bar positions (208 bytes).
 struct GpuWorldState {
     time_red: f32,
     cycle_u: f32,
@@ -68,7 +82,26 @@ struct GpuWorldState {
     // 32-bit fixed-point phase in [0, 1) + sub-tick fractional error = 56-bit fast-math-proof phase!
     phase_u32: u32,
     sub_tick_err: f32,
-    _pad0: u32,
+    // Level-2 physical cam-follower clock-train energy & wedging diagnostics.
+    clock_bar_kinetic: f32,
+    u_cam: f32,
+    clock_train_dissipation: f32,
+    max_clock_skew_strokes: f32,
+    peak_clock_skew_strokes: f32,
+    peak_pressure_angle_deg: f32,
+    peak_mu_tan_alpha: f32,
+    peak_contact_force: f32,
+    wedge_steps: u32,
+    wedged_phase_mask: u32,
+    worst_wedge_phase_ch: u32,
+    worst_wedge_angle_deg: f32,
+    worst_wedge_alpha_deg: f32,
+    worst_wedge_mu_tan_a: f32,
+    worst_wedge_force: f32,
+    worst_wedge_torque: f32,
+    phase_bar_q: array<f32, 8>,
+    // High-precision deviation `fw_omega - fw_target_omega` (1000x finer f32 ULP on I >= 1e6 flywheels).
+    fw_omega_dev: f32,
     _pad1: u32,
     _pad2: u32,
 }
@@ -125,6 +158,27 @@ struct SegDrive {
     flags: u32,
     const_goal: f32,
     stiffness: f32,
+    // Active clock-bar index in `0..16`, or `0xffffffffu` for ConstantTarget / DetentGate.
+    bar_idx: u32,
+}
+
+// 64 bytes per physical lumped rigid clock bar (`MAX_GPU_CLOCK_BARS = 16`).
+struct GpuClockBar {
+    phase: u32,
+    channel: u32,
+    stuck: u32,
+    wedged: u32,
+    q: f32,
+    v: f32,
+    f_cons: f32,
+    mass: f32,
+    inv_mass: f32,
+    k_cam: f32,
+    k_ret: f32,
+    f_cam_normal: f32,
+    tan_alpha: f32,
+    cam_r_eff: f32,
+    ds_dtheta: f32,
     _pad: f32,
 }
 
@@ -152,13 +206,18 @@ struct RodRenderState {
     angle_sweep: f32,
 }
 
-// 32 bytes per workgroup for deterministic 2-level tree reductions.
+// 96 bytes per workgroup for deterministic 2-level tree reductions (energies + up to 16 clock bars).
 struct WorkgroupPartial {
     // Part 1 uses: a.x = sum_dq_step, a.y = sum_dw_clk
     // Part 2 uses: a = (tau_load, kinetic, u_axial, u_detent)
     //              b = (u_stop, u_clock, u_steric, active_contacts_f32)
+    //              bar_f0..bar_f3 = Newton's-3rd-law rod reaction forces on clock bars `0..16`
     a: vec4<f32>,
     b: vec4<f32>,
+    bar_f0: vec4<f32>,
+    bar_f1: vec4<f32>,
+    bar_f2: vec4<f32>,
+    bar_f3: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -187,6 +246,9 @@ var<storage, read_write> rod_render: array<RodRenderState>;
 
 @group(0) @binding(8)
 var<storage, read_write> wg_partials: array<WorkgroupPartial>;
+
+@group(0) @binding(9)
+var<storage, read_write> clock_bars: array<GpuClockBar>;
 
 var<workgroup> sh_a: array<vec4<f32>, 256>;
 var<workgroup> sh_b: array<vec4<f32>, 256>;
@@ -392,6 +454,22 @@ fn workgroup_linear_id(wg_id: vec3<u32>) -> u32 {
     return wg_id.x + wg_id.y * MAX_WG_X;
 }
 
+// Evaluates exact backlash-gapped cam-to-follower contact `vec2(u_contact, f_cam_to_bar)`.
+fn eval_cam_contact(k_cam: f32, s: f32, b: f32) -> vec2<f32> {
+    let k_eff = max(k_cam, 0.1);
+    let half_gap = max(sim_p.cam_half_backlash, 0.0);
+    let delta = s - b;
+    if delta > half_gap {
+        let pen = delta - half_gap;
+        return vec2<f32>(0.5 * k_eff * pen * pen, k_eff * pen);
+    }
+    if delta < -half_gap && sim_p.cam_desmodromic != 0u {
+        let pen = delta + half_gap;
+        return vec2<f32>(0.5 * k_eff * pen * pen, k_eff * pen);
+    }
+    return vec2<f32>(0.0, 0.0);
+}
+
 // Pass 1: B (half-kick) -> A1 (half-drift) -> O (exact OU thermostat) -> Kinematic clock work -> A2
 // plus workgroup tree reduction of `(dq_step, dw_clk)`.
 @compute @workgroup_size(256, 1, 1)
@@ -428,35 +506,39 @@ fn step_baoab_part1(
         st.diss_step = dq_step;
 
         // 3. In Kinematic mode, accumulate exact midpoint symplectic clock & detent-gate work.
+        //    In PhysicalCamLumped mode, rod drives couple to frozen `clock_bars[bi].q` while
+        //    cam-contact work `U_cam(b, s(t_next)) - U_cam(b, s(t_prev))` is computed in `finalize_part1`.
         if sim_p.is_flywheel == 0u {
             let u_prev = world_state.cycle_u;
             let u_next = wrap_unit(u_prev + sim_p.dt * sim_p.inv_period);
-            let d_end = p.drive_offset + p.drive_count;
-            for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
-                let drv = seg_drives[d_i];
-                let kind = (drv.flags >> 20u) & 15u;
-                if kind == 3u {
-                    continue;
-                }
-                let phase = drv.flags & 0xffffu;
-                let channel = (drv.flags >> 16u) & 15u;
-                let c0 = eval_clock_val_dtheta(phase, channel, u_prev).x;
-                let c1 = eval_clock_val_dtheta(phase, channel, u_next).x;
-                if c0 == c1 {
-                    continue;
-                }
-                if kind == 0u {
-                    let d0 = q_mid - c0;
-                    let d1 = q_mid - c1;
-                    dw_clk += 0.5 * drv.stiffness * (d1 * d1 - d0 * d0);
-                } else if kind == 1u {
-                    let s0 = max(c0 - q_mid, 0.0);
-                    let s1 = max(c1 - q_mid, 0.0);
-                    dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
-                } else if kind == 2u {
-                    let s0 = max(q_mid - (1.0 - c0), 0.0);
-                    let s1 = max(q_mid - (1.0 - c1), 0.0);
-                    dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+            if sim_p.cam_enabled == 0u {
+                let d_end = p.drive_offset + p.drive_count;
+                for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
+                    let drv = seg_drives[d_i];
+                    let kind = (drv.flags >> 20u) & 15u;
+                    if kind == 3u {
+                        continue;
+                    }
+                    let phase = drv.flags & 0xffffu;
+                    let channel = (drv.flags >> 16u) & 15u;
+                    let c0 = eval_clock_val_dtheta(phase, channel, u_prev).x;
+                    let c1 = eval_clock_val_dtheta(phase, channel, u_next).x;
+                    if c0 == c1 {
+                        continue;
+                    }
+                    if kind == 0u {
+                        let d0 = q_mid - c0;
+                        let d1 = q_mid - c1;
+                        dw_clk += 0.5 * drv.stiffness * (d1 * d1 - d0 * d0);
+                    } else if kind == 1u {
+                        let s0 = max(c0 - q_mid, 0.0);
+                        let s1 = max(c1 - q_mid, 0.0);
+                        dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+                    } else if kind == 2u {
+                        let s0 = max(q_mid - (1.0 - c0), 0.0);
+                        let s1 = max(q_mid - (1.0 - c1), 0.0);
+                        dw_clk += 0.5 * drv.stiffness * (s1 * s1 - s0 * s0);
+                    }
                 }
             }
             if p.detent_barrier > 0.0 && p.detent_gate_phase != 0xffffffffu {
@@ -518,29 +600,159 @@ fn finalize_part1(@builtin(local_invocation_id) lid: vec3<u32>) {
         let sum_dw = sh_a[0].y;
         world_state.cum_dissipation += sum_dq;
         world_state.time_red += sim_p.dt;
+        let u_prev = world_state.cycle_u;
+
+        // Level-2 physical clock bars: B1 + A1 + Moreau stick-slip O-step & wedging diagnostics.
+        var dq_cam_bar = 0.0;
+        if sim_p.cam_enabled != 0u && sim_p.bar_count > 0u {
+            let mu_s = max(sim_p.cam_mu_static, 0.0);
+            let mu_k = max(sim_p.cam_mu_kinetic, 0.0);
+            let has_friction = mu_s > 0.0 || mu_k > 0.0;
+            let v_reg = 0.02;
+            let angle_deg = wrap_unit(u_prev) * 360.0;
+            var any_wedged = false;
+
+            for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                var bar = clock_bars[bi];
+                // 1. B1 + A1 with pre-kick static stick guard (eliminates O(dt^2) wedge creep).
+                let f_n = abs(bar.f_cam_normal);
+                let f_static = mu_s * f_n * bar.tan_alpha;
+                if (bar.stuck != 0u || bar.v == 0.0) && f_static > 0.0 && abs(bar.f_cons) <= f_static {
+                    bar.stuck = 1u;
+                    bar.v = 0.0;
+                } else {
+                    bar.stuck = 0u;
+                    bar.v += sim_p.half_dt * bar.f_cons * bar.inv_mass;
+                    bar.q += sim_p.half_dt * bar.v;
+                }
+
+                // 2. Wedging diagnostic & O-step guideway friction.
+                let alpha_deg = atan(bar.tan_alpha) * (180.0 / PI);
+                let mu_tan_a = mu_s * bar.tan_alpha;
+                world_state.peak_pressure_angle_deg = max(world_state.peak_pressure_angle_deg, alpha_deg);
+                world_state.peak_mu_tan_alpha = max(world_state.peak_mu_tan_alpha, mu_tan_a);
+                world_state.peak_contact_force = max(world_state.peak_contact_force, f_n);
+
+                let is_pushing_ramp = (bar.f_cam_normal * bar.ds_dtheta > 0.0) && (f_n > 1.0e-6);
+                let wedged = is_pushing_ramp && (mu_tan_a >= 1.0);
+                bar.wedged = select(0u, 1u, wedged);
+                if wedged {
+                    any_wedged = true;
+                    if bar.phase < 32u {
+                        world_state.wedged_phase_mask = world_state.wedged_phase_mask | (1u << bar.phase);
+                    }
+                    let torque = abs(bar.f_cam_normal * bar.ds_dtheta);
+                    let no_prev = world_state.worst_wedge_phase_ch == 0xffffffffu;
+                    let replace = no_prev
+                        || (mu_tan_a > world_state.worst_wedge_mu_tan_a + 1.0e-6)
+                        || (f_n > world_state.worst_wedge_force);
+                    if replace {
+                        world_state.worst_wedge_phase_ch = (bar.phase & 0xffffu) | ((bar.channel & 0xffffu) << 16u);
+                        world_state.worst_wedge_angle_deg = angle_deg;
+                        world_state.worst_wedge_alpha_deg = alpha_deg;
+                        world_state.worst_wedge_mu_tan_a = mu_tan_a;
+                        world_state.worst_wedge_force = f_n;
+                        world_state.worst_wedge_torque = torque;
+                    }
+                }
+
+                let v_old = bar.v;
+                if !has_friction {
+                    bar.stuck = 0u;
+                } else {
+                    let v_visc = select(v_old * sim_p.cam_visc_c, v_old, sim_p.cam_is_conservative != 0u);
+                    let f_perp = f_n * bar.tan_alpha;
+                    let speed = abs(v_visc);
+                    let mu_eff = mu_k + (mu_s - mu_k) * exp(-speed / v_reg);
+                    let f_fric_max = max(mu_eff * f_perp, 0.0);
+                    let dv_max = f_fric_max * sim_p.dt * bar.inv_mass;
+
+                    var v_new = 0.0;
+                    if wedged || (speed <= dv_max && abs(bar.f_cons) <= f_static) {
+                        bar.stuck = select(0u, 1u, abs(bar.f_cons) <= f_static || wedged);
+                        v_new = 0.0;
+                    } else if speed > 0.0 {
+                        bar.stuck = 0u;
+                        let dv = dv_max * tanh(speed / v_reg);
+                        v_new = sign(v_visc) * max(speed - dv, 0.0);
+                    } else {
+                        bar.stuck = 0u;
+                        v_new = 0.0;
+                    }
+                    dq_cam_bar += 0.5 * bar.mass * (v_old * v_old - v_new * v_new);
+                    bar.v = v_new;
+                }
+                clock_bars[bi] = bar;
+            }
+            if any_wedged {
+                world_state.wedge_steps += 1u;
+            }
+        }
 
         if sim_p.is_flywheel == 0u {
-            world_state.cum_clock_work += sum_dw;
             // Exact 32-bit fixed-point + sub-tick residual phase advance (fast-math-proof 56-bit accuracy).
             let total_ticks = sim_p.du_ticks + world_state.sub_tick_err;
             let i_ticks = i32(round(total_ticks));
             world_state.sub_tick_err = total_ticks - f32(i_ticks);
             world_state.phase_u32 = world_state.phase_u32 + bitcast<u32>(i_ticks);
-            world_state.cycle_u = f32(world_state.phase_u32) * INV_TWO_POW_32;
-            world_state.fw_theta = world_state.cycle_u * TAU;
+            let u_next = f32(world_state.phase_u32) * INV_TWO_POW_32;
+            world_state.cycle_u = u_next;
+            world_state.fw_theta = u_next * TAU;
+
+            var dw_cam = 0.0;
+            if sim_p.cam_enabled != 0u && sim_p.bar_count > 0u {
+                for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                    let bar = clock_bars[bi];
+                    let s0 = eval_clock_val_dtheta(bar.phase, bar.channel, u_prev).x;
+                    let s1 = eval_clock_val_dtheta(bar.phase, bar.channel, u_next).x;
+                    if s0 != s1 {
+                        let u0 = eval_cam_contact(bar.k_cam, s0, bar.q).x;
+                        let u1 = eval_cam_contact(bar.k_cam, s1, bar.q).x;
+                        dw_cam += u1 - u0;
+                    }
+                }
+                world_state.clock_train_dissipation += dq_cam_bar;
+            }
+            world_state.cum_clock_work += sum_dw + dw_cam;
         } else {
-            // Coupled flywheel B1 + A1 + bearing Q-damping + replenishment drive + A2.
-            let w_half = world_state.fw_omega + sim_p.half_dt * world_state.fw_tau_cons * sim_p.fw_inv_inertia;
-            let w_damped = w_half * sim_p.fw_c_damp;
-            let dq_bearing = 0.5 * sim_p.fw_inertia_red * (w_half * w_half - w_damped * w_damped);
+            // Coupled flywheel B1 + A1 + bearing Q-damping + cam sliding drag + replenishment drive + A2.
+            // Integrating `w_dev = omega - target_omega` keeps ~1e-12 ULP precision on I >= 1e6 flywheels
+            // even under GPU fast-math, while `fw_one_minus_c_damp` avoids `1.0 - c_damp` cancellation.
+            let w0 = sim_p.fw_target_omega;
+            var w_dev = world_state.fw_omega_dev;
+
+            w_dev += sim_p.half_dt * world_state.fw_tau_cons * sim_p.fw_inv_inertia;
+            let w_half = w0 + w_dev;
+
+            let dw_damp = -w_half * sim_p.fw_one_minus_c_damp;
+            w_dev += dw_damp;
+            let w_damped = w0 + w_dev;
+            let dq_bearing = 0.5 * sim_p.fw_inertia_red * (w_half + w_damped) * (-dw_damp);
+
+            var dq_cam_slide = 0.0;
+            if sim_p.cam_enabled != 0u && sim_p.cam_mu_kinetic > 0.0 && sim_p.bar_count > 0u {
+                var tau_slide = 0.0;
+                for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                    let bar = clock_bars[bi];
+                    tau_slide += sim_p.cam_mu_kinetic * abs(bar.f_cam_normal) * bar.cam_r_eff;
+                }
+                let dw_slide = min(tau_slide * sim_p.dt * sim_p.fw_inv_inertia, abs(w_damped));
+                let sgn = sign(w_damped);
+                w_dev -= sgn * dw_slide;
+                let w_after = w0 + w_dev;
+                dq_cam_slide = 0.5 * sim_p.fw_inertia_red * (w_damped + w_after) * (sgn * dw_slide);
+            }
+            let w_after_slide = w0 + w_dev;
 
             let tau_drv = clamp(
-                sim_p.fw_kp * (sim_p.fw_target_omega - w_damped),
+                -sim_p.fw_kp * w_dev,
                 -sim_p.fw_torque_limit,
                 sim_p.fw_torque_limit,
             );
-            let w_new = w_damped + sim_p.dt * tau_drv * sim_p.fw_inv_inertia;
-            let dw_ext = 0.5 * sim_p.fw_inertia_red * (w_new * w_new - w_damped * w_damped);
+            let dw_drv = sim_p.dt * tau_drv * sim_p.fw_inv_inertia;
+            w_dev += dw_drv;
+            let w_new = w0 + w_dev;
+            let dw_ext = 0.5 * sim_p.fw_inertia_red * (w_after_slide + w_new) * dw_drv;
 
             // Fast-math-proof fixed-point phase advance (`dtheta = half_dt * (w_half + w_new)`).
             let dtheta = sim_p.half_dt * (w_half + w_new);
@@ -551,8 +763,21 @@ fn finalize_part1(@builtin(local_invocation_id) lid: vec3<u32>) {
             world_state.cycle_u = f32(world_state.phase_u32) * INV_TWO_POW_32;
             world_state.fw_theta = world_state.cycle_u * TAU;
             world_state.fw_omega = w_new;
+            world_state.fw_omega_dev = w_dev;
             world_state.fw_bearing_loss += dq_bearing;
+            world_state.clock_train_dissipation += dq_cam_bar + dq_cam_slide;
             world_state.ext_drive_work += dw_ext;
+        }
+
+        // Level-2 physical clock bars: second half drift A2.
+        if sim_p.cam_enabled != 0u && sim_p.bar_count > 0u {
+            for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                var bar = clock_bars[bi];
+                if bar.stuck == 0u {
+                    bar.q += sim_p.half_dt * bar.v;
+                    clock_bars[bi] = bar;
+                }
+            }
         }
     }
 }
@@ -574,6 +799,12 @@ fn step_baoab_part2(
     var u_clock = 0.0;
     var u_steric = 0.0;
     var contacts_f = 0.0;
+    var bar_f: array<f32, 16>;
+    if sim_p.cam_enabled != 0u {
+        for (var bi = 0u; bi < 16u; bi = bi + 1u) {
+            bar_f[bi] = 0.0;
+        }
+    }
 
     if idx < sim_p.seg_count {
         let p = seg_params[idx];
@@ -641,14 +872,45 @@ fn step_baoab_part2(
             f_total += p.axial_k_next * dq;
         }
 
-        // 4. Compliant clock & input drives + analytic flywheel reaction torque `-dU_clk/dtheta`.
+        // 4. Compliant clock & input drives + analytic flywheel reaction torque `-dU_clk/dtheta`
+        //    (or exact Newton's-3rd-law rod <-> physical ClockBar coupling when `cam_enabled != 0`).
         let d_end = p.drive_offset + p.drive_count;
         for (var d_i = p.drive_offset; d_i < d_end; d_i = d_i + 1u) {
             let drv = seg_drives[d_i];
             let phase = drv.flags & 0xffffu;
             let channel = (drv.flags >> 16u) & 15u;
             let kind = (drv.flags >> 20u) & 15u;
-            if kind == 0u {
+            if kind == 3u {
+                let diff = qi - drv.const_goal;
+                u_clock += 0.5 * drv.stiffness * diff * diff;
+                f_total -= drv.stiffness * diff;
+            } else if sim_p.cam_enabled != 0u && drv.bar_idx < 16u {
+                let bi = drv.bar_idx;
+                let b_q = clock_bars[bi].q;
+                if kind == 0u {
+                    let diff = qi - b_q;
+                    let f = drv.stiffness * diff;
+                    u_clock += 0.5 * f * diff;
+                    f_total -= f;
+                    bar_f[bi] += f;
+                } else if kind == 1u {
+                    let s = max(b_q - qi, 0.0);
+                    if s > 0.0 {
+                        let f = drv.stiffness * s;
+                        u_clock += 0.5 * f * s;
+                        f_total += f;
+                        bar_f[bi] -= f;
+                    }
+                } else if kind == 2u {
+                    let s = max(qi - (1.0 - b_q), 0.0);
+                    if s > 0.0 {
+                        let f = drv.stiffness * s;
+                        u_clock += 0.5 * f * s;
+                        f_total -= f;
+                        bar_f[bi] -= f;
+                    }
+                }
+            } else if kind == 0u {
                 let cd = eval_clock_val_dtheta(phase, channel, u_now);
                 let diff = qi - cd.x;
                 u_clock += 0.5 * drv.stiffness * diff * diff;
@@ -676,10 +938,6 @@ fn step_baoab_part2(
                         tau_load -= drv.stiffness * s * cd.y;
                     }
                 }
-            } else {
-                let diff = qi - drv.const_goal;
-                u_clock += 0.5 * drv.stiffness * diff * diff;
-                f_total -= drv.stiffness * diff;
             }
         }
 
@@ -729,10 +987,53 @@ fn step_baoab_part2(
             wg_partials[wid].b = sh_b[0];
         }
     }
+
+    // Zero-extra-shared-memory 8/16-bar parallel tree reduction when Level-2 cam mode is active.
+    if sim_p.cam_enabled != 0u {
+        workgroupBarrier();
+        sh_a[lid.x] = vec4<f32>(bar_f[0], bar_f[1], bar_f[2], bar_f[3]);
+        sh_b[lid.x] = vec4<f32>(bar_f[4], bar_f[5], bar_f[6], bar_f[7]);
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+            if lid.x < stride {
+                sh_a[lid.x] += sh_a[lid.x + stride];
+                sh_b[lid.x] += sh_b[lid.x + stride];
+            }
+            workgroupBarrier();
+        }
+        if lid.x == 0u {
+            let wid = workgroup_linear_id(wg_id);
+            if wid < sim_p.num_workgroups {
+                wg_partials[wid].bar_f0 = sh_a[0];
+                wg_partials[wid].bar_f1 = sh_b[0];
+            }
+        }
+        if sim_p.bar_count > 8u {
+            workgroupBarrier();
+            sh_a[lid.x] = vec4<f32>(bar_f[8], bar_f[9], bar_f[10], bar_f[11]);
+            sh_b[lid.x] = vec4<f32>(bar_f[12], bar_f[13], bar_f[14], bar_f[15]);
+            workgroupBarrier();
+            for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+                if lid.x < stride {
+                    sh_a[lid.x] += sh_a[lid.x + stride];
+                    sh_b[lid.x] += sh_b[lid.x + stride];
+                }
+                workgroupBarrier();
+            }
+            if lid.x == 0u {
+                let wid = workgroup_linear_id(wg_id);
+                if wid < sim_p.num_workgroups {
+                    wg_partials[wid].bar_f2 = sh_a[0];
+                    wg_partials[wid].bar_f3 = sh_b[0];
+                }
+            }
+        }
+    }
 }
 
-// Pass 2b (single workgroup): reduce `(tau_load, K, U_*, contacts)` across workgroups,
-// complete coupled ResonantFlywheel second half kick B2, and update live telemetry.
+// Pass 2b (single workgroup): reduce `(tau_load, K, U_*, contacts)` and (when Level-2 cam mode is
+// active) per-bar rod reaction forces across workgroups, evaluate cam-to-follower contact & B2
+// on every clock bar, complete coupled ResonantFlywheel B2, and update live telemetry.
 @compute @workgroup_size(256, 1, 1)
 fn finalize_part2(@builtin(local_invocation_id) lid: vec3<u32>) {
     var acc_a = vec4<f32>(0.0, 0.0, 0.0, 0.0);
@@ -751,15 +1052,190 @@ fn finalize_part2(@builtin(local_invocation_id) lid: vec3<u32>) {
         }
         workgroupBarrier();
     }
+    let sum_a = sh_a[0];
+    let sum_b = sh_b[0];
+
+    var total_bar_f: array<f32, 16>;
+    if sim_p.cam_enabled != 0u {
+        workgroupBarrier();
+        var acc_f0 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        var acc_f1 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        for (var i = lid.x; i < sim_p.num_workgroups; i = i + WG_SIZE) {
+            acc_f0 += wg_partials[i].bar_f0;
+            acc_f1 += wg_partials[i].bar_f1;
+        }
+        sh_a[lid.x] = acc_f0;
+        sh_b[lid.x] = acc_f1;
+        workgroupBarrier();
+        for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+            if lid.x < stride {
+                sh_a[lid.x] += sh_a[lid.x + stride];
+                sh_b[lid.x] += sh_b[lid.x + stride];
+            }
+            workgroupBarrier();
+        }
+        if lid.x == 0u {
+            let f0 = sh_a[0];
+            let f1 = sh_b[0];
+            total_bar_f[0] = f0.x;
+            total_bar_f[1] = f0.y;
+            total_bar_f[2] = f0.z;
+            total_bar_f[3] = f0.w;
+            total_bar_f[4] = f1.x;
+            total_bar_f[5] = f1.y;
+            total_bar_f[6] = f1.z;
+            total_bar_f[7] = f1.w;
+        }
+        if sim_p.bar_count > 8u {
+            workgroupBarrier();
+            var acc_f2 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            var acc_f3 = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            for (var i = lid.x; i < sim_p.num_workgroups; i = i + WG_SIZE) {
+                acc_f2 += wg_partials[i].bar_f2;
+                acc_f3 += wg_partials[i].bar_f3;
+            }
+            sh_a[lid.x] = acc_f2;
+            sh_b[lid.x] = acc_f3;
+            workgroupBarrier();
+            for (var stride = 128u; stride > 0u; stride = stride >> 1u) {
+                if lid.x < stride {
+                    sh_a[lid.x] += sh_a[lid.x + stride];
+                    sh_b[lid.x] += sh_b[lid.x + stride];
+                }
+                workgroupBarrier();
+            }
+            if lid.x == 0u {
+                let f2 = sh_a[0];
+                let f3 = sh_b[0];
+                total_bar_f[8] = f2.x;
+                total_bar_f[9] = f2.y;
+                total_bar_f[10] = f2.z;
+                total_bar_f[11] = f2.w;
+                total_bar_f[12] = f3.x;
+                total_bar_f[13] = f3.y;
+                total_bar_f[14] = f3.z;
+                total_bar_f[15] = f3.w;
+            }
+        }
+    }
+
     if lid.x == 0u {
-        let sum_tau = sh_a[0].x;
-        world_state.kinetic = sh_a[0].y;
-        world_state.u_axial = sh_a[0].z;
-        world_state.u_detent = sh_a[0].w;
-        world_state.u_stop = sh_b[0].x;
-        world_state.u_clock = sh_b[0].y;
-        world_state.u_steric = sh_b[0].z;
-        world_state.active_contacts = u32(round(sh_b[0].w));
+        var sum_tau = sum_a.x;
+        let u_now = world_state.cycle_u;
+
+        if sim_p.cam_enabled != 0u && sim_p.bar_count > 0u {
+            let r0 = max(sim_p.cam_base_radius, 0.05);
+            let mu_s = max(sim_p.cam_mu_static, 0.0);
+            var u_cam = 0.0;
+            var max_skew = 0.0;
+            var bar_kinetic = 0.0;
+
+            for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                var bar = clock_bars[bi];
+                let cd = eval_clock_val_dtheta(bar.phase, bar.channel, u_now);
+                let s = cd.x;
+                let ds = cd.y;
+                let cf = eval_cam_contact(bar.k_cam, s, bar.q);
+                let u_c = cf.x;
+                let f_cam = cf.y;
+                u_cam += u_c;
+
+                var f_bar = f_cam + total_bar_f[bi];
+                if bar.k_ret > 0.0 {
+                    u_cam += 0.5 * bar.k_ret * bar.q * bar.q;
+                    f_bar -= bar.k_ret * bar.q;
+                }
+                if sim_p.is_flywheel != 0u && f_cam != 0.0 {
+                    sum_tau -= f_cam * ds;
+                }
+
+                let r_eff = max(r0 + s, 0.05);
+                let tan_a = abs(ds) / r_eff;
+                max_skew = max(max_skew, abs(bar.q - s));
+
+                bar.f_cons = f_bar;
+                bar.f_cam_normal = f_cam;
+                bar.tan_alpha = tan_a;
+                bar.cam_r_eff = r_eff;
+                bar.ds_dtheta = ds;
+
+                // Clock-bar second half kick B2 with Moreau static-stick guard.
+                if bar.stuck != 0u {
+                    let f_static = mu_s * abs(f_cam) * tan_a;
+                    if abs(bar.f_cons) <= f_static {
+                        bar.v = 0.0;
+                    } else {
+                        bar.stuck = 0u;
+                        bar.v += sim_p.half_dt * bar.f_cons * bar.inv_mass;
+                    }
+                } else {
+                    bar.v += sim_p.half_dt * bar.f_cons * bar.inv_mass;
+                }
+                bar_kinetic += 0.5 * bar.mass * bar.v * bar.v;
+                clock_bars[bi] = bar;
+            }
+
+            world_state.clock_bar_kinetic = bar_kinetic;
+            world_state.u_cam = u_cam;
+            world_state.max_clock_skew_strokes = max_skew;
+            world_state.peak_clock_skew_strokes = max(world_state.peak_clock_skew_strokes, max_skew);
+
+            // Populate 8-phase live bar displacements for zero-stall 3D clock-bus rail rendering.
+            let n_ph = min(max(sim_p.num_phases, 1u), 8u);
+            for (var p = 0u; p < 8u; p = p + 1u) {
+                if p >= n_ph {
+                    world_state.phase_bar_q[p] = 0.0;
+                    continue;
+                }
+                var found_main = false;
+                var main_q = 0.0;
+                var has_push = false;
+                var push_q = 0.0;
+                var has_reset = false;
+                var reset_q = 0.0;
+                for (var bi = 0u; bi < sim_p.bar_count; bi = bi + 1u) {
+                    let bar = clock_bars[bi];
+                    if bar.phase == p {
+                        if bar.channel == 0u {
+                            found_main = true;
+                            main_q = bar.q;
+                        } else if bar.channel == 1u {
+                            has_push = true;
+                            push_q = bar.q;
+                        } else if bar.channel == 2u {
+                            has_reset = true;
+                            reset_q = bar.q;
+                        }
+                    }
+                }
+                if found_main {
+                    world_state.phase_bar_q[p] = main_q;
+                } else {
+                    var eff = eval_clock_val_dtheta(p, 0u, u_now).x;
+                    if has_push {
+                        let s_push = eval_clock_val_dtheta(p, 1u, u_now).x;
+                        eff -= max(s_push - push_q, 0.0);
+                    }
+                    if has_reset {
+                        let s_reset = eval_clock_val_dtheta(p, 2u, u_now).x;
+                        eff += max(s_reset - reset_q, 0.0);
+                    }
+                    world_state.phase_bar_q[p] = clamp(eff, -0.25, 1.25);
+                }
+            }
+        } else {
+            world_state.clock_bar_kinetic = 0.0;
+            world_state.u_cam = 0.0;
+            world_state.max_clock_skew_strokes = 0.0;
+        }
+
+        world_state.kinetic = sum_a.y;
+        world_state.u_axial = sum_a.z;
+        world_state.u_detent = sum_a.w;
+        world_state.u_stop = sum_b.x;
+        world_state.u_clock = sum_b.y;
+        world_state.u_steric = sum_b.z;
+        world_state.active_contacts = u32(round(sum_b.w));
         world_state.step_count += 1u;
 
         if sim_p.is_flywheel != 0u {
@@ -770,7 +1246,10 @@ fn finalize_part2(@builtin(local_invocation_id) lid: vec3<u32>) {
             } else {
                 world_state.fw_energy_returned += -de_exchange;
             }
-            let w_final = world_state.fw_omega + sim_p.half_dt * sum_tau * sim_p.fw_inv_inertia;
+            let w_dev_final =
+                world_state.fw_omega_dev + sim_p.half_dt * sum_tau * sim_p.fw_inv_inertia;
+            let w_final = sim_p.fw_target_omega + w_dev_final;
+            world_state.fw_omega_dev = w_dev_final;
             world_state.fw_omega = w_final;
             world_state.fw_tau_cons = sum_tau;
             world_state.fw_omega_min = min(world_state.fw_omega_min, w_final);

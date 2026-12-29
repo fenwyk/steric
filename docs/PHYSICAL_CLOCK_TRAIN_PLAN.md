@@ -1,6 +1,6 @@
 # Physical Clock-Train & Cam-Follower Transmission Plan (`steric`)
 
-> **Status:** Level 1 (Physically Faithful 3D Mechanical Transmission driven by the live `ResonantFlywheel`) and **Level 2 Milestone M1** (Opt-In `ClockTrainPhysicsMode::PhysicalCamLumped`, Moreau stick-slip cam pressure-angle wedging, clearance backlash, exact First-Law accounting, live Workbench toggle + diagnostics, and `steric-eda --clock-train cam` CLI audit) implemented; Milestones M2–M4 (GPU 8-phase tree reduction, `PhysicalCamElastic` axial skew, matched dwell-cam STL export) designed for staged rollout.
+> **Status:** Level 1 (Physically Faithful 3D Mechanical Transmission driven by the live `ResonantFlywheel`), **Level 2 Milestone M1** (Opt-In `ClockTrainPhysicsMode::PhysicalCamLumped`, Moreau stick-slip cam pressure-angle wedging, clearance backlash, exact First-Law accounting, live Workbench toggle + diagnostics, and `steric-eda --clock-train cam` CLI audit), and **Level 2 Milestone M2** (GPU WGSL zero-extra-shared-memory 16-bar workgroup tree reduction, live GPU cam-follower contact/wedging/stick-slip/flywheel sliding torque, load-invariant bar mass & contact stiffness scaling up to 1M rods, and live zero-stall 3D rail sync & inspector diagnostics) implemented; Milestones M3–M4 (`PhysicalCamElastic` axial skew, matched dwell-cam STL export) designed for staged rollout.
 
 ## 1. Motivation & User Workflows
 

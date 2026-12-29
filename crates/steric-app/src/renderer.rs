@@ -10,9 +10,10 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use steric_sim::{
-    Axis, CircuitSpec, ClockChannel, ClockDriveMode, ClockSchedule, DriveKind, GpuRodRenderState,
-    GpuSimWorld, GpuWorldState, HexapodSnapshot, MechanismSnapshot, MotionKind, RodRole, SimWorld,
-    TraceFrame, VisualShape, rod_actuator_lug_base,
+    Axis, CircuitSpec, ClockChannel, ClockDriveMode, ClockSchedule, ClockTrainDiagnostics,
+    ClockTrainPhysicsMode, DriveKind, GpuRodRenderState, GpuSimWorld, GpuWorldState,
+    HexapodSnapshot, MechanismSnapshot, MotionKind, RodRole, SimWorld, TraceFrame, VisualShape,
+    rod_actuator_lug_base,
 };
 
 use crate::authoring::AuthorPreview;
@@ -1011,6 +1012,44 @@ impl StericRenderer {
         self.gpu_sim
             .as_ref()
             .and_then(GpuSimWorld::latest_selected_rod)
+    }
+
+    /// Latest non-blocking Level-2 physical clock-train diagnostics from GPU compute.
+    #[must_use]
+    pub fn gpu_clock_train_diagnostics(&self) -> Option<ClockTrainDiagnostics> {
+        self.gpu_sim
+            .as_ref()
+            .map(GpuSimWorld::clock_train_diagnostics)
+    }
+
+    /// Updates the opt-in Level-2 clock-train physics mode live on the GPU compute backend
+    /// without rebuilding rod buffers (falling back to a clean GPU rebuild only if CFL
+    /// substepping changed).
+    pub fn set_gpu_clock_train_mode(&mut self, mode: ClockTrainPhysicsMode, spec: &CircuitSpec) {
+        let needs_rebuild = match self.gpu_sim.as_mut() {
+            Some(gpu) => !gpu.set_clock_train_mode(mode),
+            None => return,
+        };
+        if needs_rebuild {
+            self.gpu_sim = GpuSimWorld::from_device(
+                Arc::clone(&self.device),
+                Arc::clone(&self.queue),
+                spec.clone(),
+                2026,
+            )
+            .ok();
+            if let Some(gpu) = &self.gpu_sim {
+                self.bind_group = create_bind_group(
+                    &self.device,
+                    &self.bind_group_layout,
+                    &self.uniform_buf,
+                    gpu.rod_render_buffer(),
+                    &self.rigid_transform_buf,
+                    &self.rigid_material_buf,
+                );
+                self.using_gpu_rod_binding = true;
+            }
+        }
     }
 
     /// Rolling angular-velocity trace sampled from GPU-coupled `ResonantFlywheel` telemetry.
@@ -3068,7 +3107,14 @@ impl StericRenderer {
         let vp = self.camera.view_proj(aspect);
         let eye = self.camera.eye();
         let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
-        let (phase_disp_lo, phase_disp_hi) = compute_phase_displacements(&world.clock(), fw_theta);
+        let (phase_disp_lo, phase_disp_hi) = if let Some(bars) = gpu.clock_bar_displacements() {
+            (
+                [bars[0], bars[1], bars[2], bars[3]],
+                [bars[4], bars[5], bars[6], bars[7]],
+            )
+        } else {
+            compute_phase_displacements(&world.clock(), fw_theta)
+        };
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],

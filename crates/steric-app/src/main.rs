@@ -669,15 +669,17 @@ fn set_clock_train_mode_action(
     {
         let mut st = state.borrow_mut();
         st.clock_train_physical = physical;
-        if physical {
+        let mode = if physical {
             let scale_len = st.world.scale().length_m;
             st.sync_cam_spec_for_material(scale_len, true);
-            let cam = st.cam_spec;
-            st.world
-                .set_clock_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam));
+            ClockTrainPhysicsMode::PhysicalCamLumped(st.cam_spec)
         } else {
-            st.world
-                .set_clock_train_mode(ClockTrainPhysicsMode::IdealSpring);
+            ClockTrainPhysicsMode::IdealSpring
+        };
+        st.world.set_clock_train_mode(mode);
+        let spec_snap = st.world.spec().clone();
+        if let Some(r) = st.renderer.as_mut() {
+            r.set_gpu_clock_train_mode(mode, &spec_snap);
         }
     }
     ui.clock_train_mode_sig.set(usize::from(physical));
@@ -702,9 +704,12 @@ fn update_cam_follower_params_action(
         st.cam_spec.base_radius_strokes = f64::from(base_radius).clamp(0.15, 5.0);
         st.cam_spec.backlash_strokes = f64::from(backlash).clamp(0.0, 0.60);
         if st.clock_train_physical {
-            let cam = st.cam_spec;
-            st.world
-                .set_clock_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam));
+            let mode = ClockTrainPhysicsMode::PhysicalCamLumped(st.cam_spec);
+            st.world.set_clock_train_mode(mode);
+            let spec_snap = st.world.spec().clone();
+            if let Some(r) = st.renderer.as_mut() {
+                r.set_gpu_clock_train_mode(mode, &spec_snap);
+            }
         }
     }
     ui.bump_hud();
@@ -8572,7 +8577,7 @@ fn build_viewport_hud(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) -> 
         let scale = st.world.scale();
         let clk = st.world.clock();
         let scrub = st.current_scrub_frame();
-        let gpu_ws = if scrub.is_none() {
+        let gpu_ws = if scrub.is_none() && !st.world.requires_cpu_solver() {
             st.renderer
                 .as_ref()
                 .and_then(StericRenderer::gpu_world_state)
@@ -8810,7 +8815,7 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
         let st = state.borrow();
         let scale = st.world.scale();
         let scrub = st.current_scrub_frame();
-        let gpu_ws = if scrub.is_none() {
+        let gpu_ws = if scrub.is_none() && !st.world.requires_cpu_solver() {
             st.renderer
                 .as_ref()
                 .and_then(StericRenderer::gpu_world_state)
@@ -8993,12 +8998,32 @@ fn build_right_inspector_content(state: &Rc<RefCell<WorkbenchState>>, ui: &Workb
                     st.material.calibration_provenance().to_owned(),
                 )
             };
-            let ct_diag = st.world.clock_train_diagnostics();
-            let cam_diss = format_energy_si(
-                st.world
-                    .scale()
-                    .energy_to_si(st.world.energy().clock_train_dissipation),
-            );
+            let use_gpu_ct = st.scrub_index.is_none()
+                && !st.world.requires_cpu_solver()
+                && st
+                    .renderer
+                    .as_ref()
+                    .is_some_and(StericRenderer::has_gpu_sim);
+            let ct_diag = if use_gpu_ct {
+                st.renderer
+                    .as_ref()
+                    .and_then(StericRenderer::gpu_clock_train_diagnostics)
+                    .unwrap_or_else(|| st.world.clock_train_diagnostics())
+            } else {
+                st.world.clock_train_diagnostics()
+            };
+            let cam_diss_red = if use_gpu_ct {
+                st.renderer
+                    .as_ref()
+                    .and_then(StericRenderer::gpu_world_state)
+                    .map_or_else(
+                        || st.world.energy().clock_train_dissipation,
+                        |ws| f64::from(ws.clock_train_dissipation),
+                    )
+            } else {
+                st.world.energy().clock_train_dissipation
+            };
+            let cam_diss = format_energy_si(st.world.scale().energy_to_si(cam_diss_red));
             let alpha_deg = st
                 .cam_spec
                 .max_pressure_angle_rad(&st.world.clock())
@@ -10368,7 +10393,7 @@ fn build_drawer_analysis_body(
             }
         }
 
-        let gpu_ws = if scrub.is_none() {
+        let gpu_ws = if scrub.is_none() && !st.world.requires_cpu_solver() {
             st.renderer
                 .as_ref()
                 .and_then(StericRenderer::gpu_world_state)

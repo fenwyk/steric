@@ -351,6 +351,24 @@ struct CompiledDrive {
     bar_idx: Option<usize>,
 }
 
+/// Snapshot of a compiled clock bar's initial state for GPU compute initialization.
+#[cfg(feature = "gpu")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ClockBarInitState {
+    pub phase: usize,
+    pub channel: ClockChannel,
+    pub q: f64,
+    pub v: f64,
+    pub f_cons: f64,
+    pub mass: f64,
+    pub inv_mass: f64,
+    pub k_cam: f64,
+    pub f_cam_normal: f64,
+    pub tan_alpha: f64,
+    pub cam_r_eff: f64,
+    pub ds_dtheta: f64,
+}
+
 /// Physical lumped rigid `ClockBar` DOF driven by cam-to-follower contact (Level-2 M1).
 #[derive(Debug, Clone, Copy)]
 struct ClockBarRuntime {
@@ -361,6 +379,7 @@ struct ClockBarRuntime {
     f_cons: f64,
     mass: f64,
     inv_mass: f64,
+    k_cam: f64,
     f_cam_normal: f64,
     tan_alpha: f64,
     cam_r_eff: f64,
@@ -801,15 +820,7 @@ impl SimWorld {
         };
 
         let u_now = self.current_cycle_fraction(self.time);
-        let mass = cam.bar_mass_rods.max(0.25);
-        let inv_mass = 1.0 / mass;
-        let k_cam = cam.contact_stiffness_k0.max(0.1);
-        let omega_cam = (k_cam / mass).sqrt();
-        if omega_cam * self.dt > 0.20 {
-            self.clock_train_substeps =
-                ((omega_cam * self.dt) / 0.18).ceil().clamp(1.0, 16.0) as u32;
-        }
-
+        let mut bar_sum_k: Vec<f64> = Vec::new();
         for d in &mut self.drives {
             if matches!(d.kind, DriveKind::ConstantTarget)
                 || matches!(d.channel, ClockChannel::DetentGate)
@@ -832,8 +843,9 @@ impl SimWorld {
                     q: s0,
                     v: 0.0,
                     f_cons: 0.0,
-                    mass,
-                    inv_mass,
+                    mass: 1.0,
+                    inv_mass: 1.0,
+                    k_cam: 1.0,
                     f_cam_normal: 0.0,
                     tan_alpha: 0.0,
                     cam_r_eff: (cam.base_radius_strokes.max(0.05) + s0).max(0.05),
@@ -841,9 +853,24 @@ impl SimWorld {
                     stuck: false,
                     wedged: false,
                 });
+                bar_sum_k.push(0.0);
                 self.clock_bars.len() - 1
             };
+            bar_sum_k[idx] += d.stiffness.max(0.0);
             d.bar_idx = Some(idx);
+        }
+
+        let mut max_omega_cam = 0.0_f64;
+        for (bar, &sum_k) in self.clock_bars.iter_mut().zip(bar_sum_k.iter()) {
+            let (mass, k_cam) = cam.effective_bar_mass_and_stiffness(sum_k);
+            bar.mass = mass;
+            bar.inv_mass = 1.0 / mass;
+            bar.k_cam = k_cam;
+            max_omega_cam = max_omega_cam.max((k_cam / mass).sqrt());
+        }
+        if max_omega_cam * self.dt > 0.20 {
+            self.clock_train_substeps =
+                ((max_omega_cam * self.dt) / 0.18).ceil().clamp(1.0, 16.0) as u32;
         }
 
         self.clock_train_diag.active = true;
@@ -935,11 +962,12 @@ impl SimWorld {
         self.hexapod.is_some() || !self.mechanisms.is_empty()
     }
 
-    /// Returns `true` when any coupled CPU-only physics subsystem (hexapod actuator, external
-    /// mechanisms, or Level-2 physical cam-follower clock train) is active.
+    /// Returns `true` when any CPU-only physics subsystem (hexapod actuator, external
+    /// mechanisms, or a Level-2 clock train exceeding [`CamFollowerSpec::MAX_GPU_CLOCK_BARS`])
+    /// is active.
     #[must_use]
     pub fn requires_cpu_solver(&self) -> bool {
-        self.has_coupled_actuators() || self.is_physical_clock_train()
+        self.has_coupled_actuators() || self.clock_bars.len() > CamFollowerSpec::MAX_GPU_CLOCK_BARS
     }
 
     /// Returns live solved snapshots of all coupled external nanomechanical assemblies.
@@ -1184,6 +1212,32 @@ impl SimWorld {
     #[must_use]
     pub const fn clock_train_diagnostics(&self) -> ClockTrainDiagnostics {
         self.clock_train_diag
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn clock_train_substeps(&self) -> u32 {
+        self.clock_train_substeps
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn clock_bar_init_states(&self) -> Vec<ClockBarInitState> {
+        self.clock_bars
+            .iter()
+            .map(|b| ClockBarInitState {
+                phase: b.phase,
+                channel: b.channel,
+                q: b.q,
+                v: b.v,
+                f_cons: b.f_cons,
+                mass: b.mass,
+                inv_mass: b.inv_mass,
+                k_cam: b.k_cam,
+                f_cam_normal: b.f_cam_normal,
+                tan_alpha: b.tan_alpha,
+                cam_r_eff: b.cam_r_eff,
+                ds_dtheta: b.ds_dtheta,
+            })
+            .collect()
     }
 
     /// Returns live simulated physical clock-bus rail displacements `0..8` (in stroke units) when
@@ -2362,16 +2416,16 @@ impl SimWorld {
     /// Evaluates exact cam-to-follower contact `(u_contact, f_cam_to_bar)` for a given cam lift `s`
     /// and physical bar coordinate `b`.
     #[inline]
-    fn eval_cam_contact(cam: CamFollowerSpec, s: f64, b: f64) -> (f64, f64) {
-        let k_cam = cam.contact_stiffness_k0.max(0.1);
+    fn eval_cam_contact(cam: CamFollowerSpec, k_cam: f64, s: f64, b: f64) -> (f64, f64) {
+        let k_eff = k_cam.max(0.1);
         let half_gap = 0.5 * cam.backlash_strokes.max(0.0);
         let delta = s - b;
         if delta > half_gap {
             let pen = delta - half_gap;
-            (0.5 * k_cam * pen * pen, k_cam * pen)
+            (0.5 * k_eff * pen * pen, k_eff * pen)
         } else if delta < -half_gap && cam.desmodromic {
             let pen = delta + half_gap;
-            (0.5 * k_cam * pen * pen, k_cam * pen)
+            (0.5 * k_eff * pen * pen, k_eff * pen)
         } else {
             (0.0, 0.0)
         }
@@ -2387,7 +2441,7 @@ impl SimWorld {
         {
             for bar in &self.clock_bars {
                 let s = self.clock_from_table(&clk, bar.phase, bar.channel);
-                let (u_c, _) = Self::eval_cam_contact(cam, s, bar.q);
+                let (u_c, _) = Self::eval_cam_contact(cam, bar.k_cam, s, bar.q);
                 u_clk += u_c;
             }
         }
@@ -2445,8 +2499,8 @@ impl SimWorld {
                 if s0 == s1 {
                     continue;
                 }
-                let (u0, _) = Self::eval_cam_contact(cam, s0, bar.q);
-                let (u1, _) = Self::eval_cam_contact(cam, s1, bar.q);
+                let (u0, _) = Self::eval_cam_contact(cam, bar.k_cam, s0, bar.q);
+                let (u1, _) = Self::eval_cam_contact(cam, bar.k_cam, s1, bar.q);
                 dw += u1 - u0;
             }
         } else {
@@ -2639,19 +2693,20 @@ impl SimWorld {
         if let ClockTrainPhysicsMode::PhysicalCamLumped(cam) = self.clock.train_mode
             && !self.clock_bars.is_empty()
         {
-            let k_ret = if cam.desmodromic {
-                0.0
-            } else {
-                0.08 * cam.contact_stiffness_k0.max(0.1)
-            };
             let r0 = cam.base_radius_strokes.max(0.05);
             for bar_idx in 0..self.clock_bars.len() {
                 let phase = self.clock_bars[bar_idx].phase;
                 let channel = self.clock_bars[bar_idx].channel;
                 let b_q = self.clock_bars[bar_idx].q;
+                let k_cam = self.clock_bars[bar_idx].k_cam;
+                let k_ret = if cam.desmodromic {
+                    0.0
+                } else {
+                    0.08 * k_cam.max(0.1)
+                };
                 let s = self.clock_from_table(clk, phase, channel);
                 let ds = self.clock_deriv_from_table(clk, phase, channel);
-                let (u_c, f_cam) = Self::eval_cam_contact(cam, s, b_q);
+                let (u_c, f_cam) = Self::eval_cam_contact(cam, k_cam, s, b_q);
                 u_cam += u_c;
                 let mut f_bar = f_cam;
                 if k_ret > 0.0 {

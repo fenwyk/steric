@@ -15,7 +15,10 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use bytemuck::{Pod, Zeroable};
 use thiserror::Error;
 
-use crate::clock::{ClockChannel, ClockDriveMode, ClockSchedule, ClockTopology};
+use crate::clock::{
+    CamFollowerSpec, CamWedgeDiagnostic, ClockChannel, ClockDriveMode, ClockSchedule,
+    ClockTopology, ClockTrainDiagnostics, ClockTrainPhysicsMode,
+};
 use crate::model::{CircuitSpec, DriveKind, MotionKind, Regime};
 use crate::solver::{EnergyTelemetry, SimError, SimWorld};
 
@@ -72,7 +75,8 @@ pub struct GpuRodRenderState {
     pub angle_sweep: f32,
 }
 
-/// GPU-resident dynamic world, coupled flywheel, and First-Law energy telemetry (96 bytes).
+/// GPU-resident dynamic world, coupled flywheel, Level-2 clock-train diagnostics, and First-Law
+/// energy telemetry (208 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Pod, Zeroable)]
 pub struct GpuWorldState {
@@ -126,8 +130,42 @@ pub struct GpuWorldState {
     pub phase_u32: u32,
     /// Sub-tick fractional phase residual for 56-bit fast-math-proof accumulation.
     pub sub_tick_err: f32,
-    /// Padding to 16-byte alignment.
-    pub _pad0: u32,
+    /// Kinetic energy of physical Level-2 lumped clock bars (`0.0` in `IdealSpring` mode).
+    pub clock_bar_kinetic: f32,
+    /// Cam-to-follower contact & return-spring potential energy (`0.0` in `IdealSpring` mode).
+    pub u_cam: f32,
+    /// Cumulative cam-follower & guideway friction dissipation (`0.0` in `IdealSpring` mode).
+    pub clock_train_dissipation: f32,
+    /// Instantaneous maximum clock bar lag `max_b |b - s(theta)|` in stroke units.
+    pub max_clock_skew_strokes: f32,
+    /// Peak observed clock bar lag across the run in stroke units.
+    pub peak_clock_skew_strokes: f32,
+    /// Peak cam pressure angle `alpha` observed in degrees.
+    pub peak_pressure_angle_deg: f32,
+    /// Peak dimensionless wedging ratio `mu_s * tan(alpha)` observed (`>= 1.0` self-locks).
+    pub peak_mu_tan_alpha: f32,
+    /// Peak normal cam-to-follower contact force observed in reduced units.
+    pub peak_contact_force: f32,
+    /// Count of substeps where at least one active cam follower wedged.
+    pub wedge_steps: u32,
+    /// Bitmask of clock phases that experienced wedging.
+    pub wedged_phase_mask: u32,
+    /// Packed `(phase | (channel << 16))` of worst wedge event, or `u32::MAX` if none.
+    pub worst_wedge_phase_ch: u32,
+    /// Camshaft angle (deg) of worst wedge event.
+    pub worst_wedge_angle_deg: f32,
+    /// Pressure angle (deg) of worst wedge event.
+    pub worst_wedge_alpha_deg: f32,
+    /// Dimensionless `mu_s * tan(alpha)` of worst wedge event.
+    pub worst_wedge_mu_tan_a: f32,
+    /// Peak normal contact force of worst wedge event.
+    pub worst_wedge_force: f32,
+    /// Peak reaction torque of worst wedge event.
+    pub worst_wedge_torque: f32,
+    /// Live physical clock-bus rail displacements for phases `0..8` (stroke units).
+    pub phase_bar_q: [f32; 8],
+    /// High-precision deviation `fw_omega - fw_target_omega` (avoids f32 ULP underflow on `I >= 1e6`).
+    pub fw_omega_dev: f32,
     /// Padding to 16-byte alignment.
     pub _pad1: u32,
     /// Padding to 16-byte alignment.
@@ -156,11 +194,56 @@ impl GpuWorldState {
             entropy_scrub_dissipation: 0.0,
             actuator_kinetic: 0.0,
             u_actuator: 0.0,
-            clock_bar_kinetic: 0.0,
-            u_cam: 0.0,
-            clock_train_dissipation: 0.0,
-            max_clock_skew_strokes: 0.0,
+            clock_bar_kinetic: f64::from(self.clock_bar_kinetic),
+            u_cam: f64::from(self.u_cam),
+            clock_train_dissipation: f64::from(self.clock_train_dissipation),
+            max_clock_skew_strokes: f64::from(self.max_clock_skew_strokes),
         }
+    }
+
+    /// Converts the GPU clock-train counters into a standard [`ClockTrainDiagnostics`] struct.
+    #[must_use]
+    pub fn to_clock_train_diagnostics(self, active: bool) -> ClockTrainDiagnostics {
+        if !active {
+            return ClockTrainDiagnostics::default();
+        }
+        let worst_wedge = if self.worst_wedge_phase_ch != u32::MAX {
+            let phase = (self.worst_wedge_phase_ch & 0xffff) as usize;
+            let channel = match (self.worst_wedge_phase_ch >> 16) & 0xffff {
+                1 => ClockChannel::Push,
+                2 => ClockChannel::Reset,
+                3 => ClockChannel::DetentGate,
+                _ => ClockChannel::Main,
+            };
+            Some(CamWedgeDiagnostic {
+                phase,
+                channel,
+                angle_deg: f64::from(self.worst_wedge_angle_deg),
+                pressure_angle_deg: f64::from(self.worst_wedge_alpha_deg),
+                mu_tan_alpha: f64::from(self.worst_wedge_mu_tan_a),
+                peak_contact_force: f64::from(self.worst_wedge_force),
+                peak_torque: f64::from(self.worst_wedge_torque),
+            })
+        } else {
+            None
+        };
+        ClockTrainDiagnostics {
+            active: true,
+            max_skew_strokes: f64::from(self.max_clock_skew_strokes),
+            peak_skew_strokes: f64::from(self.peak_clock_skew_strokes),
+            peak_pressure_angle_deg: f64::from(self.peak_pressure_angle_deg),
+            peak_mu_tan_alpha: f64::from(self.peak_mu_tan_alpha),
+            peak_contact_force: f64::from(self.peak_contact_force),
+            wedge_steps: u64::from(self.wedge_steps),
+            wedged_phase_mask: self.wedged_phase_mask,
+            worst_wedge,
+        }
+    }
+
+    /// Live physical clock-bus rail displacements for phases `0..8` (stroke units).
+    #[must_use]
+    pub const fn phase_bar_displacements(self) -> [f32; 8] {
+        self.phase_bar_q
     }
 
     /// Current clock phase angle in degrees `[0, 360)`.
@@ -212,6 +295,18 @@ struct SimParams {
     fw_torque_limit: f32,
     flexure_k_red: f32,
     flexure_rest_q: f32,
+    cam_enabled: u32,
+    bar_count: u32,
+    cam_desmodromic: u32,
+    cam_is_conservative: u32,
+    cam_base_radius: f32,
+    cam_half_backlash: f32,
+    cam_mu_static: f32,
+    cam_mu_kinetic: f32,
+    cam_visc_c: f32,
+    fw_one_minus_c_damp: f32,
+    _cam_pad1: u32,
+    _cam_pad2: u32,
 }
 
 #[repr(C)]
@@ -269,6 +364,27 @@ struct GpuSegDrive {
     flags: u32,
     const_goal: f32,
     stiffness: f32,
+    bar_idx: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
+struct GpuClockBar {
+    phase: u32,
+    channel: u32,
+    stuck: u32,
+    wedged: u32,
+    q: f32,
+    v: f32,
+    f_cons: f32,
+    mass: f32,
+    inv_mass: f32,
+    k_cam: f32,
+    k_ret: f32,
+    f_cam_normal: f32,
+    tan_alpha: f32,
+    cam_r_eff: f32,
+    ds_dtheta: f32,
     _pad: f32,
 }
 
@@ -290,6 +406,10 @@ struct GpuRodMeta {
 struct WorkgroupPartial {
     a: [f32; 4],
     b: [f32; 4],
+    bar_f0: [f32; 4],
+    bar_f1: [f32; 4],
+    bar_f2: [f32; 4],
+    bar_f3: [f32; 4],
 }
 
 /// Non-blocking double-buffered async telemetry + selected-rod readback slot.
@@ -311,7 +431,12 @@ pub struct GpuSimWorld {
     spec: CircuitSpec,
     clock: ClockSchedule,
     is_flywheel: bool,
+    cam_enabled: bool,
+    clock_train_substeps: u32,
+    bar_defs: Vec<(usize, ClockChannel, f64)>,
+    sim_params: SimParams,
     dt: f64,
+    dt_eff: f64,
     time: f64,
     step_count: u64,
     seg_count: u32,
@@ -330,6 +455,8 @@ pub struct GpuSimWorld {
 
     #[cfg(not(target_arch = "wasm32"))]
     seg_state_buf: wgpu::Buffer,
+    sim_params_buf: wgpu::Buffer,
+    clock_bars_buf: wgpu::Buffer,
     drives_buf: wgpu::Buffer,
     rod_const_drive_indices: Vec<Vec<usize>>,
     world_state_buf: wgpu::Buffer,
@@ -390,51 +517,57 @@ impl GpuSimWorld {
 
         let scale = spec.scale;
         let dt = spec.dt_reduced;
+        let clock_train_substeps = cpu_init.clock_train_substeps().max(1);
+        let dt_eff = dt / f64::from(clock_train_substeps);
         let rod_count = spec.rods.len();
 
         let mut rod_meta_vec: Vec<GpuRodMeta> = Vec::with_capacity(rod_count);
         let mut seg_params_vec: Vec<GpuSegParams> = Vec::new();
         let mut seg_start_per_rod: Vec<usize> = Vec::with_capacity(rod_count);
 
-        let (temp_enabled, drag_red, kt_red, flexure_k_red, flexure_rest_q) = match spec.regime {
-            Regime::Nanoscale { temp_k, drag_kgps } => (
-                temp_k > 0.0,
-                scale.damping_to_reduced(drag_kgps).max(0.0),
-                if temp_k > 0.0 {
-                    scale.kt_reduced(temp_k)
-                } else {
-                    0.0
-                },
-                0.0,
-                0.5,
-            ),
-            Regime::MemsFlexure {
-                temp_k,
-                squeeze_drag_kgps,
-                flexure_stiffness_npm,
-                flexure_rest_stroke,
-                ..
-            } => (
-                temp_k > 0.0,
-                scale.damping_to_reduced(squeeze_drag_kgps).max(0.0),
-                if temp_k > 0.0 {
-                    scale.kt_reduced(temp_k)
-                } else {
-                    0.0
-                },
-                scale.stiffness_to_reduced(flexure_stiffness_npm).max(0.0),
-                flexure_rest_stroke,
-            ),
-            Regime::Macro {
-                viscous_drag_kgps, ..
-            } => (
-                false,
-                scale.damping_to_reduced(viscous_drag_kgps).max(0.0),
-                0.0,
-                0.0,
-                0.5,
-            ),
-        };
+        let (temp_enabled, drag_red, kt_red, flexure_k_red, flexure_rest_q, cam_is_conservative) =
+            match spec.regime {
+                Regime::Nanoscale { temp_k, drag_kgps } => (
+                    temp_k > 0.0,
+                    scale.damping_to_reduced(drag_kgps).max(0.0),
+                    if temp_k > 0.0 {
+                        scale.kt_reduced(temp_k)
+                    } else {
+                        0.0
+                    },
+                    0.0,
+                    0.5,
+                    drag_kgps <= 0.0 && temp_k <= 0.0,
+                ),
+                Regime::MemsFlexure {
+                    temp_k,
+                    squeeze_drag_kgps,
+                    flexure_stiffness_npm,
+                    flexure_rest_stroke,
+                    ..
+                } => (
+                    temp_k > 0.0,
+                    scale.damping_to_reduced(squeeze_drag_kgps).max(0.0),
+                    if temp_k > 0.0 {
+                        scale.kt_reduced(temp_k)
+                    } else {
+                        0.0
+                    },
+                    scale.stiffness_to_reduced(flexure_stiffness_npm).max(0.0),
+                    flexure_rest_stroke,
+                    squeeze_drag_kgps <= 0.0 && temp_k <= 0.0,
+                ),
+                Regime::Macro {
+                    viscous_drag_kgps, ..
+                } => (
+                    false,
+                    scale.damping_to_reduced(viscous_drag_kgps).max(0.0),
+                    0.0,
+                    0.0,
+                    0.5,
+                    false,
+                ),
+            };
 
         for (rod_idx, r) in spec.rods.iter().enumerate() {
             let seg_start = seg_params_vec.len();
@@ -453,7 +586,7 @@ impl GpuSimWorld {
 
             let gamma_seg = drag_red / (n_seg as f64);
             let ou_c = if drag_red > 0.0 {
-                (-gamma_seg * dt / m_seg).exp()
+                (-gamma_seg * dt_eff / m_seg).exp()
             } else {
                 1.0
             };
@@ -532,6 +665,7 @@ impl GpuSimWorld {
         }
         let mut seg_drives_vec = vec![GpuSegDrive::default(); drv_offsets[total_segs].max(1)];
         let mut rod_const_drive_indices: Vec<Vec<usize>> = vec![Vec::new(); rod_count];
+        let mut bar_defs: Vec<(usize, ClockChannel, f64)> = Vec::new();
         let mut drv_cursor = drv_offsets[..total_segs].to_vec();
         for d in &spec.drives {
             let seg = seg_start_per_rod[d.rod] + d.segment;
@@ -551,12 +685,29 @@ impl GpuSimWorld {
                     3
                 }
             };
+            let k_red = scale.stiffness_to_reduced(d.stiffness_npm);
+            let bar_idx = if matches!(d.kind, DriveKind::ConstantTarget)
+                || matches!(d.channel, ClockChannel::DetentGate)
+            {
+                u32::MAX
+            } else if let Some(existing) = bar_defs
+                .iter()
+                .position(|&(p, ch, _)| p == d.phase && ch == d.channel)
+            {
+                bar_defs[existing].2 += k_red.max(0.0);
+                existing as u32
+            } else if bar_defs.len() < CamFollowerSpec::MAX_GPU_CLOCK_BARS {
+                bar_defs.push((d.phase, d.channel, k_red.max(0.0)));
+                (bar_defs.len() - 1) as u32
+            } else {
+                u32::MAX
+            };
             let flags = ((d.phase as u32) & 0xffff) | (ch_bits << 16) | (kind_bits << 20);
             seg_drives_vec[pos] = GpuSegDrive {
                 flags,
                 const_goal: d.constant_target as f32,
-                stiffness: scale.stiffness_to_reduced(d.stiffness_npm) as f32,
-                _pad: 0.0,
+                stiffness: k_red as f32,
+                bar_idx,
             };
             drv_cursor[seg] += 1;
         }
@@ -669,13 +820,14 @@ impl GpuSimWorld {
             fw_inertia_red,
             fw_inv_inertia,
             fw_c_damp,
+            fw_one_minus_c_damp,
             fw_kp,
             fw_target_omega,
             fw_torque_limit,
         ) = match spec.clock.drive_mode {
-            ClockDriveMode::Kinematic => {
-                (false, 0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64)
-            }
+            ClockDriveMode::Kinematic => (
+                false, 0.0_f64, 0.0_f64, 1.0_f64, 0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64,
+            ),
             ClockDriveMode::ResonantFlywheel {
                 inertia_kg_m2,
                 quality_factor,
@@ -687,19 +839,74 @@ impl GpuSimWorld {
                 let inv_i = 1.0 / i_red;
                 let q_eff = quality_factor.max(1.0);
                 let gamma_fw = i_red * target_omega.abs() / q_eff;
-                let c_fw = (-gamma_fw * dt * inv_i).exp();
+                let decay_arg = -gamma_fw * dt_eff * inv_i;
+                let c_fw = decay_arg.exp();
+                let one_minus_c = -decay_arg.exp_m1();
                 let kp = 0.02 * i_red * target_omega.abs();
                 (
                     true,
                     i_red,
                     inv_i,
                     c_fw,
+                    one_minus_c,
                     kp,
                     target_omega,
                     drive_torque_limit,
                 )
             }
         };
+
+        let (cam_enabled, active_cam_spec) = match spec.clock.train_mode {
+            ClockTrainPhysicsMode::PhysicalCamLumped(cam)
+                if !bar_defs.is_empty()
+                    && bar_defs.len() <= CamFollowerSpec::MAX_GPU_CLOCK_BARS =>
+            {
+                (true, cam)
+            }
+            _ => (false, CamFollowerSpec::diamond_default()),
+        };
+
+        let mut clock_bars_vec = [GpuClockBar::default(); CamFollowerSpec::MAX_GPU_CLOCK_BARS];
+        if cam_enabled {
+            let init_bars = cpu_init.clock_bar_init_states();
+            for (bi, b) in init_bars
+                .iter()
+                .take(CamFollowerSpec::MAX_GPU_CLOCK_BARS)
+                .enumerate()
+            {
+                let k_ret = if active_cam_spec.desmodromic {
+                    0.0
+                } else {
+                    0.08 * b.k_cam.max(0.1)
+                };
+                clock_bars_vec[bi] = GpuClockBar {
+                    phase: b.phase as u32,
+                    channel: channel_to_u32(b.channel),
+                    stuck: 0,
+                    wedged: 0,
+                    q: b.q as f32,
+                    v: b.v as f32,
+                    f_cons: b.f_cons as f32,
+                    mass: b.mass as f32,
+                    inv_mass: b.inv_mass as f32,
+                    k_cam: b.k_cam as f32,
+                    k_ret: k_ret as f32,
+                    f_cam_normal: b.f_cam_normal as f32,
+                    tan_alpha: b.tan_alpha as f32,
+                    cam_r_eff: b.cam_r_eff as f32,
+                    ds_dtheta: b.ds_dtheta as f32,
+                    _pad: 0.0,
+                };
+            }
+        } else {
+            populate_clock_bars_at_u(
+                &mut clock_bars_vec,
+                &bar_defs,
+                &spec.clock,
+                active_cam_spec,
+                0.0,
+            );
+        }
 
         let total_wg = (total_segs as u32).div_ceil(WORKGROUP_SIZE).max(1);
         let sim_params = SimParams {
@@ -711,10 +918,10 @@ impl GpuSimWorld {
             is_flywheel: u32::from(is_flywheel),
             temp_enabled: u32::from(temp_enabled),
             base_seed: seed as u32,
-            dt: dt as f32,
-            half_dt: (0.5 * dt) as f32,
+            dt: dt_eff as f32,
+            half_dt: (0.5 * dt_eff) as f32,
             inv_period: (1.0 / spec.clock.period_reduced.max(1.0e-6)) as f32,
-            du_ticks: ((dt / spec.clock.period_reduced.max(1.0e-6)) * 4_294_967_296.0) as f32,
+            du_ticks: ((dt_eff / spec.clock.period_reduced.max(1.0e-6)) * 4_294_967_296.0) as f32,
             fw_inertia_red: fw_inertia_red as f32,
             fw_inv_inertia: fw_inv_inertia as f32,
             fw_c_damp: fw_c_damp as f32,
@@ -723,9 +930,26 @@ impl GpuSimWorld {
             fw_torque_limit: fw_torque_limit as f32,
             flexure_k_red: flexure_k_red as f32,
             flexure_rest_q: flexure_rest_q as f32,
+            cam_enabled: u32::from(cam_enabled),
+            bar_count: bar_defs.len().min(CamFollowerSpec::MAX_GPU_CLOCK_BARS) as u32,
+            cam_desmodromic: u32::from(active_cam_spec.desmodromic),
+            cam_is_conservative: u32::from(cam_is_conservative),
+            cam_base_radius: active_cam_spec.base_radius_strokes.max(0.05) as f32,
+            cam_half_backlash: (0.5 * active_cam_spec.backlash_strokes.max(0.0)) as f32,
+            cam_mu_static: active_cam_spec.cam_mu_static.max(0.0) as f32,
+            cam_mu_kinetic: active_cam_spec.cam_mu_kinetic.max(0.0) as f32,
+            cam_visc_c: if cam_is_conservative {
+                1.0
+            } else {
+                (-0.05 * dt_eff).exp() as f32
+            },
+            fw_one_minus_c_damp: fw_one_minus_c_damp as f32,
+            _cam_pad1: 0,
+            _cam_pad2: 0,
         };
 
         let init_e = cpu_init.energy();
+        let init_phase_bars = cpu_init.clock_bar_displacements().unwrap_or([0.0; 8]);
         let (fw_theta0, fw_omega0) = cpu_init.flywheel_state().unwrap_or((0.0, 0.0));
         let init_world = GpuWorldState {
             time_red: 0.0,
@@ -753,7 +977,24 @@ impl GpuSimWorld {
             step_count: 0,
             phase_u32: 0,
             sub_tick_err: 0.0,
-            _pad0: 0,
+            clock_bar_kinetic: init_e.clock_bar_kinetic as f32,
+            u_cam: init_e.u_cam as f32,
+            clock_train_dissipation: 0.0,
+            max_clock_skew_strokes: init_e.max_clock_skew_strokes as f32,
+            peak_clock_skew_strokes: init_e.max_clock_skew_strokes as f32,
+            peak_pressure_angle_deg: 0.0,
+            peak_mu_tan_alpha: 0.0,
+            peak_contact_force: 0.0,
+            wedge_steps: 0,
+            wedged_phase_mask: 0,
+            worst_wedge_phase_ch: u32::MAX,
+            worst_wedge_angle_deg: 0.0,
+            worst_wedge_alpha_deg: 0.0,
+            worst_wedge_mu_tan_a: 0.0,
+            worst_wedge_force: 0.0,
+            worst_wedge_torque: 0.0,
+            phase_bar_q: init_phase_bars,
+            fw_omega_dev: (fw_omega0 - fw_target_omega) as f32,
             _pad1: 0,
             _pad2: 0,
         };
@@ -823,10 +1064,21 @@ impl GpuSimWorld {
 
         let wg_partials_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_gpu_wg_partials"),
-            size: (total_wg as usize * std::mem::size_of::<WorkgroupPartial>()).max(32) as u64,
+            size: (total_wg as usize * std::mem::size_of::<WorkgroupPartial>()).max(96) as u64,
             usage: wgpu::BufferUsages::STORAGE,
             mapped_at_creation: false,
         });
+
+        let clock_bars_bytes = bytemuck::cast_slice(&clock_bars_vec);
+        let clock_bars_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_gpu_clock_bars"),
+            size: clock_bars_bytes.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        queue.write_buffer(&clock_bars_buf, 0, clock_bars_bytes);
 
         // Compile WGSL compute pipelines.
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -857,6 +1109,7 @@ impl GpuSimWorld {
                 ro_storage_entry(6),
                 rw_storage_entry(7),
                 rw_storage_entry(8),
+                rw_storage_entry(9),
             ],
         });
 
@@ -899,6 +1152,10 @@ impl GpuSimWorld {
                 wgpu::BindGroupEntry {
                     binding: 8,
                     resource: wg_partials_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: clock_bars_buf.as_entire_binding(),
                 },
             ],
         });
@@ -955,7 +1212,12 @@ impl GpuSimWorld {
             spec,
             clock,
             is_flywheel,
+            cam_enabled,
+            clock_train_substeps,
+            bar_defs,
+            sim_params,
             dt,
+            dt_eff,
             time: 0.0,
             step_count: 0,
             seg_count: total_segs as u32,
@@ -972,6 +1234,8 @@ impl GpuSimWorld {
             bind_group,
             #[cfg(not(target_arch = "wasm32"))]
             seg_state_buf,
+            sim_params_buf,
+            clock_bars_buf,
             drives_buf,
             rod_const_drive_indices,
             world_state_buf,
@@ -993,6 +1257,153 @@ impl GpuSimWorld {
     #[must_use]
     pub const fn is_resonant_flywheel(&self) -> bool {
         self.is_flywheel
+    }
+
+    /// Returns `true` when Level-2 physical cam-follower clock-train physics is running on GPU.
+    #[must_use]
+    pub const fn is_physical_clock_train(&self) -> bool {
+        self.cam_enabled
+    }
+
+    /// Latest live Level-2 clock-train diagnostics from GPU telemetry.
+    #[must_use]
+    pub fn clock_train_diagnostics(&self) -> ClockTrainDiagnostics {
+        self.latest_world_state
+            .to_clock_train_diagnostics(self.cam_enabled)
+    }
+
+    /// Live physical clock-bus rail displacements `0..8` from GPU telemetry when Level-2 cam mode
+    /// is active, or `None` in `IdealSpring` mode.
+    #[must_use]
+    pub const fn clock_bar_displacements(&self) -> Option<[f32; 8]> {
+        if self.cam_enabled {
+            Some(self.latest_world_state.phase_bar_q)
+        } else {
+            None
+        }
+    }
+
+    /// Updates the opt-in Level-2 clock-train physics mode live on GPU without rebuilding rod or
+    /// CSR buffers (instant 60 fps toggling and slider dragging on 10k-100k+ rod circuits).
+    ///
+    /// Returns `false` if the requested cam specification requires a higher CFL substep factor
+    /// than currently compiled into the GPU thermostat/flywheel cache (caller should rebuild
+    /// `GpuSimWorld` in that rare case).
+    pub fn set_clock_train_mode(&mut self, mode: ClockTrainPhysicsMode) -> bool {
+        self.clock.train_mode = mode;
+        self.spec.clock.train_mode = mode;
+
+        match mode {
+            ClockTrainPhysicsMode::IdealSpring => {
+                self.cam_enabled = false;
+                self.sim_params.cam_enabled = 0;
+                self.queue.write_buffer(
+                    &self.sim_params_buf,
+                    0,
+                    bytemuck::bytes_of(&self.sim_params),
+                );
+                self.reset_gpu_clock_train_diagnostics();
+                true
+            }
+            ClockTrainPhysicsMode::PhysicalCamLumped(cam) => {
+                if self.bar_defs.is_empty()
+                    || self.bar_defs.len() > CamFollowerSpec::MAX_GPU_CLOCK_BARS
+                {
+                    self.cam_enabled = false;
+                    self.sim_params.cam_enabled = 0;
+                    self.queue.write_buffer(
+                        &self.sim_params_buf,
+                        0,
+                        bytemuck::bytes_of(&self.sim_params),
+                    );
+                    return false;
+                }
+                let max_omega_cam = self
+                    .bar_defs
+                    .iter()
+                    .map(|&(_, _, sum_k)| {
+                        let (m, k) = cam.effective_bar_mass_and_stiffness(sum_k);
+                        (k / m).sqrt()
+                    })
+                    .fold(0.0_f64, f64::max);
+                let needed_substeps = if max_omega_cam * self.dt > 0.20 {
+                    ((max_omega_cam * self.dt) / 0.18).ceil().clamp(1.0, 16.0) as u32
+                } else {
+                    1
+                };
+                if needed_substeps != self.clock_train_substeps {
+                    return false;
+                }
+
+                let was_enabled = self.cam_enabled;
+                self.cam_enabled = true;
+                self.sim_params.cam_enabled = 1;
+                self.sim_params.bar_count = self.bar_defs.len() as u32;
+                self.sim_params.cam_desmodromic = u32::from(cam.desmodromic);
+                self.sim_params.cam_base_radius = cam.base_radius_strokes.max(0.05) as f32;
+                self.sim_params.cam_half_backlash = (0.5 * cam.backlash_strokes.max(0.0)) as f32;
+                self.sim_params.cam_mu_static = cam.cam_mu_static.max(0.0) as f32;
+                self.sim_params.cam_mu_kinetic = cam.cam_mu_kinetic.max(0.0) as f32;
+                self.queue.write_buffer(
+                    &self.sim_params_buf,
+                    0,
+                    bytemuck::bytes_of(&self.sim_params),
+                );
+
+                if !was_enabled {
+                    let u_now = f64::from(self.latest_world_state.cycle_u).rem_euclid(1.0);
+                    let mut bars = [GpuClockBar::default(); CamFollowerSpec::MAX_GPU_CLOCK_BARS];
+                    populate_clock_bars_at_u(&mut bars, &self.bar_defs, &self.clock, cam, u_now);
+                    self.queue
+                        .write_buffer(&self.clock_bars_buf, 0, bytemuck::cast_slice(&bars));
+                }
+                self.reset_gpu_clock_train_diagnostics();
+                true
+            }
+        }
+    }
+
+    fn reset_gpu_clock_train_diagnostics(&mut self) {
+        #[repr(C)]
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        struct DiagReset {
+            peak_clock_skew_strokes: f32,
+            peak_pressure_angle_deg: f32,
+            peak_mu_tan_alpha: f32,
+            peak_contact_force: f32,
+            wedge_steps: u32,
+            wedged_phase_mask: u32,
+            worst_wedge_phase_ch: u32,
+            worst_wedge_angle_deg: f32,
+            worst_wedge_alpha_deg: f32,
+            worst_wedge_mu_tan_a: f32,
+            worst_wedge_force: f32,
+            worst_wedge_torque: f32,
+        }
+        let reset = DiagReset {
+            peak_clock_skew_strokes: 0.0,
+            peak_pressure_angle_deg: 0.0,
+            peak_mu_tan_alpha: 0.0,
+            peak_contact_force: 0.0,
+            wedge_steps: 0,
+            wedged_phase_mask: 0,
+            worst_wedge_phase_ch: u32::MAX,
+            worst_wedge_angle_deg: 0.0,
+            worst_wedge_alpha_deg: 0.0,
+            worst_wedge_mu_tan_a: 0.0,
+            worst_wedge_force: 0.0,
+            worst_wedge_torque: 0.0,
+        };
+        let offset = std::mem::offset_of!(GpuWorldState, peak_clock_skew_strokes) as u64;
+        self.queue
+            .write_buffer(&self.world_state_buf, offset, bytemuck::bytes_of(&reset));
+        self.latest_world_state.peak_clock_skew_strokes = 0.0;
+        self.latest_world_state.peak_pressure_angle_deg = 0.0;
+        self.latest_world_state.peak_mu_tan_alpha = 0.0;
+        self.latest_world_state.peak_contact_force = 0.0;
+        self.latest_world_state.wedge_steps = 0;
+        self.latest_world_state.wedged_phase_mask = 0;
+        self.latest_world_state.worst_wedge_phase_ch = u32::MAX;
     }
 
     /// Current reduced simulation time `t`.
@@ -1116,8 +1527,10 @@ impl GpuSimWorld {
         });
         pass.set_bind_group(0, &self.bind_group, &[]);
 
-        for step_idx in 0..steps {
-            let need_full_reduce = self.is_flywheel || step_idx + 1 == steps;
+        let total_substeps = steps.saturating_mul(self.clock_train_substeps);
+        for step_idx in 0..total_substeps {
+            let need_full_reduce =
+                self.is_flywheel || self.cam_enabled || step_idx + 1 == total_substeps;
             if need_full_reduce {
                 pass.set_pipeline(&self.part1_pipeline);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
@@ -1140,7 +1553,7 @@ impl GpuSimWorld {
                 pass.set_pipeline(&self.part2_fast_pipeline);
                 pass.dispatch_workgroups(seg_gx, seg_gy, 1);
             }
-            self.time += self.dt;
+            self.time += self.dt_eff;
             self.step_count += 1;
         }
 
@@ -1312,6 +1725,59 @@ impl GpuSimWorld {
             .to_vec();
         staging.unmap();
         Ok(data)
+    }
+}
+
+fn channel_to_u32(ch: ClockChannel) -> u32 {
+    match ch {
+        ClockChannel::Main => 0,
+        ClockChannel::Push => 1,
+        ClockChannel::Reset => 2,
+        ClockChannel::DetentGate => 3,
+    }
+}
+
+fn populate_clock_bars_at_u(
+    out: &mut [GpuClockBar; CamFollowerSpec::MAX_GPU_CLOCK_BARS],
+    bar_defs: &[(usize, ClockChannel, f64)],
+    clock: &ClockSchedule,
+    cam: CamFollowerSpec,
+    u_now: f64,
+) {
+    let r0 = cam.base_radius_strokes.max(0.05);
+    let inv_tau = 1.0 / std::f64::consts::TAU;
+    for (bi, &(phase, channel, sum_k)) in bar_defs
+        .iter()
+        .take(CamFollowerSpec::MAX_GPU_CLOCK_BARS)
+        .enumerate()
+    {
+        let (s0, du) = clock.value_and_deriv_at_cycle_fraction(phase, channel, u_now);
+        let ds = du * inv_tau;
+        let (mass, k_cam) = cam.effective_bar_mass_and_stiffness(sum_k);
+        let k_ret = if cam.desmodromic {
+            0.0
+        } else {
+            0.08 * k_cam.max(0.1)
+        };
+        let r_eff = (r0 + s0).max(0.05);
+        out[bi] = GpuClockBar {
+            phase: phase as u32,
+            channel: channel_to_u32(channel),
+            stuck: 0,
+            wedged: 0,
+            q: s0 as f32,
+            v: 0.0,
+            f_cons: 0.0,
+            mass: mass as f32,
+            inv_mass: (1.0 / mass) as f32,
+            k_cam: k_cam as f32,
+            k_ret: k_ret as f32,
+            f_cam_normal: 0.0,
+            tan_alpha: (ds.abs() / r_eff) as f32,
+            cam_r_eff: r_eff as f32,
+            ds_dtheta: ds as f32,
+            _pad: 0.0,
+        };
     }
 }
 
@@ -1686,6 +2152,279 @@ mod tests {
         );
         eprintln!(
             "P4-A AnharmonicCubic GPU vs CPU oracle: max_dq={max_dq:.3e} stroke, gpu_u_steric={gpu_u_steric:.5}, cpu_u_steric={cpu_u_steric:.5} (rel={rel_u:.3e})"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn m2_gate_physical_cam_gpu_matches_cpu_f64_oracle_kinematic_flywheel_and_wedging() {
+        // Case A: Kinematic 4-phase ShiftRegister4Bit with PhysicalCamLumped (Diamond + backlash).
+        let mut kin_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm);
+        if let Regime::Nanoscale { temp_k, .. } = &mut kin_spec.regime {
+            *temp_k = 0.0;
+        }
+        let mut cam_kin = CamFollowerSpec::diamond_default();
+        cam_kin.backlash_strokes = 0.04;
+        kin_spec.clock = kin_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam_kin));
+
+        let mut gpu_kin = match GpuSimWorld::new_headless(kin_spec.clone(), 2026) {
+            Ok(w) => w,
+            Err(GpuSimError::NoAdapter) => return,
+            Err(err) => panic!("unexpected GPU init error: {err}"),
+        };
+        assert!(gpu_kin.is_physical_clock_train());
+
+        let mut cpu_kin = SimWorld::new(kin_spec.clone(), 2026).unwrap();
+        cpu_kin.set_trace_recording(0, 1);
+        let kin_steps = (kin_spec.clock.period_reduced / kin_spec.dt_reduced).round() as u32;
+
+        // Mid-push snapshot (`u = 0.12`): phase 0 Push cam is actively loaded against its follower
+        // (outside the backlash deadband), so GPU and CPU bar coordinates must match tightly!
+        let mid_steps = (kin_steps as f64 * 0.12).round() as u32;
+        cpu_kin.step_n(u64::from(mid_steps));
+        gpu_kin.step_n(mid_steps);
+        let mid_cpu_bars = cpu_kin.clock_bar_displacements().unwrap();
+        let mid_gpu_bars = gpu_kin
+            .readback_world_state()
+            .unwrap()
+            .phase_bar_displacements();
+        for p in 0..4 {
+            assert!(
+                (f64::from(mid_gpu_bars[p]) - f64::from(mid_cpu_bars[p])).abs() < 5.0e-3,
+                "M2 active-push phase {p} bar mismatch: gpu={} cpu={}",
+                mid_gpu_bars[p],
+                mid_cpu_bars[p]
+            );
+        }
+
+        // Complete the full cycle (`u = 1.0`, 50,000 steps).
+        let rem_steps = kin_steps - mid_steps;
+        cpu_kin.step_n(u64::from(rem_steps));
+        gpu_kin.step_n(rem_steps);
+
+        let gpu_qv = gpu_kin.readback_segment_qv().unwrap();
+        let cpu_q = cpu_kin.segment_displacements();
+        let mut max_dq = 0.0_f64;
+        for (i, &(gq, _)) in gpu_qv.iter().enumerate() {
+            assert_eq!(
+                f64::from(gq) > 0.5,
+                cpu_q[i] > 0.5,
+                "M2 kinematic PhysicalCam logic mismatch at seg {i}: gpu={gq} cpu={}",
+                cpu_q[i]
+            );
+            max_dq = max_dq.max((f64::from(gq) - cpu_q[i]).abs());
+        }
+        assert!(
+            max_dq < 5.0e-3,
+            "M2 kinematic PhysicalCam GPU vs CPU max_dq={max_dq:.4e} >= 5e-3"
+        );
+        let gpu_ws = gpu_kin.readback_world_state().unwrap();
+        let gpu_e = gpu_ws.to_energy_telemetry();
+        let cpu_e = cpu_kin.energy();
+        let gpu_diag = gpu_ws.to_clock_train_diagnostics(true);
+        let cpu_diag = cpu_kin.clock_train_diagnostics();
+        let cam_diss_rel = (gpu_e.clock_train_dissipation - cpu_e.clock_train_dissipation).abs()
+            / cpu_e.clock_train_dissipation.abs().max(1.0e-3);
+        assert!(
+            cam_diss_rel < 5.0e-2,
+            "M2 kinematic cam_train_dissipation mismatch: gpu={:.5} cpu={:.5} (rel={cam_diss_rel:.3e})",
+            gpu_e.clock_train_dissipation,
+            cpu_e.clock_train_dissipation
+        );
+        assert_eq!(gpu_diag.wedge_steps, 0);
+        assert!(
+            (gpu_diag.peak_skew_strokes - cpu_diag.peak_skew_strokes).abs() < 1.0e-2,
+            "M2 peak skew mismatch: gpu={:.4} cpu={:.4}",
+            gpu_diag.peak_skew_strokes,
+            cpu_diag.peak_skew_strokes
+        );
+        // At `u = 1.0`, idle bars coast freely inside the `[-half_gap, +half_gap]` backlash deadband,
+        // so both CPU and GPU bars remain bounded within the deadband width (`backlash_strokes`).
+        let cpu_bars = cpu_kin.clock_bar_displacements().unwrap();
+        let gpu_bars = gpu_ws.phase_bar_displacements();
+        for p in 0..4 {
+            assert!(
+                (f64::from(gpu_bars[p]) - f64::from(cpu_bars[p])).abs()
+                    <= cam_kin.backlash_strokes + 1.0e-3,
+                "M2 end-of-cycle phase {p} bar outside deadband tolerance: gpu={} cpu={}",
+                gpu_bars[p],
+                cpu_bars[p]
+            );
+        }
+        eprintln!(
+            "M2 GPU PhysicalCam (kinematic): {kin_steps} steps, max_dq={max_dq:.3e}, cam_diss={:.4} (cpu {:.4}), peak_skew={:.4} (cpu {:.4}), residual={:.3e}",
+            gpu_e.clock_train_dissipation,
+            cpu_e.clock_train_dissipation,
+            gpu_diag.peak_skew_strokes,
+            cpu_diag.peak_skew_strokes,
+            gpu_e.first_law_residual()
+        );
+
+        // Case B: Coupled ResonantFlywheel + PhysicalCamLumped on 8-phase ReversiblePipelined ring.
+        let mut fw_spec = build_reversible_pipelined_ring(
+            MaterialPreset::DiamondNm,
+            &[true, false, true, true, false, true],
+            240.0,
+            true,
+        );
+        if let Regime::Nanoscale { temp_k, .. } = &mut fw_spec.regime {
+            *temp_k = 0.0;
+        }
+        let cam_fw = CamFollowerSpec::diamond_default();
+        fw_spec.clock = fw_spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                fw_spec.scale,
+                1.0e6,
+                1.0e6,
+                240.0,
+                200.0,
+            ))
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(cam_fw));
+
+        let mut cpu_fw = SimWorld::new(fw_spec.clone(), 2026).unwrap();
+        cpu_fw.set_trace_recording(0, 1);
+        let mut gpu_fw = GpuSimWorld::new_headless(fw_spec.clone(), 2026).unwrap();
+        let fw_steps = (fw_spec.clock.period_reduced / fw_spec.dt_reduced).round() as u32;
+        cpu_fw.step_n(u64::from(fw_steps));
+        gpu_fw.step_n(fw_steps);
+
+        let gpu_fw_ws = gpu_fw.readback_world_state().unwrap();
+        let gpu_fw_e = gpu_fw_ws.to_energy_telemetry();
+        let cpu_fw_e = cpu_fw.energy();
+        let (_, cpu_omega) = cpu_fw.flywheel_state().unwrap();
+        let (_, gpu_omega, _, _) = gpu_fw_ws.flywheel_tuple();
+        let rel_omega = (gpu_omega - cpu_omega).abs() / cpu_omega.abs().max(1e-9);
+        assert!(
+            rel_omega < 1.0e-3,
+            "M2 coupled flywheel + PhysicalCam omega mismatch: gpu={gpu_omega:.6} cpu={cpu_omega:.6} (rel={rel_omega:.3e})"
+        );
+        let fw_cam_rel = (gpu_fw_e.clock_train_dissipation - cpu_fw_e.clock_train_dissipation)
+            .abs()
+            / cpu_fw_e.clock_train_dissipation.abs().max(1.0e-2);
+        assert!(
+            fw_cam_rel < 5.0e-2,
+            "M2 coupled flywheel cam_train_dissipation mismatch: gpu={:.5} cpu={:.5} (rel={fw_cam_rel:.3e})",
+            gpu_fw_e.clock_train_dissipation,
+            cpu_fw_e.clock_train_dissipation
+        );
+        eprintln!(
+            "M2 GPU PhysicalCam (coupled flywheel): {fw_steps} steps, rel_domega={rel_omega:.3e}, cam_diss={:.4} (cpu {:.4}), recycled={:.2}%, residual={:.3e}",
+            gpu_fw_e.clock_train_dissipation,
+            cpu_fw_e.clock_train_dissipation,
+            gpu_fw_e.net_energy_recycled_fraction() * 100.0,
+            gpu_fw_e.first_law_residual()
+        );
+
+        // Case C: Steep low-R0 Polymer cam self-locks & flags wedging on GPU while R0=2.50 runs cleanly.
+        let mut wedge_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::PolymerMm);
+        let mut steep_cam = CamFollowerSpec::polymer_pla_default();
+        steep_cam.base_radius_strokes = 0.22;
+        wedge_spec.clock = wedge_spec
+            .clock
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(steep_cam));
+        let mut gpu_wedge = GpuSimWorld::new_headless(wedge_spec.clone(), 2026).unwrap();
+        let w_steps = (wedge_spec.clock.period_reduced / wedge_spec.dt_reduced).round() as u32;
+        gpu_wedge.step_n(w_steps);
+        let w_diag = gpu_wedge
+            .readback_world_state()
+            .unwrap()
+            .to_clock_train_diagnostics(true);
+        assert!(
+            w_diag.wedge_steps > 0 && w_diag.worst_wedge.is_some() && w_diag.wedged_phase_mask != 0,
+            "expected steep R0=0.22 Polymer cam to wedge on GPU, got {w_diag:?}"
+        );
+
+        // Case D: Live zero-rebuild `set_clock_train_mode` upgrade from IdealSpring -> safe PhysicalCam -> IdealSpring.
+        let mut safe_cam = CamFollowerSpec::polymer_pla_default();
+        safe_cam.base_radius_strokes = 2.50;
+        assert!(gpu_wedge.set_clock_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(safe_cam)));
+        gpu_wedge.step_n(w_steps / 2);
+        let safe_diag = gpu_wedge
+            .readback_world_state()
+            .unwrap()
+            .to_clock_train_diagnostics(true);
+        assert_eq!(
+            safe_diag.wedge_steps, 0,
+            "expected live R0=2.50 cam update to clear wedging, got {safe_diag:?}"
+        );
+        assert!(gpu_wedge.set_clock_train_mode(ClockTrainPhysicsMode::IdealSpring));
+        assert!(!gpu_wedge.is_physical_clock_train());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn m2_gate_100k_rod_physical_cam_gpu_fabric_throughput_and_stability() {
+        // 6,400 parallel 8-stage dual-rail reversible lanes = 102,400 rods, 102,400 interlocks,
+        // driven by coupled Q = 1e6 ResonantFlywheel + Level-2 PhysicalCamLumped on GPU!
+        let lanes: Vec<bool> = (0..6_400).map(|i| (i % 3) != 0).collect();
+        let mut spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &lanes, 48.0, true);
+        spec.dt_reduced = 0.004;
+        spec.clock = spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                spec.scale, 1.0e9, 1.0e6, 48.0, 2.0e5,
+            ))
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(
+                CamFollowerSpec::diamond_default(),
+            ));
+        assert_eq!(spec.rods.len(), 102_400);
+
+        let mut gpu = match GpuSimWorld::new_headless(spec, 2026) {
+            Ok(w) => w,
+            Err(GpuSimError::NoAdapter) => return,
+            Err(err) => panic!("unexpected GPU init error: {err}"),
+        };
+        assert!(gpu.is_resonant_flywheel());
+        assert!(gpu.is_physical_clock_train());
+
+        // 500 steps at dt=0.004, period=48 -> u = 0.0417 (well past backlash deadband and squarely
+        // into active φ0 steric interlock contact across all 6,400 dual-rail lanes).
+        let t0 = std::time::Instant::now();
+        gpu.step_n(500);
+        let ws = gpu.readback_world_state().unwrap();
+        let elapsed = t0.elapsed();
+        let states = gpu.readback_rod_states().unwrap();
+        assert_eq!(states.len(), 102_400);
+
+        for (i, st) in states.iter().enumerate() {
+            assert!(
+                st.q.is_finite() && st.q > -0.35 && st.q < 1.35,
+                "100k PhysicalCam GPU rod {i} out of bounds: q={}",
+                st.q
+            );
+        }
+        let diag = ws.to_clock_train_diagnostics(true);
+        assert!(ws.fw_omega.is_finite() && ws.fw_omega > 0.0);
+        assert!(
+            ws.active_contacts > 1_000,
+            "contacts={}",
+            ws.active_contacts
+        );
+        assert!(
+            ws.clock_train_dissipation > 0.0 && ws.clock_train_dissipation.is_finite(),
+            "expected positive cam-train friction on 100k fabric, got {}",
+            ws.clock_train_dissipation
+        );
+        assert_eq!(diag.wedge_steps, 0);
+        assert!(
+            diag.peak_skew_strokes.is_finite() && diag.peak_skew_strokes < 0.25,
+            "unexpectedly high clock bar skew on 100k fabric: {}",
+            diag.peak_skew_strokes
+        );
+        eprintln!(
+            "M2 102,400-rod PhysicalCam + Flywheel GPU compute: 500 steps in {:.3}s ({:.1} M rod-steps/s), contacts={}, peak_skew={:.4}, cam_diss={:.3e}, omega={:.5}",
+            elapsed.as_secs_f64(),
+            (102_400.0 * 500.0) / elapsed.as_secs_f64() / 1.0e6,
+            ws.active_contacts,
+            diag.peak_skew_strokes,
+            ws.clock_train_dissipation,
+            ws.fw_omega
         );
     }
 }

@@ -99,6 +99,25 @@ impl CamFollowerSpec {
         }
     }
 
+    /// Maximum active `(phase, channel)` clock bars supported on the GPU compute path (`physics.wgsl`).
+    pub const MAX_GPU_CLOCK_BARS: usize = 16;
+
+    /// Reference total comb drive stiffness per phase bar above which bar mass and cam contact
+    /// stiffness scale proportionally to the number of driven rods, keeping bar eigenfrequency
+    /// and elastic compliance invariant from 4-rod gates to 1M-rod wafer fabrics.
+    pub const REF_BAR_LOAD_STIFFNESS: f64 = 120.0;
+
+    /// Returns `(effective_bar_mass, effective_k_cam)` for a clock bar driving rods whose total
+    /// reduced drive stiffness sums to `sum_drive_stiffness`.
+    #[must_use]
+    pub fn effective_bar_mass_and_stiffness(self, sum_drive_stiffness: f64) -> (f64, f64) {
+        let scale = (sum_drive_stiffness / Self::REF_BAR_LOAD_STIFFNESS).max(1.0);
+        (
+            self.bar_mass_rods.max(0.25) * scale,
+            self.contact_stiffness_k0.max(0.1) * scale,
+        )
+    }
+
     /// Evaluates the peak geometric cam pressure angle `alpha_max` (in radians) across one full
     /// revolution of `clock`.
     #[must_use]
