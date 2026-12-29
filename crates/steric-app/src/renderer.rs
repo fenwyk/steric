@@ -5212,6 +5212,59 @@ fn compute_flywheel_kinematics(world: &SimWorld, scrub_frame: Option<&TraceFrame
     (safe_theta, safe_dev)
 }
 
+/// Audits flywheel/camshaft clearance, Scotch-yoke tangency, non-overlapping twin-wrist-pin
+/// connecting links, and bounded overview transmission box count for any circuit spec.
+#[cfg(test)]
+pub(crate) fn audit_clock_transmission_for_spec(label: &str, spec: &CircuitSpec) {
+    let (bmin, bmax) = circuit_bounds(spec);
+    assert!(
+        bmin.is_finite() && bmax.is_finite(),
+        "{label}: non-finite circuit bounds"
+    );
+    let fw = build_flywheel_camshaft_assembly(spec, bmin, bmax);
+    assert!(
+        fw.shaft_center.is_finite() && fw.cam_radius > 0.0 && fw.cam_ecc > 0.0,
+        "{label}: invalid flywheel/camshaft parameters"
+    );
+    let tx = build_clock_transmission_assembly(spec, bmin, bmax, &fw);
+    assert!(
+        tx.box_instances.len() <= 600,
+        "{label}: overview clock transmission must stay compact (<= 600 boxes), got {}",
+        tx.box_instances.len()
+    );
+    for inst in tx
+        .box_instances
+        .iter()
+        .chain(tx.cyl_instances.iter())
+        .chain(tx.tine_instances.iter())
+    {
+        assert!(
+            inst.base_center.iter().all(|v| v.is_finite())
+                && inst.size.iter().all(|v| v.is_finite() && *v > 0.0),
+            "{label}: non-finite or zero-sized clock transmission instance"
+        );
+    }
+    for pin in &tx.cyl_instances {
+        let cp = (pin.meta >> CLOCK_PART_SHIFT) & 7;
+        assert!(
+            cp == 1 || cp == 2,
+            "{label}: wrist pin must move with yoke (1) or bus rail (2), got clock_part={cp}"
+        );
+    }
+    for link in tx
+        .box_instances
+        .iter()
+        .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 7) == 4)
+    {
+        assert!(
+            link.size[0] >= fw.cam_ecc + 0.50,
+            "{label}: connecting link rest span ({:.3}) too short for cam_ecc={:.3}",
+            link.size[0],
+            fw.cam_ecc
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

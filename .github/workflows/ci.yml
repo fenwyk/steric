@@ -36,16 +36,36 @@ jobs:
             libayatana-appindicator3-dev
       - name: Check formatting
         run: cargo fmt --all -- --check
-      - name: Run clippy (strict)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run clippy (strict, workspace + GPU compute)
+        run: cargo clippy --workspace --all-targets --features steric-sim/gpu -- -D warnings
       - name: Check WebGPU wasm32 build (zero warnings)
         env:
           RUSTFLAGS: -D warnings
         run: cargo check --target wasm32-unknown-unknown --workspace
-      - name: Run physics, calibration & EDA tests (release)
-        run: cargo test --release --workspace
+      - name: Run workspace, WGSL naga, copy-hygiene, headless & TestHarness E2E tests (release)
+        run: cargo test --release --workspace --features steric-app/headless
+      - name: Verify steric-sim feature matrix (--no-default-features & parallel)
+        run: |
+          cargo test --release -p steric-sim --no-default-features
+          cargo test --release -p steric-sim --features parallel
+      - name: Audit all built-in presets (DRC, JSON round-trip & First-Law)
+        run: cargo run --release -p steric-eda --bin steric-eda -- --audit-presets
       - name: Run headless benchmarks
         run: cargo run --release -p steric-sim --bin steric-bench
+
+  macos-gpu-parity:
+    name: Apple Metal WGSL Compute Parity (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Verify WGSL GPU compute (kinematic, coupled flywheel & anharmonic wall) vs. f64 CPU oracle
+        run: |
+          cargo test --release -p steric-sim --features gpu gpu_compute_matches_cpu_f64_oracle_for_kinematic_and_coupled_flywheel -- --nocapture
+          cargo test --release -p steric-sim --features gpu p4a_gate_anharmonic_cubic_wall_gpu_matches_cpu_f64_oracle -- --nocapture
 
   license-and-advisories:
     name: License & Security Audit (cargo-deny)

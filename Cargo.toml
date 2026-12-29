@@ -35,6 +35,15 @@ toml = "0.9"
 web-time = "1.1"
 wgpu = "31.0.1"
 
+[profile.dev.package.steric-sim]
+opt-level = 3
+
+[profile.dev.package.steric-eda]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+
 [profile.wasm-release]
 inherits = "release"
 opt-level = "z"

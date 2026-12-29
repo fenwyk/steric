@@ -7,8 +7,8 @@ use lumina::{AlignItems, Radius, Space, View};
 use lumina_ui::layout::{divider, hstack, label, spacer, vstack};
 use lumina_ui::theme::{ThemeContext, tinted_surface};
 use lumina_ui::widgets::{
-    BadgeVariant, ButtonVariant, ControlSize, ScrollController, badge, button, interactive_surface,
-    scroll_view, with_control_size,
+    BadgeVariant, ButtonVariant, ControlSize, ScrollController, badge, button, icon,
+    interactive_surface, scroll_view, with_control_size,
 };
 use steric_eda::PendulumState;
 use steric_sim::format_force_si;
@@ -273,13 +273,17 @@ pub fn build_time_travel_debugger_panel(
         } else {
             tc.background
         };
-        let row_content = hstack([
-            label(if is_active { "▶" } else { " " })
-                .caption()
-                .monospace()
+        let pc_marker = if is_active {
+            icon(icons::PLAY)
+                .size(10.0)
                 .color(tc.primary)
                 .build()
-                .with_style(|s| s.width(12.0)),
+                .with_style(|s| s.width(12.0))
+        } else {
+            View::new().with_style(|s| s.width(12.0).height(10.0))
+        };
+        let row_content = hstack([
+            pc_marker,
             label(format!("{pc:02}"))
                 .caption()
                 .monospace()

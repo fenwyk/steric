@@ -29,6 +29,8 @@ mod theme;
 mod verilog_ui;
 mod viewport_hud;
 mod worker;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod workflow_e2e;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
