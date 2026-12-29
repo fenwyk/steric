@@ -10,9 +10,9 @@ use std::sync::Arc;
 use bytemuck::{Pod, Zeroable};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use steric_sim::{
-    Axis, CircuitSpec, ClockDriveMode, GpuRodRenderState, GpuSimWorld, GpuWorldState,
-    HexapodSnapshot, MechanismSnapshot, MotionKind, RodRole, SimWorld, TraceFrame, VisualShape,
-    rod_actuator_lug_base,
+    Axis, CircuitSpec, ClockChannel, ClockDriveMode, ClockSchedule, DriveKind, GpuRodRenderState,
+    GpuSimWorld, GpuWorldState, HexapodSnapshot, MechanismSnapshot, MotionKind, RodRole, SimWorld,
+    TraceFrame, VisualShape, rod_actuator_lug_base,
 };
 
 use crate::authoring::AuthorPreview;
@@ -49,6 +49,14 @@ const KIND_HEXAPOD_STYLUS: u32 = 15;
 const FLAG_CUSTOM_RIGID_MAT: u32 = 1 << 18;
 /// Bit flag in `BoxInstance::meta` marking a rod/knob/pin included in active rod-neighborhood isolation.
 const FLAG_ISOLATED: u32 = 1 << 22;
+/// Bit shift in `BoxInstance::meta` for the 2-bit mechanical clock-transmission part tag (`0..=3`).
+const CLOCK_PART_SHIFT: u32 = 23;
+/// `clock_part = 1`: Scotch-yoke cam follower & horizontal transfer pushrod.
+const CLOCK_PART_YOKE: u32 = 1 << CLOCK_PART_SHIFT;
+/// `clock_part = 2`: Under-die phase clock-bus rail & feeder spine.
+const CLOCK_PART_BUS: u32 = 2 << CLOCK_PART_SHIFT;
+/// `clock_part = 3`: Per-rod compliant spring drive tine flexing between `c_p(theta)` and `q`.
+const CLOCK_PART_TINE: u32 = 3 << CLOCK_PART_SHIFT;
 /// Bit shift in `BoxInstance::meta` for the 3-bit vertical explosion layer (`0..=5`).
 const EXPLODE_LAYER_SHIFT: u32 = 19;
 /// Maximum vertical separation per mechanical layer at `explode_factor = 1.0` (in stroke units).
@@ -167,6 +175,9 @@ struct Uniforms {
     flywheel_dyn: [f32; 4],
     isolation: [f32; 4],
     selection_accent: [f32; 4],
+    phase_disp_lo: [f32; 4],
+    phase_disp_hi: [f32; 4],
+    clock_kin: [f32; 4],
 }
 
 #[repr(C)]
@@ -296,7 +307,15 @@ pub struct StericRenderer {
     flywheel_rim_instances: wgpu::Buffer,
     flywheel_rim_count: u32,
     flywheel_shaft_center: Vec3,
+    flywheel_cam_ecc: f32,
     flywheel_is_resonant: bool,
+    transmission_box_instances: wgpu::Buffer,
+    transmission_box_count: u32,
+    transmission_cyl_instances: wgpu::Buffer,
+    transmission_cyl_count: u32,
+    clock_tine_instances: wgpu::Buffer,
+    clock_tine_count: u32,
+    clock_tine_instances_cpu: Vec<BoxInstance>,
     plate_box_instances: wgpu::Buffer,
     plate_box_count: u32,
     plate_cyl_instances: wgpu::Buffer,
@@ -717,6 +736,24 @@ impl StericRenderer {
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let dummy_tx_box = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_tx_box"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_tx_cyl = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_tx_cyl"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let dummy_tines = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("steric_dummy_tines"),
+            size: std::mem::size_of::<BoxInstance>() as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let dummy_plate_box = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("steric_dummy_plate_box"),
             size: std::mem::size_of::<BoxInstance>() as u64,
@@ -830,7 +867,15 @@ impl StericRenderer {
             flywheel_rim_instances: dummy_fw_rim,
             flywheel_rim_count: 0,
             flywheel_shaft_center: Vec3::ZERO,
+            flywheel_cam_ecc: 0.0,
             flywheel_is_resonant: false,
+            transmission_box_instances: dummy_tx_box,
+            transmission_box_count: 0,
+            transmission_cyl_instances: dummy_tx_cyl,
+            transmission_cyl_count: 0,
+            clock_tine_instances: dummy_tines,
+            clock_tine_count: 0,
+            clock_tine_instances_cpu: Vec::new(),
             plate_box_instances: dummy_plate_box,
             plate_box_count: 0,
             plate_cyl_instances: dummy_plate_cyl,
@@ -1338,6 +1383,7 @@ impl StericRenderer {
 
         let fw_asm = build_flywheel_camshaft_assembly(spec, bmin, bmax);
         self.flywheel_shaft_center = fw_asm.shaft_center;
+        self.flywheel_cam_ecc = fw_asm.cam_ecc;
         self.flywheel_is_resonant = fw_asm.is_resonant;
         self.flywheel_box_count = fw_asm.box_instances.len() as u32;
         self.flywheel_box_instances = upload_instances(
@@ -1360,6 +1406,30 @@ impl StericRenderer {
             "steric_flywheel_rims",
             &fw_asm.rim_instances,
         );
+
+        let tx_asm = build_clock_transmission_assembly(spec, bmin, bmax, &fw_asm);
+        self.transmission_box_count = tx_asm.box_instances.len() as u32;
+        self.transmission_box_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_clock_tx_boxes",
+            &tx_asm.box_instances,
+        );
+        self.transmission_cyl_count = tx_asm.cyl_instances.len() as u32;
+        self.transmission_cyl_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_clock_tx_cyls",
+            &tx_asm.cyl_instances,
+        );
+        self.clock_tine_count = tx_asm.tine_instances.len() as u32;
+        self.clock_tine_instances = upload_instances(
+            &self.device,
+            &self.queue,
+            "steric_clock_tines",
+            &tx_asm.tine_instances,
+        );
+        self.clock_tine_instances_cpu = tx_asm.tine_instances;
 
         let plate_asm = build_plate_preview_assembly(spec);
         self.plate_bounds_min = plate_asm.bounds_min;
@@ -1414,6 +1484,7 @@ impl StericRenderer {
         update_vec(&mut self.opaque_instances_cpu);
         update_vec(&mut self.knob_instances_cpu);
         update_vec(&mut self.pin_instances_cpu);
+        update_vec(&mut self.clock_tine_instances_cpu);
         if !self.opaque_instances_cpu.is_empty() {
             self.queue.write_buffer(
                 &self.opaque_instances,
@@ -1433,6 +1504,13 @@ impl StericRenderer {
                 &self.pin_instances,
                 0,
                 bytemuck::cast_slice(&self.pin_instances_cpu),
+            );
+        }
+        if !self.clock_tine_instances_cpu.is_empty() {
+            self.queue.write_buffer(
+                &self.clock_tine_instances,
+                0,
+                bytemuck::cast_slice(&self.clock_tine_instances_cpu),
             );
         }
     }
@@ -1604,6 +1682,43 @@ impl StericRenderer {
                     pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
                     pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
+                }
+                if settings.show_flywheel && self.transmission_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.transmission_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.box_mesh.index_count,
+                        0,
+                        0..self.transmission_box_count,
+                    );
+                }
+                if settings.show_flywheel && self.transmission_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.transmission_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.cyl_mesh.index_count,
+                        0,
+                        0..self.transmission_cyl_count,
+                    );
+                }
+                if settings.show_flywheel
+                    && self.clock_tine_count > 0
+                    && (self.clock_tine_count <= 2_000 || self.camera.distance <= 140.0)
+                {
+                    let mesh = if self.clock_tine_count > 8_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.clock_tine_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.clock_tine_count);
                 }
                 if settings.guide_alpha > 0.01 && self.guide_count > 0 {
                     pass.set_pipeline(&self.guide_pipeline);
@@ -2851,6 +2966,7 @@ impl StericRenderer {
         // Update animated 3D flywheel & camshaft rotation angle and normalized speed deviation
         // directly in uniforms (zero per-frame instance buffer reallocations).
         let (fw_theta, fw_omega_dev) = compute_flywheel_kinematics(world, scrub_frame);
+        let (phase_disp_lo, phase_disp_hi) = compute_phase_displacements(&world.clock(), fw_theta);
 
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
@@ -2899,6 +3015,14 @@ impl StericRenderer {
                 settings.selection_accent[1],
                 settings.selection_accent[2],
                 1.0,
+            ],
+            phase_disp_lo,
+            phase_disp_hi,
+            clock_kin: [
+                self.flywheel_cam_ecc,
+                self.flywheel_shaft_center.x,
+                self.flywheel_shaft_center.z,
+                0.0,
             ],
         };
         self.queue
@@ -2933,6 +3057,7 @@ impl StericRenderer {
         let vp = self.camera.view_proj(aspect);
         let eye = self.camera.eye();
         let (clip_min, clip_max) = compute_clip_bounds(self.bounds_min, self.bounds_max, settings);
+        let (phase_disp_lo, phase_disp_hi) = compute_phase_displacements(&world.clock(), fw_theta);
         let uniforms = Uniforms {
             view_proj: vp.to_cols_array_2d(),
             camera_pos: [eye.x, eye.y, eye.z, 1.0],
@@ -2980,6 +3105,14 @@ impl StericRenderer {
                 settings.selection_accent[1],
                 settings.selection_accent[2],
                 1.0,
+            ],
+            phase_disp_lo,
+            phase_disp_hi,
+            clock_kin: [
+                self.flywheel_cam_ecc,
+                self.flywheel_shaft_center.x,
+                self.flywheel_shaft_center.z,
+                0.0,
             ],
         };
         self.queue
@@ -3159,6 +3292,46 @@ impl StericRenderer {
                     pass.set_vertex_buffer(1, self.flywheel_box_instances.slice(..));
                     pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
                     pass.draw_indexed(0..self.box_mesh.index_count, 0, 0..self.flywheel_box_count);
+                }
+
+                if settings.show_flywheel && self.transmission_box_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.box_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.transmission_box_instances.slice(..));
+                    pass.set_index_buffer(self.box_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.box_mesh.index_count,
+                        0,
+                        0..self.transmission_box_count,
+                    );
+                }
+
+                if settings.show_flywheel && self.transmission_cyl_count > 0 {
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, self.cyl_mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.transmission_cyl_instances.slice(..));
+                    pass.set_index_buffer(self.cyl_mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(
+                        0..self.cyl_mesh.index_count,
+                        0,
+                        0..self.transmission_cyl_count,
+                    );
+                }
+
+                if settings.show_flywheel
+                    && self.clock_tine_count > 0
+                    && (self.clock_tine_count <= 2_000 || self.camera.distance <= 140.0)
+                {
+                    let mesh = if self.clock_tine_count > 8_000 {
+                        &self.simple_box_mesh
+                    } else {
+                        &self.box_mesh
+                    };
+                    pass.set_pipeline(&self.cad_pipeline);
+                    pass.set_vertex_buffer(0, mesh.vb.slice(..));
+                    pass.set_vertex_buffer(1, self.clock_tine_instances.slice(..));
+                    pass.set_index_buffer(mesh.ib.slice(..), wgpu::IndexFormat::Uint16);
+                    pass.draw_indexed(0..mesh.index_count, 0, 0..self.clock_tine_count);
                 }
 
                 if self.hexapod_box_count > 0 {
@@ -4210,6 +4383,14 @@ struct FlywheelCamshaftAssembly {
     shaft_center: Vec3,
     /// Whether the heavy resonant flywheel rotor is present (`ClockDriveMode::ResonantFlywheel`).
     is_resonant: bool,
+    /// Eccentric cam lobe cylinder radius in stroke units.
+    cam_radius: f32,
+    /// Eccentric cam throw (offset from shaft centerline) in stroke units.
+    cam_ecc: f32,
+    /// Axial cam lobe width along Y in stroke units.
+    cam_width: f32,
+    /// World Y coordinate of each phase cam lobe `0..lobe_count`.
+    lobe_y: Vec<f32>,
 }
 
 /// Builds static 3D CAD instances for the power-clock flywheel rotor and phase-offset eccentric
@@ -4310,6 +4491,7 @@ fn build_flywheel_camshaft_assembly(
     });
 
     // Phase-offset eccentric cam lobes distributed evenly along the camshaft.
+    let mut lobe_y = Vec::with_capacity(lobe_count);
     for p in 0..lobe_count {
         let phase_angle = (p as f32) * std::f32::consts::TAU / (lobe_count as f32);
         let y_p = if lobe_count == 1 {
@@ -4317,6 +4499,7 @@ fn build_flywheel_camshaft_assembly(
         } else {
             y_mid - 0.5 * cam_span_y + cam_span_y * (p as f32) / ((lobe_count - 1) as f32)
         };
+        lobe_y.push(y_p);
         let phase_bits = (p as u32) & 15;
         cyl_instances.push(BoxInstance {
             base_center: [shaft_x + cam_ecc, y_p, shaft_z],
@@ -4408,7 +4591,530 @@ fn build_flywheel_camshaft_assembly(
         rim_instances,
         shaft_center: Vec3::new(shaft_x, y_mid, shaft_z),
         is_resonant,
+        cam_radius,
+        cam_ecc,
+        cam_width,
+        lobe_y,
     }
+}
+
+/// Static instanced geometry for the Level-1 mechanical clock transmission connecting the
+/// eccentric camshaft lobes to every clocked logic rod:
+/// - Scotch-yoke cam followers straddling each active lobe (`clock_part = 1`),
+/// - Die-edge drop legs, guide bushings, and bellcrank manifold pins,
+/// - Under-die phase clock-bus rails & collector spines (`clock_part = 2`), and
+/// - Per-rod compliant spring drive tines (`clock_part = 3`) flexing between `c_p(theta)` and `q`.
+#[derive(Debug, Clone, Default)]
+struct ClockTransmissionAssembly {
+    box_instances: Vec<BoxInstance>,
+    cyl_instances: Vec<BoxInstance>,
+    tine_instances: Vec<BoxInstance>,
+}
+
+/// Builds the 3D mechanical clock transmission linking `fw_asm`'s eccentric camshaft lobes
+/// physically to the clocked rods in `spec`.
+#[must_use]
+fn build_clock_transmission_assembly(
+    spec: &CircuitSpec,
+    bounds_min: Vec3,
+    _bounds_max: Vec3,
+    fw_asm: &FlywheelCamshaftAssembly,
+) -> ClockTransmissionAssembly {
+    let lobe_count = fw_asm.lobe_y.len().clamp(1, 8);
+    if spec.rods.is_empty() || spec.drives.is_empty() {
+        return ClockTransmissionAssembly::default();
+    }
+
+    // Discover the primary clock phase for each rod driven by a non-constant power-clock spring.
+    let mut driven_phase: Vec<Option<usize>> = vec![None; spec.rods.len()];
+    let mut phase_active = vec![false; lobe_count];
+    for drive in &spec.drives {
+        if drive.kind == DriveKind::ConstantTarget || drive.rod >= spec.rods.len() {
+            continue;
+        }
+        let p = drive.phase % lobe_count;
+        phase_active[p] = true;
+        if driven_phase[drive.rod].is_none() {
+            driven_phase[drive.rod] = Some(p);
+        }
+    }
+
+    if !phase_active.iter().any(|&a| a) {
+        return ClockTransmissionAssembly::default();
+    }
+
+    #[derive(Clone, Copy)]
+    struct ClockedRodAnchor {
+        rod_idx: usize,
+        mid_x: f32,
+        mid_y: f32,
+        bot_z: f32,
+        explode_layer: u32,
+    }
+
+    let mut phase_x_rods: Vec<Vec<ClockedRodAnchor>> = vec![Vec::new(); lobe_count];
+    let mut phase_y_rods: Vec<Vec<ClockedRodAnchor>> = vec![Vec::new(); lobe_count];
+
+    for (rod_idx, rod) in spec.rods.iter().enumerate() {
+        let Some(p) = driven_phase[rod_idx] else {
+            continue;
+        };
+        if !matches!(rod.motion, MotionKind::Linear(_)) {
+            continue;
+        }
+        let explode_layer = rod_explode_layer(rod);
+        let bot_z = rod.origin[2] - 0.5 * rod.cross_section[1];
+        match rod.axis {
+            Axis::X => phase_x_rods[p].push(ClockedRodAnchor {
+                rod_idx,
+                mid_x: rod.origin[0] + 0.5 * rod.length,
+                mid_y: rod.origin[1],
+                bot_z,
+                explode_layer,
+            }),
+            Axis::Y => phase_y_rods[p].push(ClockedRodAnchor {
+                rod_idx,
+                mid_x: rod.origin[0],
+                mid_y: rod.origin[1] + 0.5 * rod.length,
+                bot_z,
+                explode_layer,
+            }),
+            Axis::Z => {}
+        }
+    }
+
+    let any_dual_axis =
+        (0..lobe_count).any(|p| !phase_x_rods[p].is_empty() && !phase_y_rods[p].is_empty());
+    let active_count = phase_active.iter().filter(|&&a| a).count();
+
+    let rail_h = 0.14_f32;
+    let rail_w = 0.18_f32;
+    let z_sub_offset = 0.16_f32;
+    let z_step = if any_dual_axis {
+        0.38_f32
+    } else if active_count > 4 {
+        0.24_f32
+    } else {
+        0.30_f32
+    };
+    let z_base = bounds_min.z - 0.62;
+
+    let shaft_x = fw_asm.shaft_center.x;
+    let shaft_z = fw_asm.shaft_center.z;
+    let cam_r = fw_asm.cam_radius;
+    let cam_ecc = fw_asm.cam_ecc;
+    let cam_w = fw_asm.cam_width;
+
+    let cheek_t = (cam_r * 0.26).clamp(0.10, 0.42);
+    let bridge_h = cheek_t;
+    let yoke_y = (cam_w * 0.92).clamp(0.16, 1.15);
+    let slot_half_z = cam_r + cam_ecc + 0.04 * cam_r;
+    let cheek_h = 2.0 * (slot_half_z + bridge_h);
+    let rod_thick = (cheek_t * 0.85).clamp(0.12, 0.34);
+
+    let x_yoke_right = shaft_x + cam_r + cheek_t;
+    let x_manifold = (bounds_min.x - 0.42).max(x_yoke_right + cam_ecc + 0.20);
+
+    let total_tines: usize = (0..lobe_count)
+        .map(|p| phase_x_rods[p].len() + phase_y_rods[p].len())
+        .sum();
+    let mut box_instances = Vec::with_capacity(active_count * 24);
+    let mut cyl_instances = Vec::with_capacity(active_count * 2);
+    let mut tine_instances = Vec::with_capacity(total_tines);
+
+    let mut active_slot = 0usize;
+    for p in 0..lobe_count {
+        if !phase_active[p] {
+            continue;
+        }
+        let y_p = fw_asm.lobe_y[p];
+        let phase_angle = (p as f32) * std::f32::consts::TAU / (lobe_count as f32);
+        let phase_bits = (p as u32) & 15;
+        let rail_z = z_base - (active_slot as f32) * z_step;
+        active_slot += 1;
+
+        let meta_yoke_steel = 3 | (KIND_FLYWHEEL_SPOKE << 4) | (phase_bits << 12) | CLOCK_PART_YOKE;
+        let meta_yoke_accent = 3 | (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_YOKE;
+        let meta_bearing = 3 | (KIND_CAM_BEARING << 4) | (phase_bits << 12);
+
+        // 1. Scotch-yoke follower frame straddling eccentric cam lobe `p` with exact tangent contact.
+        // Left & right vertical cheeks sit at inner faces `shaft_x +/- cam_r`; translating by
+        // `+cam_ecc * cos(theta + phase_angle)` keeps both cheeks tangent to the cam lobe at all angles.
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x - cam_r - 0.5 * cheek_t, y_p, shaft_z],
+            size: [cheek_t, yoke_y, cheek_h],
+            meta: meta_yoke_steel,
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x + cam_r + 0.5 * cheek_t, y_p, shaft_z],
+            size: [cheek_t, yoke_y, cheek_h],
+            meta: meta_yoke_steel,
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+        // Top & bottom phase-coded yoke bridge bars closing the vertical glide slot.
+        let bridge_w = 2.0 * (cam_r + cheek_t);
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x, y_p, shaft_z + slot_half_z + 0.5 * bridge_h],
+            size: [bridge_w, yoke_y, bridge_h],
+            meta: meta_yoke_accent,
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+        box_instances.push(BoxInstance {
+            base_center: [shaft_x, y_p, shaft_z - slot_half_z - 0.5 * bridge_h],
+            size: [bridge_w, yoke_y, bridge_h],
+            meta: meta_yoke_accent,
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+
+        // 2. Horizontal transfer pushrod from right cheek to the die-edge bellcrank manifold.
+        let push_x0 = x_yoke_right - 0.04;
+        let push_x1 = x_manifold + 0.08;
+        if push_x1 > push_x0 + 0.05 {
+            box_instances.push(BoxInstance {
+                base_center: [0.5 * (push_x0 + push_x1), y_p, shaft_z],
+                size: [push_x1 - push_x0, rod_thick, rod_thick],
+                meta: meta_yoke_steel,
+                rod_id: u32::MAX,
+                extra: phase_angle,
+            });
+        }
+
+        // Static chassis guide bushing around the horizontal transfer pushrod (when span permits).
+        let guide_clear_lo = x_yoke_right + cam_ecc + 0.10;
+        let guide_clear_hi = x_manifold - cam_ecc - 0.10;
+        if guide_clear_hi > guide_clear_lo + 0.14 {
+            let gx = 0.5 * (guide_clear_lo + guide_clear_hi);
+            let gw = (guide_clear_hi - guide_clear_lo).clamp(0.14, 0.42);
+            box_instances.push(BoxInstance {
+                base_center: [gx, y_p, shaft_z],
+                size: [gw, rod_thick * 1.65, rod_thick * 1.65],
+                meta: meta_bearing,
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+        }
+
+        // 3. Vertical drop leg descending from the horizontal pushrod to the phase's under-die Z plane.
+        let has_x = !phase_x_rods[p].is_empty();
+        let has_y = !phase_y_rods[p].is_empty();
+        let z_bus_x = rail_z;
+        let z_bus_y = if has_x { rail_z - z_sub_offset } else { rail_z };
+        let z_drop_bot = if has_y { z_bus_y } else { z_bus_x } - 0.5 * rail_h;
+        let z_drop_top = shaft_z + 0.5 * rod_thick;
+        box_instances.push(BoxInstance {
+            base_center: [x_manifold, y_p, 0.5 * (z_drop_top + z_drop_bot)],
+            size: [
+                rod_thick * 1.08,
+                rod_thick * 1.08,
+                (z_drop_top - z_drop_bot).abs().max(0.18),
+            ],
+            meta: meta_yoke_accent,
+            rod_id: u32::MAX,
+            extra: phase_angle,
+        });
+
+        // Stationary vertical manifold pivot collar & bellcrank hub at `(x_manifold, y_p, z_bus)`.
+        let hub_h = if has_x && has_y {
+            z_sub_offset + rail_h * 1.9
+        } else {
+            rail_h * 2.1
+        };
+        let hub_z = if has_x && has_y {
+            0.5 * (z_bus_x + z_bus_y)
+        } else if has_y {
+            z_bus_y
+        } else {
+            z_bus_x
+        };
+        cyl_instances.push(BoxInstance {
+            base_center: [x_manifold, y_p, hub_z],
+            size: [rod_thick * 1.65, rod_thick * 1.65, hub_h],
+            meta: meta_bearing,
+            rod_id: u32::MAX,
+            extra: 0.0,
+        });
+
+        // 4. Under-die phase clock-bus rails & per-rod compliant spring drive tines for X-axis rods.
+        if has_x {
+            let rods_x = &phase_x_rods[p];
+            let meta_bus_x = (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let mut gx_min = f32::INFINITY;
+            let mut gx_max = f32::NEG_INFINITY;
+            let mut gy_min = f32::INFINITY;
+            let mut gy_max = f32::NEG_INFINITY;
+            for r in rods_x {
+                gx_min = gx_min.min(r.mid_x);
+                gx_max = gx_max.max(r.mid_x);
+                gy_min = gy_min.min(r.mid_y);
+                gy_max = gy_max.max(r.mid_y);
+            }
+
+            let x_spine = gx_min.min(bounds_min.x + 0.25);
+            let spine_y0 = gy_min.min(y_p) - 0.12;
+            let spine_y1 = gy_max.max(y_p) + 0.12;
+
+            // Feeder link from manifold hub into the transverse Y collector spine.
+            let feed_x0 = x_manifold - cam_ecc.min(0.45);
+            let feed_x1 = x_spine + 0.12;
+            if feed_x1 > feed_x0 + 0.05 {
+                box_instances.push(BoxInstance {
+                    base_center: [0.5 * (feed_x0 + feed_x1), y_p, z_bus_x],
+                    size: [feed_x1 - feed_x0, rail_w, rail_h],
+                    meta: meta_bus_x,
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+            }
+
+            // Transverse collector spine running along Y, translating along X by `c_p(theta)`.
+            box_instances.push(BoxInstance {
+                base_center: [x_spine, 0.5 * (spine_y0 + spine_y1), z_bus_x],
+                size: [rail_w, (spine_y1 - spine_y0).max(rail_w), rail_h],
+                meta: meta_bus_x,
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+
+            // Longitudinal X bus ribs directly beneath rod tracks (exact per-track for <=24 tracks,
+            // clean architectural 12-rib distribution grid for large CPUs & wafer fabrics).
+            let mut track_spans: std::collections::BTreeMap<i32, (f32, f32)> =
+                std::collections::BTreeMap::new();
+            for r in rods_x {
+                let key = (r.mid_y * 20.0).round() as i32;
+                track_spans
+                    .entry(key)
+                    .and_modify(|e| e.1 = e.1.max(r.mid_x))
+                    .or_insert((r.mid_y, r.mid_x));
+            }
+            if track_spans.len() <= 24 {
+                for &(ty, tx_max) in track_spans.values() {
+                    let rx0 = x_spine - 0.06;
+                    let rx1 = tx_max + 0.18;
+                    if rx1 > rx0 + 0.05 {
+                        box_instances.push(BoxInstance {
+                            base_center: [0.5 * (rx0 + rx1), ty, z_bus_x],
+                            size: [rx1 - rx0, rail_w * 0.82, rail_h * 0.88],
+                            meta: meta_bus_x,
+                            rod_id: u32::MAX,
+                            extra: 0.0,
+                        });
+                    }
+                }
+            } else {
+                const MAX_GRID_RIBS: usize = 12;
+                let rib_x0 = x_spine;
+                let rib_x1 = gx_max + 0.18;
+                let rib_len = (rib_x1 - rib_x0).max(rail_w);
+                for k in 0..MAX_GRID_RIBS {
+                    let t = (k as f32) / ((MAX_GRID_RIBS - 1) as f32);
+                    let ty = gy_min + t * (gy_max - gy_min);
+                    box_instances.push(BoxInstance {
+                        base_center: [0.5 * (rib_x0 + rib_x1), ty, z_bus_x],
+                        size: [rib_len, rail_w * 0.85, rail_h * 0.88],
+                        meta: meta_bus_x,
+                        rod_id: u32::MAX,
+                        extra: 0.0,
+                    });
+                }
+                // Closing far-side collector spine forming a clean rigid H-frame grid.
+                box_instances.push(BoxInstance {
+                    base_center: [rib_x1, 0.5 * (gy_min + gy_max), z_bus_x],
+                    size: [rail_w, (gy_max - gy_min).max(rail_w), rail_h],
+                    meta: meta_bus_x,
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+                // Emit exact per-track sub-rails into the distance-culled close-up buffer so
+                // zoomed-in views on large dies always seat every spring tine onto a moving rail.
+                for &(ty, tx_max) in track_spans.values() {
+                    let rx0 = x_spine - 0.06;
+                    let rx1 = tx_max + 0.18;
+                    if rx1 > rx0 + 0.05 {
+                        tine_instances.push(BoxInstance {
+                            base_center: [0.5 * (rx0 + rx1), ty, z_bus_x],
+                            size: [rx1 - rx0, rail_w * 0.68, rail_h * 0.74],
+                            meta: meta_bus_x,
+                            rod_id: u32::MAX,
+                            extra: 0.0,
+                        });
+                    }
+                }
+            }
+
+            // Per-rod compliant leaf-spring drive tines connecting `z_bus_x` up to each X-rod.
+            for r in rods_x {
+                let z_bot = z_bus_x + 0.5 * rail_h - 0.02;
+                let z_top = r.bot_z + 0.02;
+                let tine_h = (z_top - z_bot).max(0.10);
+                let meta_tine =
+                    (phase_bits << 12) | (r.explode_layer << EXPLODE_LAYER_SHIFT) | CLOCK_PART_TINE;
+                tine_instances.push(BoxInstance {
+                    base_center: [r.mid_x, r.mid_y, 0.5 * (z_bot + z_top)],
+                    size: [0.07, 0.16, tine_h],
+                    meta: meta_tine,
+                    rod_id: r.rod_idx as u32,
+                    extra: 0.0,
+                });
+            }
+        }
+
+        // 5. Under-die phase clock-bus rails & per-rod compliant spring drive tines for Y-axis rods.
+        if has_y {
+            let rods_y = &phase_y_rods[p];
+            let meta_bus_y = 1 | (KIND_CAM_LOBE << 4) | (phase_bits << 12) | CLOCK_PART_BUS;
+            let mut gx_min = f32::INFINITY;
+            let mut gx_max = f32::NEG_INFINITY;
+            let mut gy_min = f32::INFINITY;
+            let mut gy_max = f32::NEG_INFINITY;
+            for r in rods_y {
+                gx_min = gx_min.min(r.mid_x);
+                gx_max = gx_max.max(r.mid_x);
+                gy_min = gy_min.min(r.mid_y);
+                gy_max = gy_max.max(r.mid_y);
+            }
+
+            let y_spine = gy_min;
+            let feed_x0 = x_manifold - cam_ecc.min(0.45);
+            let feed_x1 = gx_min + 0.12;
+            if feed_x1 > feed_x0 + 0.05 {
+                box_instances.push(BoxInstance {
+                    base_center: [0.5 * (feed_x0 + feed_x1), y_p, z_bus_y],
+                    size: [feed_x1 - feed_x0, rail_w, rail_h],
+                    meta: meta_bus_y,
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+            }
+            // Y-link from `y_p` to `y_spine` at `gx_min`.
+            if (y_spine - y_p).abs() > 0.05 {
+                let ly0 = y_spine.min(y_p) - 0.08;
+                let ly1 = y_spine.max(y_p) + 0.08;
+                box_instances.push(BoxInstance {
+                    base_center: [gx_min, 0.5 * (ly0 + ly1), z_bus_y],
+                    size: [rail_w, ly1 - ly0, rail_h],
+                    meta: meta_bus_y,
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+            }
+
+            // Transverse collector spine running along X, translating along Y by `c_p(theta)`.
+            let spine_x0 = gx_min - 0.12;
+            let spine_x1 = gx_max + 0.12;
+            box_instances.push(BoxInstance {
+                base_center: [0.5 * (spine_x0 + spine_x1), y_spine, z_bus_y],
+                size: [(spine_x1 - spine_x0).max(rail_w), rail_w, rail_h],
+                meta: meta_bus_y,
+                rod_id: u32::MAX,
+                extra: 0.0,
+            });
+
+            // Longitudinal Y bus ribs beneath rod tracks.
+            let mut track_spans: std::collections::BTreeMap<i32, (f32, f32)> =
+                std::collections::BTreeMap::new();
+            for r in rods_y {
+                let key = (r.mid_x * 20.0).round() as i32;
+                track_spans
+                    .entry(key)
+                    .and_modify(|e| e.1 = e.1.max(r.mid_y))
+                    .or_insert((r.mid_x, r.mid_y));
+            }
+            if track_spans.len() <= 24 {
+                for &(tx, ty_max) in track_spans.values() {
+                    let ry0 = y_spine - 0.06;
+                    let ry1 = ty_max + 0.18;
+                    if ry1 > ry0 + 0.05 {
+                        box_instances.push(BoxInstance {
+                            base_center: [tx, 0.5 * (ry0 + ry1), z_bus_y],
+                            size: [rail_w * 0.82, ry1 - ry0, rail_h * 0.88],
+                            meta: meta_bus_y,
+                            rod_id: u32::MAX,
+                            extra: 0.0,
+                        });
+                    }
+                }
+            } else {
+                const MAX_GRID_RIBS: usize = 12;
+                let rib_y0 = y_spine;
+                let rib_y1 = gy_max + 0.18;
+                let rib_len = (rib_y1 - rib_y0).max(rail_w);
+                for k in 0..MAX_GRID_RIBS {
+                    let t = (k as f32) / ((MAX_GRID_RIBS - 1) as f32);
+                    let tx = gx_min + t * (gx_max - gx_min);
+                    box_instances.push(BoxInstance {
+                        base_center: [tx, 0.5 * (rib_y0 + rib_y1), z_bus_y],
+                        size: [rail_w * 0.85, rib_len, rail_h * 0.88],
+                        meta: meta_bus_y,
+                        rod_id: u32::MAX,
+                        extra: 0.0,
+                    });
+                }
+                box_instances.push(BoxInstance {
+                    base_center: [0.5 * (gx_min + gx_max), rib_y1, z_bus_y],
+                    size: [(gx_max - gx_min).max(rail_w), rail_w, rail_h],
+                    meta: meta_bus_y,
+                    rod_id: u32::MAX,
+                    extra: 0.0,
+                });
+                for &(tx, ty_max) in track_spans.values() {
+                    let ry0 = y_spine - 0.06;
+                    let ry1 = ty_max + 0.18;
+                    if ry1 > ry0 + 0.05 {
+                        tine_instances.push(BoxInstance {
+                            base_center: [tx, 0.5 * (ry0 + ry1), z_bus_y],
+                            size: [rail_w * 0.68, ry1 - ry0, rail_h * 0.74],
+                            meta: meta_bus_y,
+                            rod_id: u32::MAX,
+                            extra: 0.0,
+                        });
+                    }
+                }
+            }
+
+            // Per-rod compliant leaf-spring drive tines connecting `z_bus_y` up to each Y-rod.
+            for r in rods_y {
+                let z_bot = z_bus_y + 0.5 * rail_h - 0.02;
+                let z_top = r.bot_z + 0.02;
+                let tine_h = (z_top - z_bot).max(0.10);
+                let meta_tine = 1
+                    | (phase_bits << 12)
+                    | (r.explode_layer << EXPLODE_LAYER_SHIFT)
+                    | CLOCK_PART_TINE;
+                tine_instances.push(BoxInstance {
+                    base_center: [r.mid_x, r.mid_y, 0.5 * (z_bot + z_top)],
+                    size: [0.16, 0.07, tine_h],
+                    meta: meta_tine,
+                    rod_id: r.rod_idx as u32,
+                    extra: 0.0,
+                });
+            }
+        }
+    }
+
+    ClockTransmissionAssembly {
+        box_instances,
+        cyl_instances,
+        tine_instances,
+    }
+}
+
+/// Evaluates instantaneous phase clock-bus displacements `c_p(theta)` for phases `0..8`
+/// from the live flywheel/camshaft rotation angle `theta_rad`.
+#[must_use]
+fn compute_phase_displacements(clock: &ClockSchedule, theta_rad: f32) -> ([f32; 4], [f32; 4]) {
+    let u_frac = (f64::from(theta_rad) / std::f64::consts::TAU).rem_euclid(1.0);
+    let n = clock.num_phases().clamp(1, 8);
+    let mut d = [0.0_f32; 8];
+    for (p, slot) in d.iter_mut().enumerate().take(n) {
+        let (val, _) = clock.value_and_deriv_at_cycle_fraction(p, ClockChannel::Main, u_frac);
+        *slot = if val.is_finite() { val as f32 } else { 0.0 };
+    }
+    ([d[0], d[1], d[2], d[3]], [d[4], d[5], d[6], d[7]])
 }
 
 /// Computes `(theta_rad, omega_dev_norm)` driving the 3D flywheel & camshaft uniforms.
@@ -4808,6 +5514,139 @@ mod tests {
                 "build-plate part fell below bed slab: z_bottom={z_bottom:.3}"
             );
         }
+    }
+
+    #[test]
+    fn clock_transmission_links_camshaft_to_clocked_rods_with_exact_yoke_tangency() {
+        let shift_spec =
+            build_preset_circuit(PresetCircuit::ShiftRegister4Bit, MaterialPreset::DiamondNm);
+        let (bmin, bmax) = circuit_bounds(&shift_spec);
+        let fw = build_flywheel_camshaft_assembly(&shift_spec, bmin, bmax);
+        let tx = build_clock_transmission_assembly(&shift_spec, bmin, bmax, &fw);
+
+        let yoke_parts: Vec<&BoxInstance> = tx
+            .box_instances
+            .iter()
+            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 3) == 1)
+            .collect();
+        let bus_parts: Vec<&BoxInstance> = tx
+            .box_instances
+            .iter()
+            .filter(|i| ((i.meta >> CLOCK_PART_SHIFT) & 3) == 2)
+            .collect();
+
+        assert!(
+            !yoke_parts.is_empty(),
+            "expected Scotch-yoke follower parts for ShiftRegister4Bit"
+        );
+        assert!(
+            !bus_parts.is_empty(),
+            "expected under-die phase clock-bus rails for ShiftRegister4Bit"
+        );
+        assert!(
+            !tx.cyl_instances.is_empty(),
+            "expected die-edge bellcrank manifold hubs for ShiftRegister4Bit"
+        );
+        assert!(
+            !tx.tine_instances.is_empty(),
+            "expected per-rod compliant spring drive tines for ShiftRegister4Bit"
+        );
+
+        // Verify exact Scotch-yoke tangency against the rotating eccentric cam lobe across a full revolution.
+        for p in 0..fw.lobe_y.len() {
+            let phase_angle = (p as f32) * std::f32::consts::TAU / (fw.lobe_y.len() as f32);
+            let y_p = fw.lobe_y[p];
+            let cheeks: Vec<&BoxInstance> = yoke_parts
+                .iter()
+                .copied()
+                .filter(|i| {
+                    ((i.meta >> 12) & 15) == (p as u32)
+                        && (i.base_center[1] - y_p).abs() < 1.0e-4
+                        && (i.base_center[2] - fw.shaft_center.z).abs() < 1.0e-4
+                        && (i.base_center[0] - fw.shaft_center.x).abs()
+                            < fw.cam_radius + i.size[0] + 0.05
+                        && (i.base_center[0] - fw.shaft_center.x).abs() > fw.cam_radius * 0.5
+                })
+                .collect();
+            if cheeks.len() == 2 {
+                let left = cheeks
+                    .iter()
+                    .min_by(|a, b| a.base_center[0].total_cmp(&b.base_center[0]))
+                    .unwrap();
+                let right = cheeks
+                    .iter()
+                    .max_by(|a, b| a.base_center[0].total_cmp(&b.base_center[0]))
+                    .unwrap();
+                for step in 0..16 {
+                    let theta = (step as f32) * std::f32::consts::TAU / 16.0;
+                    let lobe_cx = fw.shaft_center.x + fw.cam_ecc * (theta + phase_angle).cos();
+                    let dx = fw.cam_ecc * (theta + phase_angle).cos();
+                    let left_inner = left.base_center[0] + 0.5 * left.size[0] + dx;
+                    let right_inner = right.base_center[0] - 0.5 * right.size[0] + dx;
+                    assert!(
+                        (left_inner - (lobe_cx - fw.cam_radius)).abs() < 1.0e-4,
+                        "left yoke cheek lost tangency on phase {p} at step {step}"
+                    );
+                    assert!(
+                        (right_inner - (lobe_cx + fw.cam_radius)).abs() < 1.0e-4,
+                        "right yoke cheek lost tangency on phase {p} at step {step}"
+                    );
+                }
+            }
+        }
+
+        // Under-die bus rails must sit strictly below the circuit die and never occupy pickable rod IDs.
+        for b in &bus_parts {
+            assert_eq!(b.rod_id, u32::MAX);
+            assert!(
+                b.base_center[2] + 0.5 * b.size[2] < bmin.z,
+                "under-die bus rail intrudes into circuit Z slab"
+            );
+        }
+
+        // Every compliant spring tine must reference a valid clocked linear rod and span up to its underside.
+        for tine in &tx.tine_instances {
+            assert_eq!((tine.meta >> CLOCK_PART_SHIFT) & 3, 3);
+            let rod_idx = tine.rod_id as usize;
+            let rod = &shift_spec.rods[rod_idx];
+            assert!(matches!(rod.motion, MotionKind::Linear(_)));
+            let rod_bot_z = rod.origin[2] - 0.5 * rod.cross_section[1];
+            let tine_top_z = tine.base_center[2] + 0.5 * tine.size[2];
+            assert!(
+                (tine_top_z - (rod_bot_z + 0.02)).abs() < 0.05,
+                "tine top ({tine_top_z:.3}) must contact rod bottom ({rod_bot_z:.3})"
+            );
+        }
+
+        // Verify live phase displacement helper matches ClockSchedule directly.
+        let (lo, hi) = compute_phase_displacements(&shift_spec.clock, 0.75);
+        for (p, &v) in lo.iter().chain(hi.iter()).enumerate() {
+            assert!(v.is_finite());
+            if p < shift_spec.clock.num_phases() {
+                assert!((-1.0e-5..=1.0 + 1.0e-5).contains(&v));
+            }
+        }
+
+        // Large-circuit scalability check: Mechanical SRAM 8x16 must stay compact in transmission boxes.
+        let sram_layout = steric_eda::synthesize_rev_sram(
+            8,
+            16,
+            steric_eda::RevSramOptions::diamond_flywheel(240.0),
+        )
+        .expect("synthesize_rev_sram(8, 16)");
+        let sram_spec = sram_layout.spec;
+        let (sbmin, sbmax) = circuit_bounds(&sram_spec);
+        let sfw = build_flywheel_camshaft_assembly(&sram_spec, sbmin, sbmax);
+        let stx = build_clock_transmission_assembly(&sram_spec, sbmin, sbmax, &sfw);
+        assert!(
+            stx.box_instances.len() <= 512,
+            "expected compact under-die transmission grid on large circuits, got {} boxes",
+            stx.box_instances.len()
+        );
+        assert!(
+            !stx.tine_instances.is_empty(),
+            "expected clocked spring tines on MechanicalSram8x16"
+        );
     }
 
     #[test]

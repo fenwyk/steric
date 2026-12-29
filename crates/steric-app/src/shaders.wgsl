@@ -23,6 +23,11 @@ struct Uniforms {
     isolation: vec4<f32>,
     // xyz = active theme selection highlight accent (sRGB 0..1), w = 1.0
     selection_accent: vec4<f32>,
+    // Instantaneous phase clock-bus displacements c_p(theta) in stroke units for phases 0..3 and 4..7.
+    phase_disp_lo: vec4<f32>,
+    phase_disp_hi: vec4<f32>,
+    // Clock-train kinematics: x = cam_ecc, y = shaft_x, z = shaft_z, w = reserved.
+    clock_kin: vec4<f32>,
 }
 
 struct RodGpuState {
@@ -66,6 +71,7 @@ struct InstanceIn {
     // bit 18: custom rigid material flag (reads rigid_materials[rod_id])
     // bits 19..21: explode_layer (0=GuideFrame, 1=Tier0Lo, 2=Tier0Hi, 3=ZCoupler, 4=Tier1Lo, 5=Tier1Hi)
     // bit 22: FLAG_ISOLATED (included in active rod-neighborhood isolation set)
+    // bits 23..24: clock_part (0=normal, 1=ScotchYokeFollower, 2=PhaseClockBus, 3=CompliantSpringTine)
     @location(4) flags: u32,
     @location(5) rod_id: u32,
     @location(6) extra: f32,
@@ -93,12 +99,27 @@ fn axis_vec(axis_bits: u32) -> vec3<f32> {
     }
 }
 
+fn phase_disp(phase: u32) -> f32 {
+    switch phase & 7u {
+        case 0u: { return u.phase_disp_lo.x; }
+        case 1u: { return u.phase_disp_lo.y; }
+        case 2u: { return u.phase_disp_lo.z; }
+        case 3u: { return u.phase_disp_lo.w; }
+        case 4u: { return u.phase_disp_hi.x; }
+        case 5u: { return u.phase_disp_hi.y; }
+        case 6u: { return u.phase_disp_hi.z; }
+        default: { return u.phase_disp_hi.w; }
+    }
+}
+
 @vertex
 fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     let axis_bits = inst.flags & 3u;
     let kind_bits = (inst.flags >> 4u) & 15u;
+    let phase_bits = (inst.flags >> 12u) & 15u;
     let motion_bits = (inst.flags >> 16u) & 3u;
     let explode_layer = (inst.flags >> 19u) & 7u;
+    let clock_part = (inst.flags >> 23u) & 3u;
     let is_plate_preview = u.flywheel_dyn.w > 0.5;
     let explode_z = select(u.flywheel_dyn.z, 0.0, is_plate_preview);
 
@@ -111,7 +132,7 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var inst_size = inst.size;
     var aa_info = vec2<f32>(0.0, 1.0);
     let aa_px_scale = u.isolation.z;
-    if kind_bits == 0u && !is_plate_preview && aa_px_scale > 0.0 {
+    if clock_part == 0u && kind_bits == 0u && !is_plate_preview && aa_px_scale > 0.0 {
         let track_pitch = max(u.isolation.w, 1.0);
         let clip_c = u.view_proj * vec4<f32>(inst.base_center, 1.0);
         let world_per_px = max(clip_c.w, 0.1) * aa_px_scale;
@@ -149,7 +170,37 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     var out_rod_id = inst.rod_id;
     var mat_color = vec4<f32>(-1.0, 0.0, 0.0, 0.0);
 
-    if kind_bits >= 12u {
+    if clock_part == 1u && !is_plate_preview {
+        // Scotch-yoke cam follower & horizontal transfer pushrod: tracks exact X displacement
+        // of eccentric cam lobe `p` (`cam_ecc * cos(theta + phase_angle)`).
+        let dx_yoke = u.clock_kin.x * cos(u.flywheel_pose.w + inst.extra);
+        world_pos = p0 + vec3<f32>(dx_yoke, 0.0, 0.0);
+        out_rod_id = 0xffffffffu;
+    } else if clock_part == 2u && !is_plate_preview {
+        // Under-die phase clock-bus rail & feeder spine: translates along its phase drive axis
+        // by the exact live schedule displacement `c_p(theta)`.
+        let cp = phase_disp(phase_bits);
+        world_pos = p0 + axis_vec(axis_bits) * cp;
+        q = cp;
+        out_rod_id = 0xffffffffu;
+    } else if clock_part == 3u && !is_plate_preview {
+        // Compliant spring drive tine coupling under-die phase bus (`v.pos.z = -0.5` -> `c_p`)
+        // to the driven logic rod (`v.pos.z = +0.5` -> `rod_states[rod_id].q`).
+        let cp = phase_disp(phase_bits);
+        if inst.rod_id != 0xffffffffu {
+            q = rod_states[inst.rod_id].q;
+        } else {
+            q = cp;
+        }
+        let dir = axis_vec(axis_bits);
+        let t_vert = clamp(v.pos.z + 0.5, 0.0, 1.0);
+        let disp = mix(cp, q, t_vert);
+        world_pos = p0 + dir * disp;
+        let dq = q - cp;
+        let shear = dq / max(inst_size.z, 0.25);
+        world_normal = normalize(n0 - shear * dot(n0, dir) * vec3<f32>(0.0, 0.0, 1.0));
+        stress = abs(dq);
+    } else if kind_bits >= 12u {
         // Coupled 6-DOF Stewart Platform hexapod, external mechanisms (sorting rotors, valves,
         // articulated arms), and data-driven custom visual rigs transformed by `rigid_transforms`.
         if inst.rod_id != 0xffffffffu {
@@ -235,7 +286,16 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
 
     // Apply vertical Z-layer explosion (and lateral camshaft pull-out) in assembled mode.
     if explode_z > 0.0001 {
-        if kind_bits >= 7u && kind_bits <= 11u {
+        if clock_part == 1u {
+            world_pos.x -= 1.6 * explode_z;
+        } else if clock_part == 2u {
+            world_pos.z -= (1.5 + 0.35 * f32(phase_bits)) * explode_z;
+        } else if clock_part == 3u {
+            let t_vert = clamp(v.pos.z + 0.5, 0.0, 1.0);
+            let z_bot_off = -(1.5 + 0.35 * f32(phase_bits)) * explode_z;
+            let z_top_off = select(0.0, f32(explode_layer - 1u) * explode_z, explode_layer > 1u);
+            world_pos.z += mix(z_bot_off, z_top_off, t_vert);
+        } else if kind_bits >= 7u && kind_bits <= 11u {
             world_pos.x -= 1.6 * explode_z;
         } else if kind_bits < 12u {
             if explode_layer == 0u {
@@ -247,14 +307,26 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
     }
 
     var out: VsOut;
-    let phase_bits = (inst.flags >> 12u) & 15u;
     var culled = false;
-    if !is_plate_preview && kind_bits < 7u && kind_bits != 2u && kind_bits != 3u {
-        if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
-            culled = true;
-        }
-        if u.isolation.y > 0.5 && (inst.flags & (1u << 22u)) == 0u {
-            culled = true;
+    if !is_plate_preview {
+        if clock_part == 1u || clock_part == 2u {
+            if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
+                culled = true;
+            }
+        } else if clock_part == 3u {
+            if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
+                culled = true;
+            }
+            if u.isolation.y > 0.5 && (inst.flags & (1u << 22u)) == 0u {
+                culled = true;
+            }
+        } else if kind_bits < 7u && kind_bits != 2u && kind_bits != 3u {
+            if u.isolation.x >= 0.0 && phase_bits != u32(round(u.isolation.x)) {
+                culled = true;
+            }
+            if u.isolation.y > 0.5 && (inst.flags & (1u << 22u)) == 0u {
+                culled = true;
+            }
         }
     }
     if culled {
@@ -319,7 +391,42 @@ fn compute_albedo(flags: u32, q_in: f32, stress: f32, heat: f32) -> vec3<f32> {
     let kind_bits = (flags >> 4u) & 15u;
     let role_bits = (flags >> 8u) & 15u;
     let phase_bits = (flags >> 12u) & 15u;
+    let clock_part = (flags >> 23u) & 3u;
     let mode = i32(round(u.params.x));
+
+    // Mechanical power-clock transmission (Scotch-yoke followers, under-die phase bus rails,
+    // and compliant spring drive tines flexing under steric load).
+    if clock_part == 1u {
+        if kind_bits == 10u {
+            let phase_col = cam_phase_color(phase_bits);
+            let blend = select(0.48, 0.90, mode == 1);
+            return mix(vec3<f32>(0.42, 0.47, 0.54), phase_col, blend);
+        }
+        // Machined titanium-steel Scotch-yoke cheeks and transfer pushrods.
+        return vec3<f32>(0.56, 0.61, 0.68);
+    }
+    if clock_part == 2u {
+        let phase_col = cam_phase_color(phase_bits);
+        let blend = select(select(0.42, 0.90, mode == 1), 0.22, mode >= 2);
+        return mix(vec3<f32>(0.24, 0.28, 0.34), phase_col, blend);
+    }
+    if clock_part == 3u {
+        // Compliant spring drive tine: phase-coded spring steel when tracking freely,
+        // shifting smoothly to warm amber/coral as spring deflection |c_p - q| rises.
+        let phase_col = cam_phase_color(phase_bits);
+        let base = mix(
+            vec3<f32>(0.52, 0.58, 0.66),
+            phase_col,
+            select(0.55, 0.92, mode == 1)
+        );
+        let strain = clamp(stress * 1.15, 0.0, 1.0);
+        let warm = vec3<f32>(0.98, 0.62, 0.16);
+        let hot = vec3<f32>(1.00, 0.34, 0.16);
+        if strain < 0.55 {
+            return mix(base, warm, strain / 0.55);
+        }
+        return mix(warm, hot, (strain - 0.55) / 0.45);
+    }
 
     // Coupled overhead XY gantry + 6-DOF diamondoid Stewart Platform hexapod hardware.
     if kind_bits >= 12u {
@@ -454,7 +561,8 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let normal_var = dot(dn_x, dn_x) + dot(dn_y, dn_y);
 
     let kind_bits = (frag.flags >> 4u) & 15u;
-    if u.flywheel_dyn.w <= 0.5 && kind_bits < 7u && check_clip(frag.world_pos) {
+    let clock_part = (frag.flags >> 23u) & 3u;
+    if u.flywheel_dyn.w <= 0.5 && kind_bits < 7u && clock_part == 0u && check_clip(frag.world_pos) {
         discard;
     }
 
@@ -481,7 +589,7 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
     let ambient = mix(vec3<f32>(0.16, 0.18, 0.23), vec3<f32>(0.34, 0.37, 0.42), hemi);
 
     let h_key = normalize(l_key + v);
-    let is_machined_metal = (kind_bits >= 7u && kind_bits <= 10u) || kind_bits >= 12u;
+    let is_machined_metal = (kind_bits >= 7u && kind_bits <= 10u) || kind_bits >= 12u || clock_part != 0u;
     let spec_pow = select(48.0, 64.0, is_machined_metal);
     let spec_mult = select(1.0, 1.35, is_machined_metal);
     let spec_aa = 1.0 / (1.0 + normal_var * 24.0 + minif * 5.0);
@@ -496,6 +604,9 @@ fn fs_cad(frag: VsOut) -> @location(0) vec4<f32> {
 
     if has_custom_mat {
         col += albedo * clamp(frag.mat_color.w, 0.0, 1.0) * 0.55;
+    } else if clock_part == 3u {
+        let strain = clamp(frag.stress * 1.15, 0.0, 1.0);
+        col += albedo * (0.28 * strain);
     } else if kind_bits == 9u {
         let dev_mag = abs(flywheel_dev_signal());
         col += albedo * (0.14 + 0.24 * dev_mag);
