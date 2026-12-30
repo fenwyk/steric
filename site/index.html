@@ -94,7 +94,7 @@
               data-src="./assets/showcase_desktop_fab.jpg"
               data-alt="Desktop Fab Polymer (mm) Full Adder showing 3D Jam Margin heatmap, exploded assembly preview, and flat-bed split-plate STL export"
               data-title="Desktop Fab &amp; 3D Jam Margin (mm)"
-              data-meta="Stribeck–Coulomb sweep · 30s printer calibration · embossed STLs"
+              data-meta="Stribeck–Coulomb sweep · 30s printer calibration · embossed STLs (untested in print)"
               data-href="./app/?tour=fab">Desktop Fab (mm)</button>
           </div>
           <div class="showcase-viewport">
@@ -136,10 +136,10 @@
           <div class="ladder-stat"><strong>7 GDSII layers</strong> · <strong>0.25 µm</strong> min feature</div>
         </article>
         <article class="ladder-card">
-          <span class="tier-pill">Macroscale · FDM Print</span>
+          <span class="tier-pill">Macroscale · FDM Export</span>
           <h3>Desktop Polymer Hardware (mm)</h3>
-          <p>Incline-plane calibrated PLA Stribeck–Coulomb friction, live 3D Jam-Margin heatmaps, 30s printer calibration, and watertight embossed STLs.</p>
-          <div class="ladder-stat"><strong>≤ 220×220 mm</strong> bed · <strong>0</strong> non-manifold edges</div>
+          <p>PLA Stribeck–Coulomb friction sweeps, live 3D Jam-Margin heatmaps, a 30s printer calibration wizard, and watertight embossed STLs. <em>Exported parts have never been physically printed or tested.</em></p>
+          <div class="ladder-stat"><strong>≤ 220×220 mm</strong> bed · <strong>mesh-verified only</strong></div>
         </article>
         <article class="ladder-card">
           <span class="tier-pill accent">Atomistic Foundation</span>
@@ -228,14 +228,19 @@
               <p>
                 Run Stribeck–Coulomb friction and tolerance sweeps (<code>μs ∈ [0.15, 0.45]</code>,
                 <code>±0.05 mm</code> clearance) visualized directly in 3D via the <strong>Jam Margin</strong>
-                heatmap. Calibrate any FDM printer with the built-in gauge coupon STL &amp; tilt-slip wizard, then
+                heatmap. Calibrate an FDM printer with the built-in gauge coupon STL &amp; tilt-slip wizard, then
                 export watertight <code>≤ 220×220 mm</code> flat-bed STLs with embossed 3D pin labels and a synced
                 5-step Exploded Assembly Guide.
+              </p>
+              <p>
+                <strong>Hardware status:</strong> Exported STL parts have <strong>never been physically 3D-printed
+                or bench-tested</strong>; watertight geometry, clearances, and jam margins are verified in software
+                and simulation only, and physical prints may require tolerance tuning.
               </p>
               <div class="phase-metrics tabular">
                 <span class="metric-chip">3D Jam Margin lens</span>
                 <span class="metric-chip">30s FDM Calibration</span>
-                <span class="metric-chip">Watertight split plates</span>
+                <span class="metric-chip">Sim/mesh-verified (untested print)</span>
               </div>
               <a href="./docs/calibration.html">Read calibration &amp; fab archive →</a>
             </div>
@@ -311,7 +316,7 @@
             <tr>
               <td><strong>Printable Desktop Fab <code>--split-plates</code></strong> (<code>rev_fredkin</code>, <code>cuccaro1</code>)</td>
               <td><strong><code>0</code> open / non-manifold edges</strong></td>
-              <td>Embossed 3D pin/frame labels · <code>≤ 220×220 mm</code> · <code>z_min = 0.00 mm</code></td>
+              <td>Embossed 3D pin/frame labels · <code>≤ 220×220 mm</code> · <code>z_min = 0.00 mm</code> · <em>mesh/sim only (never physically print-tested)</em></td>
             </tr>
             <tr>
               <td><strong><code>PDK-2</code> Multi-Poly MEMS GDSII v6.0 Tapeout</strong> (<code>cuccaro1.gds</code>)</td>
@@ -358,7 +363,7 @@
           <a class="tour-card" href="./app/?tour=fab">
             <span class="tour-num">05 · DESKTOP FAB (mm)</span>
             <strong>Printable Polymer Full Adder</strong>
-            <span>Incline-calibrated PLA mechanics, 3D Jam Margin heatmap &amp; flat-bed split-plate STLs</span>
+            <span>PLA Stribeck–Coulomb simulation, 3D Jam Margin heatmap &amp; split-plate STLs (never physically print-tested)</span>
           </a>
           <a class="tour-card" href="./app/?tour=gpu100k">
             <span class="tour-num">06 · 100K GPU FABRIC</span>

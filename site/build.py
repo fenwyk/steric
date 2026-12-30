@@ -45,8 +45,8 @@ NAV_GROUPS = [
             (
                 "data/calibration/README.md",
                 "calibration",
-                "MD & Benchtop Calibration",
-                "LAMMPS AIREBO H-diamond(100), eutactic neural Δ-NN & FDM PLA incline-plane fits.",
+                "MD & Macro Calibration",
+                "LAMMPS AIREBO H-diamond(100), eutactic neural Δ-NN & reference FDM PLA incline-plane fits.",
             ),
         ],
     ),
@@ -195,8 +195,8 @@ def render_inline(raw: str, source_dir_rel: str = "docs") -> str:
     s = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", s)
     s = re.sub(r"(?<!\*)\*([^*]+)\*(?!\*)", r"<em>\1</em>", s)
 
-    for idx, val in enumerate(tokens):
-        s = s.replace(f"\x00T{idx}\x00", val)
+    for idx in range(len(tokens) - 1, -1, -1):
+        s = s.replace(f"\x00T{idx}\x00", tokens[idx])
     return s
 
 

@@ -10,7 +10,7 @@
 ```text
 P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live GPU Telemetry)
   ├─► P3-B (Unified 8-Phase Streaming Programmable Computer + Live Steric-Coupled rev_sram Bus)
-  ├─► P3-C (Printable Hand-Crank "Desktop Fab" Kit + Real PolymerMm Bench Calibration)
+  ├─► P3-C (Printable Hand-Crank "Desktop Fab" Kit + PolymerMm Incline Calibration Pipeline)
   └─► P3-D (PDK-2 Silicon MEMS Flexure Regime ~1 um + Polished Browser WebGPU Showcase)
 ```
 
@@ -63,7 +63,9 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 
 ---
 
-## P3-C — Printable Hand-Crank "Desktop Fab" Kit & Real `PolymerMm` Bench Calibration ✅ Complete
+## P3-C — Printable Hand-Crank "Desktop Fab" Kit & `PolymerMm` Incline Calibration Pipeline ✅ Complete
+
+> **Hardware status (untested in physical print):** The exported `--split-plates` STL parts and clearance coupon have **never been physically 3D-printed or bench-tested on real hardware**. All watertight 2-manifold checks, bed-fit audits, and Stribeck–Coulomb jam sweeps are software-verified only, and `data/calibration/polymer_pla_incline.csv` is a reference synthetic PLA dataset validating the regression pipeline until replaced with real benchtop measurements.
 
 **Shipped Results:**
 - **Complete Printable Hand-Crank "Desktop Fab" Kit (`crates/steric-eda/src/export.rs`, `steric-eda` CLI):**
@@ -72,7 +74,7 @@ P3-A (GPU-Native Resonant Flywheel + Parallel Reductions + 1M-Rod Scaling + Live
 - **Incline-Plane Macro Friction Calibration (`crates/steric-sim/src/calibrate.rs`, `steric-calibrate --incline`, `data/calibration/`):**
   - Added `InclineSample`, `InclineFrictionFit`, `parse_incline_csv`, `fit_incline_friction`, `calibrate_polymer_incline_profile`, `CalibratedMaterial::polymer_pla_incline()`, and `steric-calibrate --incline FILE.csv`, wiring calibrated FDM PLA-on-PLA 0.25 mm coupon constants (`mu_s = 0.2398`, `mu_k = 0.1721`, `sleeve_preload_n = 6.55 mN`, `R² = 1.00000`, `static RMSE = 0.023 mN`, `kinetic RMSE = 0.036 mN`) into `Regime::polymer_pla()` and `MaterialPreset::PolymerMm.calibration_provenance()`, with archived CSV + JSON provenance under `data/calibration/polymer_pla_incline.{csv,_300k.json}` and `< 1%` synthetic + archived recovery verified in CI.
 
-**Problem solved:** Closes Phase 2 P3 Item 3 by making `--split-plates` models genuinely print-and-crank ready out of the box and closing the empirical macro-friction calibration loop.
+**Problem solved:** Closes Phase 2 P3 Item 3 in software by generating watertight `--split-plates` STL assemblies with camshaft/crank geometry and adding the macro-friction incline-plane calibration pipeline (physical printing and bench testing remain unverified).
 
 1. **Complete Printable Mechanism Generator (`steric-eda/src/export.rs`):**
    - Generate printable eccentric camshafts, crank handles, snap-fit housing alignment dowels, elephant-foot bottom chamfers, and a companion `0.15 / 0.25 / 0.35 mm` rod-clearance calibration coupon alongside `--split-plates` STL beds for `rev_fredkin` and `cuccaro1`.

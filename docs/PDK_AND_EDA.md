@@ -48,6 +48,8 @@ Every synthesized layout is checked across full `[0, 1]` travel for:
 
 ## 6. Printable STL Export & Verilog Workflow
 
+> **Hardware status (untested in physical print):** The exported `--split-plates` STL parts and clearance coupons have **never been physically 3D-printed or bench-tested on real hardware**. Watertight 2-manifold geometry, flat-bed packing (`<= 220×220 mm`), clearances, and Stribeck–Coulomb jam margins are verified in software and simulation only; physical prints may require printer-specific tolerance tuning or mechanical adjustments.
+
 ```bash
 # Built-in designs: full-adder | counter2 | acc4 | alu4 | risc4 | cuccaro1 | cuccaro4 | rev_fredkin | rev_alu4 | rev_risc4
 cargo run --release -p steric-eda --bin steric-eda -- \

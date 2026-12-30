@@ -16,11 +16,11 @@ Mechanical computing has always been stuck between two extremes: atomistic molec
 
 `steric` fills that missing middle in one native GPU workbench and EDA toolchain—bridging calibrated single-contact physics all the way up to autonomous stored-program mechanical CPUs and 3D-printable hardware:
 
-- **Three physical scales, one solver** — Switch seamlessly between LAMMPS/`eutactic`-calibrated **Diamond (`nm`)** sliding/rotary rods (`PDK-0` / `PDK-1`), monolithic **Silicon MEMS (`µm`)** SOI compliant flexures (`PDK-2`), and incline-plane calibrated **Polymer (`mm`)** 3D-printable mechanisms—all audited against exact First-Law energy conservation.
+- **Three physical scales, one solver** — Switch seamlessly between LAMMPS/`eutactic`-calibrated **Diamond (`nm`)** sliding/rotary rods (`PDK-0` / `PDK-1`), monolithic **Silicon MEMS (`µm`)** SOI compliant flexures (`PDK-2`), and **Polymer (`mm`)** 3D-printable mechanisms (with an incline-plane friction calibration pipeline)—all audited against exact First-Law energy conservation.
 - **Compile Verilog, Yosys, RevLib, Pendulum ASM, or Janus directly to 3D rods** — Synthesize combinational and sequential RTL, automated Bennett reversible circuits, or structured **Janus** reversible programs (`procedure`/`call`/`uncall`, `local`/`delocal`, `if/fi`, `from/until`, SRAM) into DRC-clean 2-Tier 3D Mirror layouts.
 - **Simulate up to `1,000,000` rods on GPU with live flywheel coupling** — Zero-scatter WGSL WebGPU compute drives BAOAB Langevin dynamics, cubic anharmonic steric contacts, and coupled $Q = 10^6$ resonant flywheels directly into the 3D CAD viewport (`71+ fps` live on `100k` rods, `265.8 M rod-steps/s` on `1M` rods).
 - **Author, poke, verify, and reverse live in 3D** — Sketch rod logic directly on a snapped 2.5D **Blank Mechanical Grid**, grab any rod with a physics-honest **Poke** spring or manual **Hand Crank**, stamp reusable **`.steric-cell`** gates, work side-by-side in the **Split `Author` Studio** (`Verilog RTL | Pendulum / Janus | Testbench`) with bidirectional **Source ↔ 3D Cross-Probing**, exhaustive **Physics Testbench** verification, and a **Janus/Pendulum Time-Travel Debugger**—all with `⌘K` Command Palette search, `⌘N` New Circuit Wizard, `⌘Z`/`⇧⌘Z` Undo/Redo, customizable themes & accents, and a 5-step **Guided Playbook**.
-- **Print on a desktop FDM printer or audit real Silicon MEMS** — Sweep PLA friction margins with a live **3D Jam Margin Heatmap**, calibrate any printer in 30 seconds in-app, export watertight `<= 220×220 mm` flat-bed STLs with **embossed 3D pin labels** and a **5-step Exploded Assembly Guide**, audit **7-layer Multi-Poly vs. Planar SOI `PDK-2` GDSII/SVG masks** with real **2D overlap DRC** and **MEMS Reliability & Tribology** analysis, compare runs side-by-side in the **A/B Experiment Bench**, and save/share **`.steric`** bundles with **WebGPU Stories** or deploy the **`3.53 MiB`** WebGPU showcase ([`web/`](web/)).
+- **Export desktop FDM STLs or audit real Silicon MEMS** — Sweep PLA friction margins with a live **3D Jam Margin Heatmap**, run the in-app 30-second printer calibration wizard, export software-verified watertight `<= 220×220 mm` flat-bed STLs *(never physically printed or tested yet)* with **embossed 3D pin labels** and a **5-step Exploded Assembly Guide**, audit **7-layer Multi-Poly vs. Planar SOI `PDK-2` GDSII/SVG masks** with real **2D overlap DRC** and **MEMS Reliability & Tribology** analysis, compare runs side-by-side in the **A/B Experiment Bench**, and save/share **`.steric`** bundles with **WebGPU Stories** or deploy the **`3.53 MiB`** WebGPU showcase ([`web/`](web/)).
 
 > **`steric` + [`eutactic`](https://github.com/fenwyk/eutactic):** `eutactic` is the physical atomistic layer underneath `steric`. Author, verify, and calibrate `10³–4×10⁶`-atom mechanisms in `eutactic` and drop the exported material JSON directly into `steric` (`--material-json`) for closed-loop stiffness, anharmonic PMF, mass, and phonon-drag fidelity.
 
@@ -31,6 +31,8 @@ Mechanical computing has always been stuck between two extremes: atomistic molec
 - **Maker-First "Print & Crank" Desktop Fab Loop (`PolymerMm`):** Run Stribeck–Coulomb **Jam-Margin & Tolerance Envelope Sweeps** (`μs ∈ [0.15, 0.45]`, `−0.05 / 0.00 / +0.05 mm` clearance offsets) and inspect binding risks directly in 3D via the **`Jam Margin`** heatmap lens (`Safe Emerald → Marginal Amber → Jam Risk Coral`). Calibrate any FDM printer in-app via the **30-Second Printer Calibration Wizard** (export the `0.15 / 0.25 / 0.35 mm` gauge coupon STL, pick the tightest smooth slot, enter tilt-slip breakaway angle `θ`, and apply a calibrated `Polymer (mm)` profile live). Export watertight flat-bed STL kits with raised **embossed 3D pin & frame labels** (`A`, `B`, `OUT`, `BASE`, `CAP`) and walk through the **5-Step Exploded Assembly Guide** synced live to the 3D Explode slider (also bundled as `ASSEMBLY_GUIDE.md` in Engineering Review Packages).
 - **Honest `PDK-2` MEMS Realism, A/B Bench & Shareable WebGPU Stories:** Switch `PDK-2` tapeout between **7-layer Multi-Poly Surface Micromachining** (`POLY1 1/0`, `POLY2 6/0`, `FLEXURES 2/0`, `COMBS 3/0`, `OXIDE VIAS 4/0`, `METAL BUS 7/0`, `BOND PADS 5/0`) and **Planar Single-Layer SOI** (`1/0` only) with real **2D inter-polygon overlap DRC** (verifying `0` structural shorts on Multi-Poly while honestly flagging planar X/Y crossover welds on single-layer SOI). Audit physical feasibility in the **Silicon MEMS Reliability & Tribology Analyzer** (folded-beam bending strain & fatigue margin, stiction safety factor $F_{\text{restore}}/F_{\text{adhesion}}$, and Archard wear lifetime across `Bare Si`, `FDTS SAM`, `ALD Al₂O₃`, `UNCD/DLC`, and `Non-Contact Capacitive`). Compare runs side-by-side in **`A/B & Stories`** (`Capture A / B` or one-click **`Auto A/B (1× vs 4× Adiabatic)`** with heat/cycle & Landauer deltas) and record **Shareable WebGPU Stories** (annotated camera, lens, explode, and isolation slides persisted inside `.steric` bundles).
 
+> **3D-Printed Parts Status:** The exported Desktop Fab STL parts (`plate_frame.stl`, `plate_rods.stl`, `plate_camshaft.stl`, and `plate_clearance_coupon.stl`) have **never been physically 3D-printed or bench-tested on real hardware**. Watertight 2-manifold geometry, flat-bed packing (`<= 220×220 mm`), clearances, and Stribeck–Coulomb jam margins are verified in software and simulation only, and the bundled `data/calibration/polymer_pla_incline.csv` profile is a reference synthetic PLA dataset rather than physical bench measurements. Real FDM prints may require tolerance tuning or mechanical adjustments.
+
 ## Quick Start
 
 ```bash
@@ -40,7 +42,7 @@ cargo run --release -p steric-app
 # 2. Synthesize an autonomous stored-program Janus reversible computer with DRC
 cargo run --release -p steric-eda --bin steric-eda -- --builtin autonomous_computer --circuit autonomous_janus.json
 
-# 3. Export a ready-to-print hand-crank Desktop Fab STL kit (<= 220x220 mm bed)
+# 3. Export a hand-crank Desktop Fab STL kit (<= 220x220 mm bed; mesh-verified, never physically print-tested)
 cargo run --release -p steric-eda --bin steric-eda -- --builtin cuccaro1 --material polymer --split-plates ./plates_cuccaro1
 ```
 
@@ -93,7 +95,7 @@ Conventional mechanical logic slams against two physical walls: static bistable 
 
 - **Constant 8-phase SCRL clocking + 2-Tier 3D Mirror uncompute:** Forward logic (`z = 0.0 / 0.52`) and its exact mirror inverse (`z = 1.60 / 2.12`, linked by vertical Z-couplers) run on an overlapping 8-phase schedule with adiabatically modulated detents—achieving 1 op/cycle throughput with zero snap-through and zero garbage bits.
 - **Autonomous stored-program Janus computer:** Compiles high-level reversible **Janus** loops and procedures into a self-driving 2-Tier 3D Mirror fabric with on-fabric `PC`/`BR`, mask-programmed steric Instruction ROM, physical `BNEZ`/`COMEFROM` zero-comparator, and 1-pass Fredkin-routed mechanical SRAM—all driven off one coupled $Q = 10^6$ resonant flywheel with zero host stepping.
-- **Closed-loop atomistic & macro calibration:** Cubic anharmonic contact walls ($F = k_1 p + k_3 p^3$) fit real 320-atom LAMMPS `AIREBO` diamond(100) PMFs and 2,215-atom `eutactic` neural Δ-NN cells to `< 1%` RMSE, while multi-load incline-plane regressions calibrate FDM PLA Coulomb friction for desktop prints.
+- **Closed-loop atomistic & macro calibration:** Cubic anharmonic contact walls ($F = k_1 p + k_3 p^3$) fit real 320-atom LAMMPS `AIREBO` diamond(100) PMFs and 2,215-atom `eutactic` neural Δ-NN cells to `< 1%` RMSE, while multi-load incline-plane regressions let makers fit FDM PLA Coulomb friction from their own prints (the bundled PLA CSV is a synthetic reference profile, as exported STLs have never been physically printed or tested).
 
 | Verified Gate / Benchmark | Measured Result | Conditions / Oracle |
 | --- | ---: | --- |
@@ -102,7 +104,7 @@ Conventional mechanical logic slams against two physical walls: static bistable 
 | Streaming CPU + coupled `rev_sram` (`2,707` rods) | **`0.4054 kT/op`** / **`100.00%`** recycling | `2.99e-6` First-Law residual; live TMR fault healing |
 | `1,000,000`-rod coupled flywheel fabric (`1M` interlocks) | **`265.8 M rod-steps/s`** | Apple M4 Metal (`98,690` live contacts, zero NaNs) |
 | LAMMPS `AIREBO` H-diamond(100) anharmonic wall fit | **`0.83%` RMSE** (`R² = 0.99911`) | `3.8×` tighter than linear wall (`3.14%` RMSE) |
-| Printable Desktop Fab `--split-plates` (`rev_fredkin`, `cuccaro1`) | **`0` open / non-manifold edges** | Embossed 3D pin/frame labels, `<= 220×220 mm` bed, `z_min = 0.00 mm` |
+| Printable Desktop Fab `--split-plates` (`rev_fredkin`, `cuccaro1`) | **`0` open / non-manifold edges** | Embossed 3D pin/frame labels, `<= 220×220 mm` bed, `z_min = 0.00 mm` *(mesh/sim verified only — never physically printed or tested)* |
 | `PDK-2` Multi-Poly MEMS GDSII v6.0 tapeout (`cuccaro1.gds`) | **7 layers (`POLY1/POLY2/METAL`)** | `0` planar X/Y welds, `0.250 µm` min width, 2D overlap DRC (`PDK-2 PASS`) |
 
 ## Workspace
@@ -119,7 +121,7 @@ Conventional mechanical logic slams against two physical walls: static bistable 
 - [Physics & Unit Architecture](docs/PHYSICS_AND_UNITS.md) — Reduced scaling, BAOAB Langevin integration, First-Law energy audit, and sub-Landauer scaling.
 - [Mechanical PDKs & EDA Pipeline](docs/PDK_AND_EDA.md) — `PDK-0` / `PDK-1` / `PDK-2` rules, sequential synthesis, 3D P&R, DRC, and split-plate STL export.
 - [Large-Scale Reversible Computing Plan](docs/REVERSIBLE_COMPUTING_PLAN.md) — 8-phase SCRL clocking, 2-Tier 3D Mirror uncompute P&R, Pendulum CPUs, and resonant flywheels.
-- [Calibration Archive (`data/calibration/`)](data/calibration/README.md) — Real LAMMPS `AIREBO`, `eutactic` neural Δ-NN, and PLA incline-plane calibration CSVs & JSON profiles.
+- [Calibration Archive (`data/calibration/`)](data/calibration/README.md) — Real LAMMPS `AIREBO`, `eutactic` neural Δ-NN, and reference synthetic PLA incline-plane calibration CSVs & JSON profiles.
 - [Phase 2](docs/PHASE2_ROADMAP.md), [Phase 3](docs/PHASE3_ROADMAP.md) & [Phase 4](docs/PHASE4_ROADMAP.md) Roadmaps — Completed milestones and active frontiers (GPU TMR wafer & `PDK-2` GDSII tapeout).
 - [M1 Specification](docs/M1_SPEC.md), [Verilog Examples](examples/verilog/) & [Changelog](CHANGELOG.md) — Original design spec, RTL examples, and detailed release notes.
 
