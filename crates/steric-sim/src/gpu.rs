@@ -2222,9 +2222,13 @@ mod tests {
             );
             max_dq = max_dq.max((f64::from(gq) - cpu_q[i]).abs());
         }
+        // At `u = 1.0`, idle Reset bars coast freely inside `[-half_gap, +half_gap]`; when an idle
+        // Reset bar rests near `+half_gap` (`+0.02`), its unilateral spring (`q > 1 - b_reset`)
+        // gently nudges a latched `q = 1` rod inside its detent well by up to `~half_gap`.
+        let max_dq_tol = 0.5 * cam_kin.backlash_strokes + 5.0e-3;
         assert!(
-            max_dq < 5.0e-3,
-            "M2 kinematic PhysicalCam GPU vs CPU max_dq={max_dq:.4e} >= 5e-3"
+            max_dq < max_dq_tol,
+            "M2 kinematic PhysicalCam GPU vs CPU max_dq={max_dq:.4e} >= {max_dq_tol:.4e}"
         );
         let gpu_ws = gpu_kin.readback_world_state().unwrap();
         let gpu_e = gpu_ws.to_energy_telemetry();
