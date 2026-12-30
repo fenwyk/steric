@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **Migrated all desktop file/folder dialogs in `steric-app` onto non-blocking `lumina::FileDialog::present_*` (`crates/steric-app/Cargo.toml`, `crates/steric-app/src/platform_io.rs`, `crates/steric-app/src/main.rs`):** dropped the direct synchronous `rfd` dependency in favor of `lumina/desktop`'s non-blocking `FileDialog::present_*` sheets/dialogs (delivering results back onto the UI thread via `drain_async_tasks()`), preventing the macOS `winit#3992` `runModal()` event-handler re-entrancy abort and keeping the 3D CAD viewport responsive on macOS, Linux, and Windows while file pickers are open.
+
 ### Added
 - **Level-2 M4 3D Cam-Lobe Wedge/Jam Heatmap & Matched Shaped Dwell-Cam STL Export (`steric-eda`, `steric-sim`, `steric-app`)**:
   - Upgraded `plate_camshaft.stl` in `export_split_plates_stl` (`crates/steric-eda/src/export.rs`) from circular eccentric disks to closed 2-manifold **shaped raised-cosine dwell-cam lobes** (`write_shaped_dwell_cam_z_stl`) contoured to each phase's exact `ClockSchedule` lift curve and `CamFollowerSpec::base_radius_strokes`, paired with matching backlash-cleared desmodromic Scotch-yoke follower forks (`2 * R_outer + backlash_mm`) and updated `compute_split_plate_bom` footprints.

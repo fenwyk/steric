@@ -1,19 +1,21 @@
 //! Cross-platform file open and export helpers for `steric-app`.
 //!
-//! Uses native `rfd` dialogs + `std::fs` on desktop targets, and HTML `<input type="file">`,
-//! `FileReader`, and `Blob` download anchors on `wasm32-unknown-unknown` (packaging multi-plate
-//! split STL exports into a single standard uncompressed `.zip` archive so browsers never block
-//! rapid multi-file downloads).
+//! Uses non-blocking [`lumina::FileDialog`] (`present_*`) sheets/dialogs + `std::fs` on desktop
+//! targets, and HTML `<input type="file">`, `FileReader`, and `Blob` download anchors on
+//! `wasm32-unknown-unknown` (packaging multi-plate split STL exports into a single standard
+//! uncompressed `.zip` archive so browsers never block rapid multi-file downloads).
 
 /// Opens a `.json` circuit file and delivers `Ok((filename, raw_json))` or `Err(message)` to
-/// `on_result`. Calling on cancel does not invoke `on_result`.
+/// `on_result`. Cancelling does not invoke `on_result`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_json_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open steric Circuit JSON")
-        .add_filter("steric Circuit JSON", &["json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Open steric Circuit JSON")
+        .filter(lumina::FileFilter::new("steric Circuit JSON", &["json"]));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -23,7 +25,7 @@ pub fn open_json_file(on_result: impl FnOnce(Result<(String, String), String>) +
             Ok(raw) => on_result(Ok((fname, raw))),
             Err(err) => on_result(Err(err.to_string())),
         }
-    }
+    });
 }
 
 /// Opens a browser `<input type="file" accept=".json">` picker and invokes `on_result` once the
@@ -107,125 +109,135 @@ pub fn open_json_file(on_result: impl FnOnce(Result<(String, String), String>) +
     input.click();
 }
 
-/// Saves a binary file (e.g. `.gds`) to disk on desktop or triggers a browser Blob download on
-/// `wasm32`. Returns `Ok(Some(saved_label))` on save, `Ok(None)` if cancelled.
-///
-/// # Errors
-/// Returns an error string if writing or creating the browser download fails.
+/// Saves a binary file (e.g. `.gds`) to disk via a non-blocking dialog on desktop, or triggers a
+/// browser Blob download on `wasm32`. Delivers `Ok(Some(saved_label))` on save, `Ok(None)` on
+/// cancel, or `Err(message)` on I/O failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_binary_file(
     title: &str,
     default_name: &str,
-    filter_label: &str,
-    ext: &str,
+    filter_label: &'static str,
+    exts: &'static [&'static str],
     _mime: &str,
-    bytes: &[u8],
-) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title(title)
-        .set_file_name(default_name)
-        .add_filter(filter_label, &[ext])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok(Some(name))
+    bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let default_owned = default_name.to_owned();
+    let cfg = lumina::FileDialogConfig::new()
+        .title(title)
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new(filter_label, exts));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        match std::fs::write(&path, bytes) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map_or(default_owned, str::to_owned);
+                on_result(Ok(Some(name)));
+            }
+            Err(e) => on_result(Err(e.to_string())),
+        }
+    });
 }
 
 /// Triggers a browser Blob download of raw binary `bytes` with filename `default_name`.
-///
-/// # Errors
-/// Returns an error string if browser DOM/Blob APIs fail.
 #[cfg(target_arch = "wasm32")]
 pub fn save_binary_file(
     _title: &str,
     default_name: &str,
-    _filter_label: &str,
-    _ext: &str,
+    _filter_label: &'static str,
+    _exts: &'static [&'static str],
     mime: &str,
-    bytes: &[u8],
-) -> Result<Option<String>, String> {
-    trigger_browser_download(default_name, mime, bytes)?;
-    Ok(Some(default_name.to_owned()))
+    bytes: Vec<u8>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = trigger_browser_download(default_name, mime, &bytes)
+        .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
-/// Saves a text document (`.stl`, `.csv`, `.json`, `.svg`) to disk on desktop or triggers a browser Blob
-/// download on `wasm32`. Returns `Ok(Some(saved_label))` on save, `Ok(None)` if cancelled.
-///
-/// # Errors
-/// Returns an error string if writing or creating the browser download fails.
+/// Saves a text document (`.stl`, `.csv`, `.json`, `.svg`) to disk via a non-blocking dialog on
+/// desktop, or triggers a browser Blob download on `wasm32`. Delivers `Ok(Some(saved_label))` on
+/// save, `Ok(None)` on cancel, or `Err(message)` on I/O failure.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_text_file(
     title: &str,
     default_name: &str,
-    filter_label: &str,
-    ext: &str,
+    filter_label: &'static str,
+    exts: &'static [&'static str],
     _mime: &str,
-    content: &str,
-) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title(title)
-        .set_file_name(default_name)
-        .add_filter(filter_label, &[ext])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok(Some(name))
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let default_owned = default_name.to_owned();
+    let cfg = lumina::FileDialogConfig::new()
+        .title(title)
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new(filter_label, exts));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        match std::fs::write(&path, content) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map_or(default_owned, str::to_owned);
+                on_result(Ok(Some(name)));
+            }
+            Err(e) => on_result(Err(e.to_string())),
+        }
+    });
 }
 
 /// Triggers a browser Blob download of `content` with filename `default_name`.
-///
-/// # Errors
-/// Returns an error string if browser DOM/Blob APIs fail.
 #[cfg(target_arch = "wasm32")]
 pub fn save_text_file(
     _title: &str,
     default_name: &str,
-    _filter_label: &str,
-    _ext: &str,
+    _filter_label: &'static str,
+    _exts: &'static [&'static str],
     mime: &str,
-    content: &str,
-) -> Result<Option<String>, String> {
-    trigger_browser_download(default_name, mime, content.as_bytes())?;
-    Ok(Some(default_name.to_owned()))
+    content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = trigger_browser_download(default_name, mime, content.as_bytes())
+        .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
-/// Saves a set of flat-bed split STL plates: writes individual `.stl` files to a chosen folder on
-/// desktop, or downloads a single clean `.zip` archive containing all plates on `wasm32`.
-///
-/// # Errors
-/// Returns an error string if writing or browser download fails.
+/// Saves a set of flat-bed split STL plates: writes individual `.stl` files to a chosen folder via
+/// a non-blocking picker on desktop, or downloads a single clean `.zip` archive on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_split_plates(
     _base_name: &str,
-    plates: &[(String, String)],
-) -> Result<Option<String>, String> {
-    let Some(dir) = rfd::FileDialog::new()
-        .set_title("Choose Folder for Flat-Bed Split-Plate STLs")
-        .pick_folder()
-    else {
-        return Ok(None);
-    };
-    let mut written = 0usize;
-    for (fname, content) in plates {
-        let path = dir.join(fname);
-        std::fs::write(&path, content).map_err(|e| format!("Failed writing {fname}: {e}"))?;
-        written += 1;
-    }
-    Ok(Some(format!("{written} flat-bed STL plates")))
+    plates: Vec<(String, String)>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let cfg = lumina::FileDialogConfig::new().title("Choose Folder for Flat-Bed Split-Plate STLs");
+    lumina::FileDialog::present_open_directory(cfg, move |dir| {
+        let Some(dir) = dir else {
+            on_result(Ok(None));
+            return;
+        };
+        let mut written = 0usize;
+        for (fname, content) in plates {
+            let path = dir.join(&fname);
+            if let Err(e) = std::fs::write(&path, content) {
+                on_result(Err(format!("Failed writing {fname}: {e}")));
+                return;
+            }
+            written += 1;
+        }
+        on_result(Ok(Some(format!("{written} flat-bed STL plates"))));
+    });
 }
 
 /// Opens a `.steric` project file (delivering `(path_opt, filename, raw_json)`).
@@ -233,11 +245,16 @@ pub fn save_split_plates(
 pub fn open_project_file(
     on_result: impl FnOnce(Result<(Option<std::path::PathBuf>, String, String), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Open steric Project (.steric)")
-        .add_filter("steric Project", &["steric", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Open steric Project (.steric)")
+        .filter(lumina::FileFilter::new(
+            "steric Project",
+            &["steric", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -247,7 +264,7 @@ pub fn open_project_file(
             Ok(raw) => on_result(Ok((Some(path), fname, raw))),
             Err(err) => on_result(Err(err.to_string())),
         }
-    }
+    });
 }
 
 /// Opens a `.steric` project file via browser `<input type="file">`.
@@ -261,58 +278,63 @@ pub fn open_project_file(
     });
 }
 
-/// Saves a `.steric` project JSON file, returning `(path_opt, filename)` on desktop or triggering
-/// a browser download on `wasm32`.
-///
-/// # Errors
-/// Returns an error string if writing or creating the browser download fails.
+/// Saves a `.steric` project JSON file, delivering `(path_opt, filename)` on desktop via a
+/// non-blocking save dialog or triggering a browser download on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_project_file(
     default_name: &str,
-    content: &str,
-) -> Result<Option<(Option<std::path::PathBuf>, String)>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Save steric Project (.steric)")
-        .set_file_name(default_name)
-        .add_filter("steric Project", &["steric"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    std::fs::write(&path, content).map_err(|e| e.to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok(Some((Some(path), name)))
+    content: String,
+    on_result: impl FnOnce(Result<Option<(Option<std::path::PathBuf>, String)>, String>) + 'static,
+) {
+    let default_owned = default_name.to_owned();
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Save steric Project (.steric)")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("steric Project", &["steric"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        match std::fs::write(&path, content) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map_or(default_owned, str::to_owned);
+                on_result(Ok(Some((Some(path), name))));
+            }
+            Err(e) => on_result(Err(e.to_string())),
+        }
+    });
 }
 
 /// Triggers a browser download of a `.steric` project JSON bundle on `wasm32`.
-///
-/// # Errors
-/// Returns an error string if browser DOM/Blob APIs fail.
 #[cfg(target_arch = "wasm32")]
 pub fn save_project_file(
     default_name: &str,
-    content: &str,
-) -> Result<Option<(Option<std::path::PathBuf>, String)>, String> {
-    trigger_browser_download(default_name, "application/json", content.as_bytes())?;
-    Ok(Some((None, default_name.to_owned())))
+    content: String,
+    on_result: impl FnOnce(Result<Option<(Option<std::path::PathBuf>, String)>, String>) + 'static,
+) {
+    let res = trigger_browser_download(default_name, "application/json", content.as_bytes())
+        .map(|()| Some((None, default_name.to_owned())));
+    on_result(res);
 }
 
 /// Opens an HDL or reversible program source file (`.v`, `.janus`, `.pasm`, `.txt`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_source_file(
     title: &str,
-    exts: &[&str],
+    exts: &'static [&'static str],
     on_result: impl FnOnce(Result<(String, String), String>) + 'static,
 ) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title(title)
-        .add_filter("Source File", exts)
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title(title)
+        .filter(lumina::FileFilter::new("Source File", exts));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let fname = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -322,33 +344,38 @@ pub fn open_source_file(
             Ok(raw) => on_result(Ok((fname, raw))),
             Err(err) => on_result(Err(err.to_string())),
         }
-    }
+    });
 }
 
 /// Opens a source text file via browser `<input type="file">`.
 #[cfg(target_arch = "wasm32")]
 pub fn open_source_file(
     _title: &str,
-    _exts: &[&str],
+    _exts: &'static [&'static str],
     on_result: impl FnOnce(Result<(String, String), String>) + 'static,
 ) {
     open_json_file(on_result);
 }
 
-/// Opens a custom Lumina theme file (`.toml` or `.json`), returning `(display_or_path, contents)`.
+/// Opens a custom Lumina theme file (`.toml` or `.json`), delivering `(display_or_path, contents)`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) + 'static) {
-    if let Some(path) = rfd::FileDialog::new()
-        .set_title("Load Custom Theme File")
-        .add_filter("Lumina Theme (TOML / JSON)", &["toml", "json"])
-        .pick_file()
-    {
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Load Custom Theme File")
+        .filter(lumina::FileFilter::new(
+            "Lumina Theme (TOML / JSON)",
+            &["toml", "json"],
+        ));
+    lumina::FileDialog::present_open_file(cfg, move |path| {
+        let Some(path) = path else {
+            return;
+        };
         let display_path = path.display().to_string();
         match std::fs::read_to_string(&path) {
             Ok(raw) => on_result(Ok((display_path, raw))),
             Err(err) => on_result(Err(format!("Could not read theme file: {err}"))),
         }
-    }
+    });
 }
 
 /// Opens a custom Lumina theme file via browser `<input type="file">` on `wasm32`.
@@ -431,64 +458,67 @@ pub fn open_theme_file(on_result: impl FnOnce(Result<(String, String), String>) 
     input.click();
 }
 
-/// Saves the active theme as a `.theme.toml` or `.theme.json` starter file.
-///
-/// # Errors
-/// Returns a plain-language error string if serialization or writing fails.
+/// Saves the active theme as a `.theme.toml` or `.theme.json` starter file via a non-blocking
+/// save dialog on desktop, or triggers a browser download on `wasm32`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_theme_file(
     default_name: &str,
-    toml_content: &str,
-    json_content: &str,
-) -> Result<Option<String>, String> {
-    let Some(path) = rfd::FileDialog::new()
-        .set_title("Export Current Theme")
-        .set_file_name(default_name)
-        .add_filter("Lumina Theme (TOML)", &["toml"])
-        .add_filter("Lumina Theme (JSON)", &["json"])
-        .save_file()
-    else {
-        return Ok(None);
-    };
-    let is_json = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"));
-    let body = if is_json { json_content } else { toml_content };
-    std::fs::write(&path, body).map_err(|e| format!("Could not write theme file: {e}"))?;
-    let name = path
-        .file_name()
-        .and_then(|f| f.to_str())
-        .unwrap_or(default_name)
-        .to_owned();
-    Ok(Some(name))
+    toml_content: String,
+    json_content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let default_owned = default_name.to_owned();
+    let cfg = lumina::FileDialogConfig::new()
+        .title("Export Current Theme")
+        .default_name(default_name)
+        .filter(lumina::FileFilter::new("Lumina Theme (TOML)", &["toml"]))
+        .filter(lumina::FileFilter::new("Lumina Theme (JSON)", &["json"]));
+    lumina::FileDialog::present_save_file(cfg, move |path| {
+        let Some(path) = path else {
+            on_result(Ok(None));
+            return;
+        };
+        let is_json = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let body = if is_json { json_content } else { toml_content };
+        match std::fs::write(&path, body) {
+            Ok(()) => {
+                let name = path
+                    .file_name()
+                    .and_then(|f| f.to_str())
+                    .map_or(default_owned, str::to_owned);
+                on_result(Ok(Some(name)));
+            }
+            Err(e) => on_result(Err(format!("Could not write theme file: {e}"))),
+        }
+    });
 }
 
 /// Triggers a browser download of the active theme as TOML on `wasm32`.
-///
-/// # Errors
-/// Returns an error string if browser download APIs fail.
 #[cfg(target_arch = "wasm32")]
 pub fn save_theme_file(
     default_name: &str,
-    toml_content: &str,
-    _json_content: &str,
-) -> Result<Option<String>, String> {
-    trigger_browser_download(
+    toml_content: String,
+    _json_content: String,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let res = trigger_browser_download(
         default_name,
         "text/plain;charset=utf-8",
         toml_content.as_bytes(),
-    )?;
-    Ok(Some(default_name.to_owned()))
+    )
+    .map(|()| Some(default_name.to_owned()));
+    on_result(res);
 }
 
-/// Picks a destination directory for an Engineering Review Package on desktop (`None` on cancel).
+/// Picks a destination directory for an Engineering Review Package via a non-blocking folder
+/// picker on desktop (`None` on cancel).
 #[cfg(not(target_arch = "wasm32"))]
-#[must_use]
-pub fn pick_review_package_dir() -> Option<std::path::PathBuf> {
-    rfd::FileDialog::new()
-        .set_title("Choose Folder for Engineering Review Package")
-        .pick_folder()
+pub fn pick_review_package_dir(on_result: impl FnOnce(Option<std::path::PathBuf>) + 'static) {
+    let cfg = lumina::FileDialogConfig::new().title("Choose Folder for Engineering Review Package");
+    lumina::FileDialog::present_open_directory(cfg, on_result);
 }
 
 /// Downloads a self-contained `.zip` Engineering Review Package on `wasm32`.
@@ -507,18 +537,17 @@ pub fn download_review_package_zip(
 }
 
 /// Bundles flat-bed split STL plates into a single Store-mode `.zip` archive and downloads it.
-///
-/// # Errors
-/// Returns an error string if browser download APIs fail.
 #[cfg(target_arch = "wasm32")]
 pub fn save_split_plates(
     base_name: &str,
-    plates: &[(String, String)],
-) -> Result<Option<String>, String> {
-    let zip_bytes = build_store_zip(plates);
+    plates: Vec<(String, String)>,
+    on_result: impl FnOnce(Result<Option<String>, String>) + 'static,
+) {
+    let zip_bytes = build_store_zip(&plates);
     let zip_name = format!("{base_name}_split_plates.zip");
-    trigger_browser_download(&zip_name, "application/zip", &zip_bytes)?;
-    Ok(Some(format!("{zip_name} ({} plates)", plates.len())))
+    let res = trigger_browser_download(&zip_name, "application/zip", &zip_bytes)
+        .map(|()| Some(format!("{zip_name} ({} plates)", plates.len())));
+    on_result(res);
 }
 
 #[cfg(target_arch = "wasm32")]

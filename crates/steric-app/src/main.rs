@@ -2090,22 +2090,26 @@ fn save_cell_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
         (format!("{slug}.steric-cell"), cell.to_json_pretty())
     };
     match json_res {
-        Ok(json) => match platform_io::save_text_file(
-            "Save Reusable Mechanical Cell (.steric-cell)",
-            &default_name,
-            "steric Cell",
-            "steric-cell",
-            "application/json",
-            &json,
-        ) {
-            Ok(Some(saved)) => {
-                ui.toasts.success(format!("Saved cell {saved}"));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                ui.toasts.error(format!("Cell save failed: {err}"));
-            }
-        },
+        Ok(json) => {
+            let ui_cb = ui.clone();
+            platform_io::save_text_file(
+                "Save Reusable Mechanical Cell (.steric-cell)",
+                &default_name,
+                "steric Cell",
+                &["steric-cell"],
+                "application/json",
+                json,
+                move |res| match res {
+                    Ok(Some(saved)) => {
+                        ui_cb.toasts.success(format!("Saved cell {saved}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui_cb.toasts.error(format!("Cell save failed: {err}"));
+                    }
+                },
+            );
+        }
         Err(err) => {
             ui.toasts.error(err);
         }
@@ -2484,21 +2488,23 @@ fn save_project_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, fo
             return;
         }
     };
-    match platform_io::save_project_file(&default_name, &json) {
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::save_project_file(&default_name, json, move |res| match res {
         Ok(Some((_saved_path, fname))) => {
             #[cfg(not(target_arch = "wasm32"))]
             {
-                state.borrow_mut().active_project_path = _saved_path;
+                state_cb.borrow_mut().active_project_path = _saved_path;
             }
-            state.borrow_mut().playbook.explored_fab_or_export = true;
-            ui.toasts.success(format!("Saved project {fname}"));
-            ui.bump_hud();
+            state_cb.borrow_mut().playbook.explored_fab_or_export = true;
+            ui_cb.toasts.success(format!("Saved project {fname}"));
+            ui_cb.bump_hud();
         }
         Ok(None) => {}
         Err(err) => {
-            ui.toasts.error(format!("Save project failed: {err}"));
+            ui_cb.toasts.error(format!("Save project failed: {err}"));
         }
-    }
+    });
 }
 
 fn open_project_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
@@ -2538,25 +2544,29 @@ fn export_circuit_json_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbenc
         ui.toasts.error("Failed serializing CircuitSpec JSON");
         return;
     };
-    match platform_io::save_text_file(
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::save_text_file(
         "Export Circuit JSON",
         &fname,
         "steric Circuit JSON",
-        "json",
+        &["json"],
         "application/json",
-        &json,
-    ) {
-        Ok(Some(name)) => {
-            state.borrow_mut().playbook.explored_fab_or_export = true;
-            ui.toasts.success(format!("Exported {name}"));
-            ui.bump_hud();
-        }
-        Ok(None) => {}
-        Err(err) => {
-            ui.toasts
-                .error(format!("Circuit JSON export failed: {err}"));
-        }
-    }
+        json,
+        move |res| match res {
+            Ok(Some(name)) => {
+                state_cb.borrow_mut().playbook.explored_fab_or_export = true;
+                ui_cb.toasts.success(format!("Exported {name}"));
+                ui_cb.bump_hud();
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui_cb
+                    .toasts
+                    .error(format!("Circuit JSON export failed: {err}"));
+            }
+        },
+    );
 }
 
 fn export_review_package_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
@@ -2564,85 +2574,90 @@ fn export_review_package_action(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
 
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(dir) = platform_io::pick_review_package_dir() else {
-            return;
-        };
-        let (report, spec, opts) = {
-            let mut st = state.borrow_mut();
-            let title = st.circuit_title();
-            let spec = st.world.spec().clone();
-            let scale = st.world.scale();
-            let energy = st.world.energy();
-            let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
-            let res = energy.first_law_residual();
-            let fw_rec = matches!(
-                spec.clock.drive_mode,
-                ClockDriveMode::ResonantFlywheel { .. }
-            )
-            .then(|| energy.net_energy_recycled_fraction());
-            let report = generate_engineering_report(
-                &title,
-                &spec,
-                st.active_calibrated_material.as_ref(),
-                Some(diss_kt),
-                Some(res),
-                fw_rec,
-            );
-            let source = st.active_source_kind.map(|kind| {
-                let code = match kind {
-                    ProjectSourceKind::Verilog => ui.verilog_editor.snapshot().to_string(),
-                    ProjectSourceKind::PendulumAsm | ProjectSourceKind::Janus => {
-                        ui.pendulum_editor.snapshot().to_string()
-                    }
-                };
-                ProjectSource { kind, code }
-            });
-            let mut renders = ReviewRenderSnapshots::default();
-            let base_settings = st.settings;
-            let scrub = st.current_scrub_frame().cloned();
-            let st_ref = &mut *st;
-            if let Some(r) = st_ref.renderer.as_mut() {
-                let saved_cam = r.camera;
-                if let Ok((w, h, rgba)) =
-                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
-                {
-                    renders.perspective_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
-                }
-                r.camera.apply_preset(CameraPreset::Top, &spec);
-                if let Ok((w, h, rgba)) =
-                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
-                {
-                    renders.top_down_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
-                }
-                r.camera = saved_cam;
-                let mut exp_settings = base_settings;
-                exp_settings.explode_factor = 0.65;
-                exp_settings.build_plate_preview = false;
-                if let Ok((w, h, rgba)) =
-                    r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), exp_settings, 960, 600)
-                {
-                    renders.exploded_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
-                }
-                r.camera = saved_cam;
-            }
-            let opts = EngineeringPackageOptions {
-                include_pdk2_masks: true,
-                include_split_plates: include_plates,
-                source,
-                calibrated_material: st.active_calibrated_material.clone(),
-                renders,
+        let state_cb = Rc::clone(state);
+        let ui_cb = ui.clone();
+        platform_io::pick_review_package_dir(move |dir| {
+            let Some(dir) = dir else {
+                return;
             };
-            (report, spec, opts)
-        };
-        {
-            let mut st = state.borrow_mut();
-            st.playbook.explored_fab_or_export = true;
-            st.worker
-                .submit_engineering_package(dir, report, spec, opts);
-        }
-        ui.toasts
-            .info("Exporting engineering review package in background…");
-        ui.bump_hud();
+            let (report, spec, opts) = {
+                let mut st = state_cb.borrow_mut();
+                let title = st.circuit_title();
+                let spec = st.world.spec().clone();
+                let scale = st.world.scale();
+                let energy = st.world.energy();
+                let diss_kt = scale.energy_in_kt(energy.cumulative_dissipation, 300.0);
+                let res = energy.first_law_residual();
+                let fw_rec = matches!(
+                    spec.clock.drive_mode,
+                    ClockDriveMode::ResonantFlywheel { .. }
+                )
+                .then(|| energy.net_energy_recycled_fraction());
+                let report = generate_engineering_report(
+                    &title,
+                    &spec,
+                    st.active_calibrated_material.as_ref(),
+                    Some(diss_kt),
+                    Some(res),
+                    fw_rec,
+                );
+                let source = st.active_source_kind.map(|kind| {
+                    let code = match kind {
+                        ProjectSourceKind::Verilog => ui_cb.verilog_editor.snapshot().to_string(),
+                        ProjectSourceKind::PendulumAsm | ProjectSourceKind::Janus => {
+                            ui_cb.pendulum_editor.snapshot().to_string()
+                        }
+                    };
+                    ProjectSource { kind, code }
+                });
+                let mut renders = ReviewRenderSnapshots::default();
+                let base_settings = st.settings;
+                let scrub = st.current_scrub_frame().cloned();
+                let st_ref = &mut *st;
+                if let Some(r) = st_ref.renderer.as_mut() {
+                    let saved_cam = r.camera;
+                    if let Ok((w, h, rgba)) =
+                        r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
+                    {
+                        renders.perspective_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                    }
+                    r.camera.apply_preset(CameraPreset::Top, &spec);
+                    if let Ok((w, h, rgba)) =
+                        r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), base_settings, 960, 600)
+                    {
+                        renders.top_down_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                    }
+                    r.camera = saved_cam;
+                    let mut exp_settings = base_settings;
+                    exp_settings.explode_factor = 0.65;
+                    exp_settings.build_plate_preview = false;
+                    if let Ok((w, h, rgba)) =
+                        r.capture_view_rgba8(&st_ref.world, scrub.as_ref(), exp_settings, 960, 600)
+                    {
+                        renders.exploded_png = Some(steric_eda::encode_rgba8_png(w, h, &rgba));
+                    }
+                    r.camera = saved_cam;
+                }
+                let opts = EngineeringPackageOptions {
+                    include_pdk2_masks: true,
+                    include_split_plates: include_plates,
+                    source,
+                    calibrated_material: st.active_calibrated_material.clone(),
+                    renders,
+                };
+                (report, spec, opts)
+            };
+            {
+                let mut st = state_cb.borrow_mut();
+                st.playbook.explored_fab_or_export = true;
+                st.worker
+                    .submit_engineering_package(dir, report, spec, opts);
+            }
+            ui_cb
+                .toasts
+                .info("Exporting engineering review package in background…");
+            ui_cb.bump_hud();
+        });
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -3744,35 +3759,39 @@ fn export_stl_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, spli
     if split_plates {
         let plates_map = export_split_plates_stl(&spec, opts);
         let plates: Vec<(String, String)> = plates_map.into_iter().collect();
-        match platform_io::save_split_plates(&base_name, &plates) {
+        let state_cb = Rc::clone(state);
+        let ui_cb = ui.clone();
+        platform_io::save_split_plates(&base_name, plates, move |res| match res {
             Ok(Some(desc)) => {
-                state.borrow_mut().playbook.explored_fab_or_export = true;
-                ui.toasts.success(format!("Exported {desc}"));
-                ui.bump_hud();
+                state_cb.borrow_mut().playbook.explored_fab_or_export = true;
+                ui_cb.toasts.success(format!("Exported {desc}"));
+                ui_cb.bump_hud();
             }
             Ok(None) => {}
             Err(err) => {
-                ui.toasts.error(format!("STL export failed: {err}"));
+                ui_cb.toasts.error(format!("STL export failed: {err}"));
             }
-        }
+        });
     } else {
         let stl = export_printable_assembly_stl(&spec, None, opts);
-        match platform_io::save_text_file(
+        let ui_cb = ui.clone();
+        platform_io::save_text_file(
             "Export Printable Assembly STL",
             &default_name,
             "STL Mesh",
-            "stl",
+            &["stl"],
             "model/stl",
-            &stl,
-        ) {
-            Ok(Some(name)) => {
-                ui.toasts.success(format!("Exported {name}"));
-            }
-            Ok(None) => {}
-            Err(err) => {
-                ui.toasts.error(format!("STL export failed: {err}"));
-            }
-        }
+            stl,
+            move |res| match res {
+                Ok(Some(name)) => {
+                    ui_cb.toasts.success(format!("Exported {name}"));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    ui_cb.toasts.error(format!("STL export failed: {err}"));
+                }
+            },
+        );
     }
 }
 
@@ -3797,24 +3816,28 @@ fn export_clearance_coupon_action(state: &Rc<RefCell<WorkbenchState>>, ui: &Work
         ..StlExportOptions::default()
     };
     let stl = export_clearance_coupon_stl(opts);
-    match platform_io::save_text_file(
+    let state_cb = Rc::clone(state);
+    let ui_cb = ui.clone();
+    platform_io::save_text_file(
         "Export 0.15 / 0.25 / 0.35 mm Clearance Coupon STL",
         "plate_clearance_coupon.stl",
         "STL Mesh",
-        "stl",
+        &["stl"],
         "model/stl",
-        &stl,
-    ) {
-        Ok(Some(name)) => {
-            state.borrow_mut().playbook.explored_fab_or_export = true;
-            ui.toasts
-                .success(format!("Exported {name} (15-min printer gauge)"));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            ui.toasts.error(format!("Coupon export failed: {err}"));
-        }
-    }
+        stl,
+        move |res| match res {
+            Ok(Some(name)) => {
+                state_cb.borrow_mut().playbook.explored_fab_or_export = true;
+                ui_cb
+                    .toasts
+                    .success(format!("Exported {name} (15-min printer gauge)"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui_cb.toasts.error(format!("Coupon export failed: {err}"));
+            }
+        },
+    );
 }
 
 fn run_jam_margin_sweep_action(
@@ -3966,23 +3989,26 @@ fn export_assembly_guide_action(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbe
         ..StlExportOptions::default()
     };
     let md = format_assembly_guide_md(&spec, opts);
-    match platform_io::save_text_file(
+    let ui_cb = ui.clone();
+    platform_io::save_text_file(
         "Export Step-by-Step Assembly Guide",
         &format!("{base_name}_ASSEMBLY_GUIDE.md"),
         "Markdown Document",
-        "md",
+        &["md"],
         "text/markdown",
-        &md,
-    ) {
-        Ok(Some(name)) => {
-            ui.toasts.success(format!("Exported {name}"));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            ui.toasts
-                .error(format!("Assembly guide export failed: {err}"));
-        }
-    }
+        md,
+        move |res| match res {
+            Ok(Some(name)) => {
+                ui_cb.toasts.success(format!("Exported {name}"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui_cb
+                    .toasts
+                    .error(format!("Assembly guide export failed: {err}"));
+            }
+        },
+    );
 }
 
 fn capture_ab_run_action(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, slot_b: bool) {
@@ -4266,22 +4292,24 @@ fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
             return;
         }
     };
-    match platform_io::save_binary_file(
+    let ui_cb = ui.clone();
+    platform_io::save_binary_file(
         "Export PDK-2 Binary GDSII Mask",
         &default_name,
         "GDSII Stream",
-        "gds",
+        &["gds"],
         "application/octet-stream",
-        &gds_bytes,
-    ) {
-        Ok(Some(name)) => {
-            ui.toasts.success(format!("Exported {name} ({summary})"));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            ui.toasts.error(format!("GDSII export failed: {err}"));
-        }
-    }
+        gds_bytes,
+        move |res| match res {
+            Ok(Some(name)) => {
+                ui_cb.toasts.success(format!("Exported {name} ({summary})"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui_cb.toasts.error(format!("GDSII export failed: {err}"));
+            }
+        },
+    );
 }
 
 fn export_svg_mask_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
@@ -4294,22 +4322,24 @@ fn export_svg_mask_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
     let mut opts = GdsiiExportOptions::for_spec(&spec);
     opts.stack = stack;
     let svg = export_pdk2_svg_masks(&spec, opts);
-    match platform_io::save_text_file(
+    let ui_cb = ui.clone();
+    platform_io::save_text_file(
         "Export PDK-2 Multi-Layer SVG Mask",
         &default_name,
         "SVG Vector Mask",
-        "svg",
+        &["svg"],
         "image/svg+xml",
-        &svg,
-    ) {
-        Ok(Some(name)) => {
-            ui.toasts.success(format!("Exported {name}"));
-        }
-        Ok(None) => {}
-        Err(err) => {
-            ui.toasts.error(format!("SVG mask export failed: {err}"));
-        }
-    }
+        svg,
+        move |res| match res {
+            Ok(Some(name)) => {
+                ui_cb.toasts.success(format!("Exported {name}"));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                ui_cb.toasts.error(format!("SVG mask export failed: {err}"));
+            }
+        },
+    );
 }
 
 fn set_build_plate_preview(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi, enabled: bool) {
@@ -4479,15 +4509,16 @@ fn export_current_theme_action(ui: &WorkbenchUi) {
             return;
         }
     };
-    match platform_io::save_theme_file("steric.theme.toml", &toml, &json) {
+    let ui_cb = ui.clone();
+    platform_io::save_theme_file("steric.theme.toml", toml, json, move |res| match res {
         Ok(Some(name)) => {
-            ui.toasts.success(format!("Exported theme to {name}"));
+            ui_cb.toasts.success(format!("Exported theme to {name}"));
         }
         Ok(None) => {}
         Err(err) => {
-            ui.toasts.error(err);
+            ui_cb.toasts.error(err);
         }
-    }
+    });
 }
 
 fn preferences_callbacks(
@@ -9882,22 +9913,24 @@ fn build_verilog_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi
         })),
         on_save_file: Rc::new(clone!([ui], move || {
             let src = ui.verilog_editor.snapshot().to_string();
-            match platform_io::save_text_file(
+            let ui_cb = ui.clone();
+            platform_io::save_text_file(
                 "Save Verilog RTL",
                 "design.v",
                 "Verilog RTL",
-                "v",
+                &["v"],
                 "text/plain",
-                &src,
-            ) {
-                Ok(Some(name)) => {
-                    ui.toasts.success(format!("Saved {name}"));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    ui.toasts.error(format!("Save failed: {err}"));
-                }
-            }
+                src,
+                move |res| match res {
+                    Ok(Some(name)) => {
+                        ui_cb.toasts.success(format!("Saved {name}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui_cb.toasts.error(format!("Save failed: {err}"));
+                    }
+                },
+            );
         })),
     })
 }
@@ -10007,28 +10040,30 @@ fn build_pendulum_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchU
         })),
         on_save_file: Rc::new(clone!([ui], move || {
             let is_janus = ui.pendulum_lang_sig.get_untracked() == 1;
-            let (fname, ext) = if is_janus {
-                ("program.janus", "janus")
+            let (fname, exts): (&str, &'static [&'static str]) = if is_janus {
+                ("program.janus", &["janus"])
             } else {
-                ("program.pasm", "pasm")
+                ("program.pasm", &["pasm"])
             };
             let src = ui.pendulum_editor.snapshot().to_string();
-            match platform_io::save_text_file(
+            let ui_cb = ui.clone();
+            platform_io::save_text_file(
                 "Save Reversible Source",
                 fname,
                 "Reversible Source",
-                ext,
+                exts,
                 "text/plain",
-                &src,
-            ) {
-                Ok(Some(name)) => {
-                    ui.toasts.success(format!("Saved {name}"));
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    ui.toasts.error(format!("Save failed: {err}"));
-                }
-            }
+                src,
+                move |res| match res {
+                    Ok(Some(name)) => {
+                        ui_cb.toasts.success(format!("Saved {name}"));
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        ui_cb.toasts.error(format!("Save failed: {err}"));
+                    }
+                },
+            );
         })),
     })
 }
@@ -10767,22 +10802,24 @@ fn build_drawer_analysis_body(
                     return;
                 }
                 let csv = adiabatic_sweep_to_csv(&pts);
-                match platform_io::save_text_file(
+                let ui_cb = ui.clone();
+                platform_io::save_text_file(
                     "Export Adiabatic Sweep CSV",
                     "steric_adiabatic_sweep.csv",
                     "CSV Table",
-                    "csv",
+                    &["csv"],
                     "text/csv",
-                    &csv,
-                ) {
-                    Ok(Some(name)) => {
-                        ui.toasts.success(format!("Exported {name}"));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        ui.toasts.error(format!("CSV export failed: {err}"));
-                    }
-                }
+                    csv,
+                    move |res| match res {
+                        Ok(Some(name)) => {
+                            ui_cb.toasts.success(format!("Exported {name}"));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            ui_cb.toasts.error(format!("CSV export failed: {err}"));
+                        }
+                    },
+                );
             })),
             on_run_thermal: Box::new(clone!([state, ui], move || {
                 submit_thermal_sweep(&state, &ui);
@@ -10793,22 +10830,24 @@ fn build_drawer_analysis_body(
                     return;
                 }
                 let csv = thermal_sweep_to_csv(&pts);
-                match platform_io::save_text_file(
+                let ui_cb = ui.clone();
+                platform_io::save_text_file(
                     "Export Thermal Stability CSV",
                     "steric_thermal_sweep.csv",
                     "CSV Table",
-                    "csv",
+                    &["csv"],
                     "text/csv",
-                    &csv,
-                ) {
-                    Ok(Some(name)) => {
-                        ui.toasts.success(format!("Exported {name}"));
-                    }
-                    Ok(None) => {}
-                    Err(err) => {
-                        ui.toasts.error(format!("CSV export failed: {err}"));
-                    }
-                }
+                    csv,
+                    move |res| match res {
+                        Ok(Some(name)) => {
+                            ui_cb.toasts.success(format!("Exported {name}"));
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            ui_cb.toasts.error(format!("CSV export failed: {err}"));
+                        }
+                    },
+                );
             })),
             on_toggle_build_plate: Box::new(clone!([state, ui], move || {
                 let next = !ui.build_plate_preview.get_untracked();
