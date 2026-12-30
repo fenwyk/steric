@@ -663,7 +663,11 @@ fn finalize_part1(@builtin(local_invocation_id) lid: vec3<u32>) {
                     let v_visc = select(v_old * sim_p.cam_visc_c, v_old, sim_p.cam_is_conservative != 0u);
                     let f_perp = f_n * bar.tan_alpha;
                     let speed = abs(v_visc);
-                    let mu_eff = mu_k + (mu_s - mu_k) * exp(-speed / v_reg);
+                    // Clamp `speed / v_reg` to 20.0 before `exp`/`tanh`: `exp(-20) < f32::EPSILON`
+                    // and `tanh(20) == 1.0_f32`, while preventing Apple Metal fast-math `tanh(x)`
+                    // from overflowing `exp(2x)` to `NaN` for `x > 44.36` (`speed > 0.887`).
+                    let x_reg = min(speed / v_reg, 20.0);
+                    let mu_eff = mu_k + (mu_s - mu_k) * exp(-x_reg);
                     let f_fric_max = max(mu_eff * f_perp, 0.0);
                     let dv_max = f_fric_max * sim_p.dt * bar.inv_mass;
 
@@ -673,7 +677,7 @@ fn finalize_part1(@builtin(local_invocation_id) lid: vec3<u32>) {
                         v_new = 0.0;
                     } else if speed > 0.0 {
                         bar.stuck = 0u;
-                        let dv = dv_max * tanh(speed / v_reg);
+                        let dv = dv_max * tanh(x_reg);
                         v_new = sign(v_visc) * max(speed - dv, 0.0);
                     } else {
                         bar.stuck = 0u;

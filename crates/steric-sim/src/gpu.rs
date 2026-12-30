@@ -2359,6 +2359,62 @@ mod tests {
         );
         assert!(gpu_wedge.set_clock_train_mode(ClockTrainPhysicsMode::IdealSpring));
         assert!(!gpu_wedge.is_physical_clock_train());
+
+        // Case E: High-speed (`|bar.v| > 0.9`, `speed / v_reg > 45`) multi-workgroup (`wg = 16`,
+        // `scale > 1.0`) PhysicalCam + Flywheel parity against the f64 CPU oracle. Guards against
+        // fast-math `tanh(x)` overflow (`exp(2x)` -> NaN on Apple Metal for `x > 44.36`), which
+        // previously zeroed bar velocity mid-swing and inflated cam dissipation by 4.7x.
+        let hs_lanes: Vec<bool> = (0..256).map(|i| (i % 3) != 0).collect();
+        let mut hs_spec =
+            build_reversible_pipelined_ring(MaterialPreset::DiamondNm, &hs_lanes, 48.0, true);
+        if let Regime::Nanoscale { temp_k, .. } = &mut hs_spec.regime {
+            *temp_k = 0.0;
+        }
+        hs_spec.dt_reduced = 0.004;
+        hs_spec.clock = hs_spec
+            .clock
+            .with_drive_mode(ClockDriveMode::resonant_flywheel_reduced(
+                hs_spec.scale,
+                1.0e9,
+                1.0e6,
+                48.0,
+                2.0e5,
+            ))
+            .with_train_mode(ClockTrainPhysicsMode::PhysicalCamLumped(
+                CamFollowerSpec::diamond_default(),
+            ));
+        let mut cpu_hs = SimWorld::new(hs_spec.clone(), 2026).unwrap();
+        cpu_hs.set_trace_recording(0, 1);
+        cpu_hs.step_n(500);
+        let mut gpu_hs = GpuSimWorld::new_headless(hs_spec, 2026).unwrap();
+        gpu_hs.step_n(500);
+
+        let hs_ws = gpu_hs.readback_world_state().unwrap();
+        let hs_gpu_diag = hs_ws.to_clock_train_diagnostics(true);
+        let hs_cpu_diag = cpu_hs.clock_train_diagnostics();
+        let hs_cpu_bars = cpu_hs.clock_bar_displacements().unwrap();
+        let hs_gpu_bars = hs_ws.phase_bar_displacements();
+        for p in 0..8 {
+            assert!(
+                (f64::from(hs_gpu_bars[p]) - f64::from(hs_cpu_bars[p])).abs() < 1.0e-3,
+                "M2 high-speed bar {p} mismatch: gpu={} cpu={}",
+                hs_gpu_bars[p],
+                hs_cpu_bars[p]
+            );
+        }
+        assert!(
+            (hs_gpu_diag.peak_skew_strokes - hs_cpu_diag.peak_skew_strokes).abs() < 1.0e-3,
+            "M2 high-speed peak_skew mismatch: gpu={:.6} cpu={:.6}",
+            hs_gpu_diag.peak_skew_strokes,
+            hs_cpu_diag.peak_skew_strokes
+        );
+        let hs_cpu_diss = cpu_hs.energy().clock_train_dissipation;
+        let hs_gpu_diss = f64::from(hs_ws.clock_train_dissipation);
+        let hs_diss_rel = (hs_gpu_diss - hs_cpu_diss).abs() / hs_cpu_diss.abs().max(1.0e-3);
+        assert!(
+            hs_diss_rel < 5.0e-3,
+            "M2 high-speed cam_train_dissipation mismatch: gpu={hs_gpu_diss:.5} cpu={hs_cpu_diss:.5} (rel={hs_diss_rel:.3e})"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2411,15 +2467,23 @@ mod tests {
             "contacts={}",
             ws.active_contacts
         );
+        // True f64 CPU oracle gives cam_diss ~= 87.6 (4.7x lower than the old Metal tanh-NaN bug).
         assert!(
-            ws.clock_train_dissipation > 0.0 && ws.clock_train_dissipation.is_finite(),
-            "expected positive cam-train friction on 100k fabric, got {}",
+            ws.clock_train_dissipation.is_finite()
+                && ws.clock_train_dissipation > 10.0
+                && ws.clock_train_dissipation < 200.0,
+            "unexpected cam-train friction on 100k fabric: {}",
             ws.clock_train_dissipation
         );
         assert_eq!(diag.wedge_steps, 0);
+        // With `k_cam / sum_k = 3.0` on a 50%-blocked dual-rail fabric initialized at unloaded
+        // `b(0) = 1.0`, analytical undamped step-response overshoot is `~0.2625` strokes (matching
+        // both the f64 CPU oracle and Vulkan/Metal GPU).
         assert!(
-            diag.peak_skew_strokes.is_finite() && diag.peak_skew_strokes < 0.25,
-            "unexpectedly high clock bar skew on 100k fabric: {}",
+            diag.peak_skew_strokes.is_finite()
+                && diag.peak_skew_strokes > 0.05
+                && diag.peak_skew_strokes < 0.30,
+            "unexpected clock bar skew on 100k fabric: {}",
             diag.peak_skew_strokes
         );
         eprintln!(

@@ -6,12 +6,7 @@ db-path = "~/.cargo/advisory-db"
 db-urls = ["https://github.com/rustsec/advisory-db"]
 unmaintained = "workspace"
 yanked = "warn"
-ignore = [
-    # zbus 5.x D-Bus unknown-header-field DoS (fixed in zbus 6.0): transitive
-    # via lumina-engine, accesskit_unix / atspi, and rfd / ashpd (all still
-    # require zbus ^5); revisit once upstream migrates to zbus 6.
-    { id = "RUSTSEC-2026-0724", reason = "Transitive zbus 5.x via lumina-engine, accesskit_unix / atspi, and rfd / ashpd (latest releases still pin zbus ^5); no upstream zbus 6 migration yet" },
-]
+ignore = []
 
 [licenses]
 allow = [
