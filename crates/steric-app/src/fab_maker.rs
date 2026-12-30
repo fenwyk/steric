@@ -916,6 +916,7 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
 
     // Left column: Honest PDK-2 Foundry Process Stack & 2D Inter-Polygon Overlap Audit.
     let on_multi = Rc::clone(&cb.on_select_pdk2_stack);
+    let on_mumps = Rc::clone(&cb.on_select_pdk2_stack);
     let on_soi = Rc::clone(&cb.on_select_pdk2_stack);
     let on_gds = Rc::clone(&cb.on_export_gdsii);
     let on_svg = Rc::clone(&cb.on_export_svg_masks);
@@ -949,7 +950,7 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
         .fill_width(),
         with_control_size(ControlSize::Small, || {
             hstack([
-                button("Multi-Poly (POLY1/POLY2/METAL)")
+                button("Multi-Poly (1/6/7)")
                     .variant(if snap.pdk2_stack == Pdk2ProcessStack::MultiPolySurface {
                         ButtonVariant::Primary
                     } else {
@@ -958,7 +959,16 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
                     .build()
                     .on_click(move || on_multi(Pdk2ProcessStack::MultiPolySurface))
                     .key("pdk2-stack-multipoly-btn"),
-                button("Planar SOI (1/0 Only)")
+                button("PolyMUMPs (45/49/51)")
+                    .variant(if snap.pdk2_stack == Pdk2ProcessStack::PolyMumps {
+                        ButtonVariant::Primary
+                    } else {
+                        ButtonVariant::Secondary
+                    })
+                    .build()
+                    .on_click(move || on_mumps(Pdk2ProcessStack::PolyMumps))
+                    .key("pdk2-stack-polymumps-btn"),
+                button("Planar SOI (1/0)")
                     .variant(if snap.pdk2_stack == Pdk2ProcessStack::PlanarSoi {
                         ButtonVariant::Primary
                     } else {
@@ -983,7 +993,9 @@ fn build_pdk2_mems_tribology_tab(snap: &FabMakerSnapshot, cb: &FabMakerCallbacks
         .truncate()
         .build(),
         label(if ov.planar_xy_crossovers > 0 {
-            "Planar single-layer SOI welds perpendicular X/Y rods together on Layer 1/0. Switch to Multi-Poly Surface (POLY1 + POLY2 + OXIDE) or use planar zero-crossover routing."
+            "Planar single-layer SOI welds perpendicular X/Y rods together on Layer 1/0. Switch to Multi-Poly Surface or MEMSCAP PolyMUMPs Foundry."
+        } else if snap.pdk2_stack == Pdk2ProcessStack::PolyMumps {
+            "MEMSCAP PolyMUMPs Rev 14 stack: POLY0 (13/0), ANCHOR1 (43/0), POLY1 (45/0 X-shuttles), VIA (48/0), POLY2 (49/0 Y-shuttles), DIMPLE (50/0), METAL (51/0) at 2.0 µm line/space."
         } else if snap.pdk2_stack == Pdk2ProcessStack::MultiPolySurface {
             "7-layer Multi-Poly stack: POLY1 (1/0 X-shuttles), POLY2 (6/0 Y-shuttles), Flexures (2/0), Combs (3/0), Oxide Vias (4/0), Metal Clock Bus (7/0), Bond Pads (5/0)."
         } else {

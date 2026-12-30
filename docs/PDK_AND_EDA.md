@@ -61,4 +61,13 @@ cargo run --release -p steric-eda --bin steric-eda -- \
 cargo run --release -p steric-app -- --load rev_risc4_pdk1.json
 ```
 
-`--split-plates DIR` outputs separate support-free build plates laid flat on `z = 0.0 mm` (`plate_frame.stl`, `plate_rods.stl` with knobs oriented strictly `+Z`, `plate_cranks_pins.stl`, and `plate_camshaft.stl`). See `examples/verilog/synth.sh` for the Yosys Verilog RTL workflow.
+`--split-plates DIR` outputs separate support-free build plates laid flat on `z = 0.0 mm` (`plate_frame.stl` with solid `BASE` and flat-on-bed `CAP` guide decks, `plate_rods.stl` with knobs oriented strictly `+Z` and `>= 0.45 mm` embossed I/O tabs, `plate_cranks_pins.stl`, and `plate_camshaft.stl` with flat-faceted octagonal shaft). See `examples/verilog/synth.sh` for the Yosys Verilog RTL workflow.
+
+## 7. External Foundry (`PDK-2` / MEMSCAP PolyMUMPs), KLayout & Slicer Verification
+
+`steric-eda` supports three `PDK-2` lithographic stacks via `--pdk2-stack multipoly|polymumps|soi`:
+- **Multi-Poly Surface (`1/0`–`7/0`):** `0.25 µm` min width / `0.35 µm` min spacing, `POLY1 (1/0)` X-shuttles, `POLY2 (6/0)` Y-shuttles & upper flexures, and non-crossing nested L-routed `METAL (7/0)` clock buses.
+- **MEMSCAP PolyMUMPs Rev 14 (`13/43/45/48/49/50/51`):** `2.0 µm` POLY1/POLY2 width & spacing, `4.0 µm` `ANCHOR1`/`VIA` cuts, `2.0 µm` anti-stiction `DIMPLE` etches, `POLY0` ground shield, and `3.0 µm` `METAL` buses/pads.
+- **Planar Single-Layer SOI (`1/0` only):** Honestly flags perpendicular X/Y crossover welds in 2D overlap DRC.
+
+Companion KLayout Layer Properties (`--export-lyp`) and runnable batch DRC decks (`--export-drc`) are generated directly from the active stack. Run `./scripts/verify_external_eda.sh` to execute live **Yosys**, **PrusaSlicer CLI**, and **KLayout (`klayout.db`) / `gdstk`** verification end-to-end.

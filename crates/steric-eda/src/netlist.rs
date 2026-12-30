@@ -366,34 +366,116 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
         return Err(NetlistError::ModuleNotFound("<empty>".to_owned()));
     };
 
-    let mut bit_to_net: HashMap<u64, usize> = HashMap::new();
-    let mut next_net_id = 0usize;
-    let mut map_bit = |bit: u64| -> usize {
-        *bit_to_net.entry(bit).or_insert_with(|| {
-            let id = next_net_id;
-            next_net_id += 1;
+    #[derive(Clone, Copy)]
+    enum YosysPin {
+        Wire(u64),
+        Const(bool),
+    }
+
+    struct NetMap {
+        bit_to_net: HashMap<u64, usize>,
+        next_net_id: usize,
+        const0_net: Option<usize>,
+        const1_net: Option<usize>,
+    }
+
+    impl NetMap {
+        fn new() -> Self {
+            Self {
+                bit_to_net: HashMap::new(),
+                next_net_id: 0,
+                const0_net: None,
+                const1_net: None,
+            }
+        }
+
+        fn alloc(&mut self) -> usize {
+            let id = self.next_net_id;
+            self.next_net_id += 1;
             id
-        })
-    };
+        }
+
+        fn map_bit(&mut self, bit: u64) -> usize {
+            if let Some(&id) = self.bit_to_net.get(&bit) {
+                id
+            } else {
+                let id = self.alloc();
+                self.bit_to_net.insert(bit, id);
+                id
+            }
+        }
+
+        fn ensure_const(&mut self, val: bool) -> usize {
+            if val {
+                if let Some(id) = self.const1_net {
+                    id
+                } else {
+                    let id = self.alloc();
+                    self.const1_net = Some(id);
+                    id
+                }
+            } else if let Some(id) = self.const0_net {
+                id
+            } else {
+                let id = self.alloc();
+                self.const0_net = Some(id);
+                id
+            }
+        }
+
+        fn resolve_pin(&mut self, pin: YosysPin) -> usize {
+            match pin {
+                YosysPin::Wire(bit) => self.map_bit(bit),
+                YosysPin::Const(val) => self.ensure_const(val),
+            }
+        }
+    }
+
+    let mut nets = NetMap::new();
+
+    // Extract per-bit initial register values from Yosys `netnames.*.attributes.init`.
+    // Yosys stores `bits` LSB-first and `init` bitstrings MSB-first.
+    let mut bit_init: HashMap<u64, bool> = HashMap::new();
+    for net in module.netnames.values() {
+        if let Some(init_str) = net.attributes.get("init") {
+            let bytes = init_str.as_bytes();
+            let len = bytes.len();
+            for (bit_idx, bit_val) in net.bits.iter().enumerate() {
+                if let Some(bit_num) = bit_val.as_u64()
+                    && let Some(pos) = len.checked_sub(1 + bit_idx)
+                    && let Some(&ch) = bytes.get(pos)
+                {
+                    if ch == b'1' {
+                        bit_init.insert(bit_num, true);
+                    } else if ch == b'0' {
+                        bit_init.entry(bit_num).or_insert(false);
+                    }
+                }
+            }
+        }
+    }
 
     let mut inputs = Vec::new();
     let mut outputs = Vec::new();
+    let mut pending_const_outputs: Vec<(String, bool)> = Vec::new();
 
     for (port_name, port) in &module.ports {
         for (bit_idx, bit_val) in port.bits.iter().enumerate() {
-            let Some(bit_num) = bit_val.as_u64() else {
-                continue;
-            };
-            let net_id = map_bit(bit_num);
             let full_name = if port.bits.len() == 1 {
                 port_name.clone()
             } else {
                 format!("{port_name}[{bit_idx}]")
             };
-            match port.direction.as_str() {
-                "input" => inputs.push((full_name, net_id)),
-                "output" => outputs.push((full_name, net_id)),
-                _ => {}
+            if let Some(bit_num) = bit_val.as_u64() {
+                let net_id = nets.map_bit(bit_num);
+                match port.direction.as_str() {
+                    "input" => inputs.push((full_name, net_id)),
+                    "output" => outputs.push((full_name, net_id)),
+                    _ => {}
+                }
+            } else if port.direction == "output" {
+                let is_one = bit_val.as_str() == Some("1");
+                pending_const_outputs.push((full_name, is_one));
             }
         }
     }
@@ -401,31 +483,194 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
     let mut gates = Vec::with_capacity(module.cells.len());
     let mut flip_flops = Vec::new();
     for (cell_name, cell) in &module.cells {
-        let get_port_bit = |port: &str| -> Result<u64, NetlistError> {
-            cell.connections
+        let get_port_pin = |port: &str| -> Result<YosysPin, NetlistError> {
+            let val = cell
+                .connections
                 .get(port)
                 .and_then(|bits| bits.first())
-                .and_then(serde_json::Value::as_u64)
                 .ok_or_else(|| NetlistError::MissingPort {
                     cell_name: cell_name.clone(),
                     port: port.to_owned(),
+                })?;
+            if let Some(bit) = val.as_u64() {
+                Ok(YosysPin::Wire(bit))
+            } else if let Some(s) = val.as_str() {
+                Ok(YosysPin::Const(s == "1"))
+            } else {
+                Err(NetlistError::MissingPort {
+                    cell_name: cell_name.clone(),
+                    port: port.to_owned(),
                 })
+            }
+        };
+        let get_port_wire = |port: &str| -> Result<u64, NetlistError> {
+            match get_port_pin(port)? {
+                YosysPin::Wire(bit) => Ok(bit),
+                YosysPin::Const(_) => Err(NetlistError::MissingPort {
+                    cell_name: cell_name.clone(),
+                    port: port.to_owned(),
+                }),
+            }
         };
 
-        if matches!(cell.cell_type.as_str(), "$_DFF_P_" | "$_DFF_N_") {
-            let d_bit = get_port_bit("D")?;
-            let q_bit = get_port_bit("Q")?;
-            let init = cell
-                .attributes
-                .get("init")
-                .is_some_and(|v| v.ends_with('1'));
-            flip_flops.push(FlipFlop {
-                name: cell_name.clone(),
-                d_net: map_bit(d_bit),
-                q_net: map_bit(q_bit),
-                initial_value: init,
-            });
-            continue;
+        let read_ff_init = |q_bit: u64| -> bool {
+            bit_init.get(&q_bit).copied().unwrap_or_else(|| {
+                cell.attributes
+                    .get("init")
+                    .is_some_and(|v| v.ends_with('1'))
+            })
+        };
+
+        match cell.cell_type.as_str() {
+            "$_DFF_P_" | "$_DFF_N_" => {
+                let d_net = nets.resolve_pin(get_port_pin("D")?);
+                let q_bit = get_port_wire("Q")?;
+                flip_flops.push(FlipFlop {
+                    name: cell_name.clone(),
+                    d_net,
+                    q_net: nets.map_bit(q_bit),
+                    initial_value: read_ff_init(q_bit),
+                });
+                continue;
+            }
+            "$_SDFF_PP0_" | "$_SDFF_PP1_" | "$_SDFF_PN0_" | "$_SDFF_PN1_" => {
+                let d_net = nets.resolve_pin(get_port_pin("D")?);
+                let r_net = nets.resolve_pin(get_port_pin("R")?);
+                let q_bit = get_port_wire("Q")?;
+                let eff_d = nets.alloc();
+                match cell.cell_type.as_str() {
+                    "$_SDFF_PP0_" => gates.push(LogicGate {
+                        name: format!("{cell_name}_srst0"),
+                        kind: LogicGateKind::AndNot2,
+                        inputs: vec![d_net, r_net],
+                        output: eff_d,
+                    }),
+                    "$_SDFF_PP1_" => gates.push(LogicGate {
+                        name: format!("{cell_name}_srst1"),
+                        kind: LogicGateKind::Or2,
+                        inputs: vec![d_net, r_net],
+                        output: eff_d,
+                    }),
+                    "$_SDFF_PN0_" => gates.push(LogicGate {
+                        name: format!("{cell_name}_srst0n"),
+                        kind: LogicGateKind::And2,
+                        inputs: vec![d_net, r_net],
+                        output: eff_d,
+                    }),
+                    _ => {
+                        let nr = nets.alloc();
+                        gates.push(LogicGate {
+                            name: format!("{cell_name}_nr"),
+                            kind: LogicGateKind::Not,
+                            inputs: vec![r_net],
+                            output: nr,
+                        });
+                        gates.push(LogicGate {
+                            name: format!("{cell_name}_srst1n"),
+                            kind: LogicGateKind::Or2,
+                            inputs: vec![d_net, nr],
+                            output: eff_d,
+                        });
+                    }
+                }
+                flip_flops.push(FlipFlop {
+                    name: cell_name.clone(),
+                    d_net: eff_d,
+                    q_net: nets.map_bit(q_bit),
+                    initial_value: read_ff_init(q_bit),
+                });
+                continue;
+            }
+            "$_DFFE_PP_" | "$_DFFE_PN_" => {
+                let d_net = nets.resolve_pin(get_port_pin("D")?);
+                let e_net = nets.resolve_pin(get_port_pin("E")?);
+                let q_bit = get_port_wire("Q")?;
+                let q_net = nets.map_bit(q_bit);
+                let (sel_hi, sel_lo) = if cell.cell_type == "$_DFFE_PP_" {
+                    (d_net, q_net)
+                } else {
+                    (q_net, d_net)
+                };
+                let t_hi = nets.alloc();
+                let t_lo = nets.alloc();
+                let eff_d = nets.alloc();
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_en_hi"),
+                    kind: LogicGateKind::And2,
+                    inputs: vec![sel_hi, e_net],
+                    output: t_hi,
+                });
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_en_lo"),
+                    kind: LogicGateKind::AndNot2,
+                    inputs: vec![sel_lo, e_net],
+                    output: t_lo,
+                });
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_en_or"),
+                    kind: LogicGateKind::Or2,
+                    inputs: vec![t_hi, t_lo],
+                    output: eff_d,
+                });
+                flip_flops.push(FlipFlop {
+                    name: cell_name.clone(),
+                    d_net: eff_d,
+                    q_net,
+                    initial_value: read_ff_init(q_bit),
+                });
+                continue;
+            }
+            "$_ORNOT_" => {
+                let a_net = nets.resolve_pin(get_port_pin("A")?);
+                let b_net = nets.resolve_pin(get_port_pin("B")?);
+                let out_net = nets.map_bit(get_port_wire("Y")?);
+                let nb = nets.alloc();
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_nb"),
+                    kind: LogicGateKind::Not,
+                    inputs: vec![b_net],
+                    output: nb,
+                });
+                gates.push(LogicGate {
+                    name: cell_name.clone(),
+                    kind: LogicGateKind::Or2,
+                    inputs: vec![a_net, nb],
+                    output: out_net,
+                });
+                continue;
+            }
+            "$_MUX_" | "$_NMUX_" => {
+                let a_net = nets.resolve_pin(get_port_pin("A")?);
+                let b_net = nets.resolve_pin(get_port_pin("B")?);
+                let s_net = nets.resolve_pin(get_port_pin("S")?);
+                let out_net = nets.map_bit(get_port_wire("Y")?);
+                let t_a = nets.alloc();
+                let t_b = nets.alloc();
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_ma"),
+                    kind: LogicGateKind::AndNot2,
+                    inputs: vec![a_net, s_net],
+                    output: t_a,
+                });
+                gates.push(LogicGate {
+                    name: format!("{cell_name}_mb"),
+                    kind: LogicGateKind::And2,
+                    inputs: vec![b_net, s_net],
+                    output: t_b,
+                });
+                gates.push(LogicGate {
+                    name: cell_name.clone(),
+                    kind: if cell.cell_type == "$_MUX_" {
+                        LogicGateKind::Or2
+                    } else {
+                        LogicGateKind::Nor2
+                    },
+                    inputs: vec![t_a, t_b],
+                    output: out_net,
+                });
+                continue;
+            }
+            _ => {}
         }
 
         let kind = match cell.cell_type.as_str() {
@@ -446,15 +691,15 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
             }
         };
 
-        let out_bit = get_port_bit("Y")?;
-        let a_bit = get_port_bit("A")?;
+        let out_bit = get_port_wire("Y")?;
+        let a_net = nets.resolve_pin(get_port_pin("A")?);
         let gate_inputs = if matches!(kind, LogicGateKind::Buf | LogicGateKind::Not) {
-            vec![map_bit(a_bit)]
+            vec![a_net]
         } else {
-            let b_bit = get_port_bit("B")?;
-            vec![map_bit(a_bit), map_bit(b_bit)]
+            let b_net = nets.resolve_pin(get_port_pin("B")?);
+            vec![a_net, b_net]
         };
-        let output = map_bit(out_bit);
+        let output = nets.map_bit(out_bit);
 
         gates.push(LogicGate {
             name: cell_name.clone(),
@@ -462,6 +707,11 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
             inputs: gate_inputs,
             output,
         });
+    }
+
+    for (out_name, is_one) in pending_const_outputs {
+        let net_id = nets.ensure_const(is_one);
+        outputs.push((out_name, net_id));
     }
 
     // Filter out clock ports (e.g. `clk`) that are not consumed by combinational gates.
@@ -480,13 +730,53 @@ pub fn parse_yosys_json(json: &str, top_module: Option<&str>) -> Result<Netlist,
         });
     }
 
+    // Synthesize constant-0 / constant-1 rail drivers using only `{Not, Nor2}` so they lower
+    // cleanly across Retractile, FourPhasePipelined, Sequential, and Bennett reversible flows.
+    if nets.const0_net.is_some() || nets.const1_net.is_some() {
+        let ref_net = inputs
+            .first()
+            .map(|&(_, id)| id)
+            .or_else(|| flip_flops.first().map(|ff| ff.q_net))
+            .unwrap_or_else(|| {
+                let id = nets.alloc();
+                inputs.push(("__const_ref".to_owned(), id));
+                id
+            });
+        let c0 = nets.const0_net.unwrap_or_else(|| nets.alloc());
+        let nref = nets.alloc();
+        let mut const_gates = vec![
+            LogicGate {
+                name: "__const_nref".to_owned(),
+                kind: LogicGateKind::Not,
+                inputs: vec![ref_net],
+                output: nref,
+            },
+            LogicGate {
+                name: "__const_0".to_owned(),
+                kind: LogicGateKind::Nor2,
+                inputs: vec![ref_net, nref],
+                output: c0,
+            },
+        ];
+        if let Some(c1) = nets.const1_net {
+            const_gates.push(LogicGate {
+                name: "__const_1".to_owned(),
+                kind: LogicGateKind::Not,
+                inputs: vec![c0],
+                output: c1,
+            });
+        }
+        const_gates.extend(gates);
+        gates = const_gates;
+    }
+
     Ok(Netlist {
         name: mod_name,
         inputs,
         outputs,
         gates,
         flip_flops,
-        next_net_id,
+        next_net_id: nets.next_net_id,
     })
 }
 
@@ -1007,6 +1297,16 @@ struct YosysModule {
     ports: BTreeMap<String, YosysPort>,
     #[serde(default)]
     cells: BTreeMap<String, YosysCell>,
+    #[serde(default)]
+    netnames: BTreeMap<String, YosysNetname>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YosysNetname {
+    #[serde(default)]
+    bits: Vec<serde_json::Value>,
+    #[serde(default)]
+    attributes: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]

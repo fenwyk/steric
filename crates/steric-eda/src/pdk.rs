@@ -94,6 +94,24 @@ impl Pdk2MemsRules {
         }
     }
 
+    /// Public MEMSCAP PolyMUMPs Rev 14 surface-micromachining design rules (`2.0 um` min POLY1/POLY2
+    /// line width and spacing, `4.0 um` anchor/via cuts, `3.0 um` Au/Cr metal traces).
+    #[must_use]
+    pub const fn polymumps_2um() -> Self {
+        let mut base = Pdk0Rules::for_material(MaterialPreset::SiliconMemsUm);
+        base.min_body_clearance = 0.125;
+        Self {
+            base,
+            min_flexure_beam_width_um: 2.0,
+            min_flexure_aspect_ratio: 6.0,
+            max_flexure_aspect_ratio: 120.0,
+            min_etch_release_clearance_um: 2.0,
+            max_shuttle_length_um: 2400.0,
+            forbid_sliding_guides: true,
+            forbid_rotary_pins: true,
+        }
+    }
+
     /// Underlying SI-to-reduced [`UnitScale`] (`UnitScale::silicon_mems_um()`).
     #[must_use]
     pub const fn scale(self) -> UnitScale {

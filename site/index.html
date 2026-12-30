@@ -254,11 +254,12 @@
               <span class="tier-pill accent">Honest MEMS &amp; Research Bench</span>
               <h3>7-Layer <code>PDK-2</code> GDSII, Tribology &amp; A/B Stories</h3>
               <p>
-                Compare <strong>7-layer Multi-Poly Surface Micromachining</strong> against <strong>Planar Single-Layer
-                SOI</strong> with real 2D polygon-overlap DRC, audit folded-beam bending strain, stiction safety
-                factors, and Archard wear across 5 coatings (<code>FDTS SAM</code>, <code>ALD Al₂O₃</code>,
-                <code>UNCD/DLC</code>, capacitive), and capture side-by-side <strong>Auto A/B Adiabatic</strong>
-                runs &amp; shareable <strong>WebGPU Stories</strong> inside <code>.steric</code> bundles.
+                Compare <strong>7-layer Multi-Poly Surface Micromachining</strong>, <strong>MEMSCAP PolyMUMPs Rev 14
+                (<code>45/49/51</code>)</strong>, and <strong>Planar Single-Layer SOI</strong> with KLayout
+                <code>.lyp</code>/<code>.drc</code> export and real 2D polygon-overlap DRC, audit folded-beam bending
+                strain, stiction safety factors, and Archard wear across 5 coatings (<code>FDTS SAM</code>,
+                <code>ALD Al₂O₃</code>, <code>UNCD/DLC</code>, capacitive), and capture side-by-side <strong>Auto A/B
+                Adiabatic</strong> runs &amp; shareable <strong>WebGPU Stories</strong> inside <code>.steric</code> bundles.
               </p>
               <div class="phase-metrics tabular">
                 <span class="metric-chip">Real 2D overlap DRC</span>
@@ -316,12 +317,17 @@
             <tr>
               <td><strong>Printable Desktop Fab <code>--split-plates</code></strong> (<code>rev_fredkin</code>, <code>cuccaro1</code>)</td>
               <td><strong><code>0</code> open / non-manifold edges</strong></td>
-              <td>Embossed 3D pin/frame labels · <code>≤ 220×220 mm</code> · <code>z_min = 0.00 mm</code> · <em>mesh/sim only (never physically print-tested)</em></td>
+              <td>PrusaSlicer <code>2.9.8</code> CLI verified (<code>0</code> floating/bridge warnings · <code>≥ 0.45 mm</code> embossed labels · <code>≤ 220×220 mm</code> · <em>mesh/slicer only; never physically printed</em>)</td>
             </tr>
             <tr>
-              <td><strong><code>PDK-2</code> Multi-Poly MEMS GDSII v6.0 Tapeout</strong> (<code>cuccaro1.gds</code>)</td>
-              <td><strong>7 layers</strong> (<code>POLY1/POLY2/METAL</code>)</td>
-              <td><code>0</code> planar X/Y welds · <code>0.250 µm</code> min width · 2D overlap DRC</td>
+              <td><strong><code>PDK-2</code> Multi-Poly &amp; MEMSCAP PolyMUMPs GDSII v6.0</strong> (<code>full_adder</code>)</td>
+              <td><strong>7 layers · <code>0</code> KLayout DRC errors</strong></td>
+              <td>Verified in KLayout <code>0.30.14</code> &amp; <code>gdstk 1.0.3</code> (<code>0</code> width &amp; <code>0</code> spacing violations across <code>MultiPoly</code> &amp; <code>PolyMUMPs 45/49/51</code>)</td>
+            </tr>
+            <tr>
+              <td><strong>Live Yosys <code>0.72</code> RTL → <code>steric-eda</code></strong> (<code>full_adder</code>, <code>counter_2bit</code>, <code>alu_cpu_4bit</code>)</td>
+              <td><strong><code>0</code> DRC · <code>8/8</code> physics pass</strong></td>
+              <td>Verified via live <code>yosys 0.72</code> (<code>synth</code>, <code>dfflegalize</code>, <code>abc</code>) + exhaustive BAOAB truth-table &amp; Bennett 2-Tier Mirror synthesis</td>
             </tr>
           </tbody>
         </table>

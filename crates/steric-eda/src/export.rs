@@ -810,10 +810,18 @@ pub fn export_clearance_coupon_stl(opts: StlExportOptions) -> String {
         [slider_len, rod_w, rod_h],
         chamfer,
     );
-    // Raised finger grip tab at the +X end of the test slider (embedded 0.15 mm for clean union).
-    let tab_len = 6.0_f32;
-    let tab_h = rod_h + 2.2;
+    // Raised finger grip tab at the +X end of the test slider (wider base footprint + moderate
+    // height for rock-solid bed adhesion without brim, embedded 0.15 mm for clean union).
+    let tab_len = 7.0_f32;
+    let tab_w = (rod_w * 2.2).max(3.0);
+    let tab_h = rod_h + 1.4;
     let tab_embed = 0.15_f32;
+    write_chamfered_box_stl(
+        &mut out,
+        [slider_len - 0.5 * tab_len, slider_y, 0.5 * rod_h],
+        [tab_len, tab_w, rod_h],
+        chamfer,
+    );
     write_box_stl(
         &mut out,
         [
@@ -821,7 +829,7 @@ pub fn export_clearance_coupon_stl(opts: StlExportOptions) -> String {
             slider_y,
             rod_h - tab_embed + 0.5 * (tab_h + tab_embed),
         ],
-        [tab_len, rod_w, tab_h + tab_embed],
+        [tab_len, tab_w, tab_h + tab_embed],
     );
 
     let _ = writeln!(out, "endsolid steric_clearance_coupon_015_025_035mm");
@@ -1017,7 +1025,6 @@ pub fn export_split_plates_stl(
 ) -> BTreeMap<String, String> {
     let s = opts.mm_per_stroke.max(0.01);
     let sides = opts.cylinder_sides.clamp(8, 64);
-    let clearance_stroke = (opts.clearance_mm / s).clamp(0.0, 0.35);
     let chamfer = opts.elephant_foot_chamfer_mm.max(0.0);
     let bed_gap_mm = 3.0_f32;
     let mut plates = BTreeMap::new();
@@ -1037,18 +1044,37 @@ pub fn export_split_plates_stl(
         let len_mm = r.length * s;
         let w_mm = r.cross_section[0] * s;
         let h_mm = r.cross_section[1] * s;
-        if cur_x_mm > 0.0 && cur_x_mm + len_mm > max_rod_bed_w {
+        // Add an integrated flat-on-bed end label/pull tab on Input/Output rods so embossed
+        // pin tags print at >= 0.45 mm stroke width (resolvable by a standard 0.4 mm FDM nozzle).
+        let is_io_labeled =
+            opts.emboss_pin_labels && matches!(r.role, RodRole::Input | RodRole::Output);
+        let io_tab_tag = if is_io_labeled {
+            Some(short_pin_tag(&r.name))
+        } else {
+            None
+        };
+        let (io_tab_len, io_tab_w) = if let Some(ref tag) = io_tab_tag {
+            let cols = (tag.len().max(1) * 4 - 1) as f32;
+            let pitch = 0.50_f32;
+            let tlen = (cols * pitch + 1.4).max(3.6);
+            let tw = (5.0 * pitch + 0.9).max(w_mm).max(3.4);
+            (tlen, tw)
+        } else {
+            (0.0_f32, w_mm)
+        };
+        let total_rod_len_mm = len_mm + io_tab_len;
+        if cur_x_mm > 0.0 && cur_x_mm + total_rod_len_mm > max_rod_bed_w {
             cur_x_mm = 0.0;
             cur_y_mm += row_h_mm + bed_gap_mm;
             row_h_mm = 0.0;
         }
-        let bar_center = [cur_x_mm + 0.5 * len_mm, cur_y_mm + 0.5 * w_mm, 0.5 * h_mm];
+        let bar_y_center = cur_y_mm + 0.5 * io_tab_w.max(w_mm);
+        let bar_center = [cur_x_mm + 0.5 * len_mm, bar_y_center, 0.5 * h_mm];
         write_chamfered_box_stl(&mut rods_stl, bar_center, [len_mm, w_mm, h_mm], chamfer);
 
         // Attach all interlock knobs belonging to this rod, flipping -Z knobs to +Z so every rod
         // prints flat on its smooth back with zero overhangs!
-        let mut rod_lat_extent = w_mm.max(0.5 * s);
-        let mut knob_spans_mm: Vec<(f32, f32)> = Vec::new();
+        let mut rod_lat_extent = io_tab_w.max(w_mm).max(0.5 * s);
         for k in spec.knobs.iter().filter(|k| k.rod == idx) {
             let axial_stroke = match r.axis {
                 Axis::X => k.local_offset[0],
@@ -1070,40 +1096,37 @@ pub fn export_split_plates_stl(
             let knob_z_mm = h_mm + 0.5 * kh - 0.15 * h_mm;
             let kc = [
                 cur_x_mm + axial_stroke * s,
-                cur_y_mm + 0.5 * w_mm + lateral_stroke * s,
+                bar_y_center + lateral_stroke * s,
                 knob_z_mm,
             ];
             write_box_stl(&mut rods_stl, kc, [k_ax_size, k_lat_size, kh]);
-            knob_spans_mm.push((
-                axial_stroke * s - 0.5 * k_ax_size - 0.35,
-                axial_stroke * s + 0.5 * k_ax_size + 0.35,
-            ));
-            rod_lat_extent =
-                rod_lat_extent.max(0.5 * w_mm + lateral_stroke.abs() * s + 0.5 * k_lat_size);
+            rod_lat_extent = rod_lat_extent
+                .max((bar_y_center - cur_y_mm) + lateral_stroke.abs() * s + 0.5 * k_lat_size);
         }
 
-        // Emboss raised 3D pin tag on top of Input/Output rods in the widest knob-free span.
-        if opts.emboss_pin_labels && matches!(r.role, RodRole::Input | RodRole::Output) {
-            let tag = short_pin_tag(&r.name);
-            if let Some((span_lo, span_hi)) = longest_clear_span(0.4, len_mm - 0.4, &knob_spans_mm)
-            {
-                let span_len = span_hi - span_lo;
-                if span_len >= 1.8 && w_mm >= 0.7 {
-                    write_embossed_text_stl(
-                        &mut rods_stl,
-                        &tag,
-                        cur_x_mm + 0.5 * (span_lo + span_hi),
-                        cur_y_mm + 0.5 * w_mm,
-                        h_mm,
-                        (span_len * 0.85).min(9.0),
-                        (w_mm * 0.72).min(2.6),
-                        0.45,
-                    );
-                }
-            }
+        // Emboss raised 3D pin tag onto the dedicated Input/Output end tab (`>= 0.45 mm` strokes).
+        if let Some(tag) = io_tab_tag {
+            let embed = 0.20_f32;
+            let tab_cx = cur_x_mm + len_mm - embed + 0.5 * (io_tab_len + embed);
+            write_chamfered_box_stl(
+                &mut rods_stl,
+                [tab_cx, bar_y_center, 0.5 * h_mm],
+                [io_tab_len + embed, io_tab_w, h_mm],
+                chamfer,
+            );
+            write_embossed_text_stl(
+                &mut rods_stl,
+                &tag,
+                cur_x_mm + len_mm + 0.5 * io_tab_len,
+                bar_y_center,
+                h_mm,
+                io_tab_len - 0.8,
+                io_tab_w - 0.6,
+                0.50,
+            );
         }
 
-        cur_x_mm += len_mm + bed_gap_mm;
+        cur_x_mm += total_rod_len_mm + bed_gap_mm;
         row_h_mm = row_h_mm.max(rod_lat_extent);
     }
     let _ = writeln!(rods_stl, "endsolid {rods_solid}");
@@ -1257,38 +1280,21 @@ pub fn export_split_plates_stl(
     let frame_solid = format!("{}_plate_frame", sanitize_stl_name(&spec.name));
     let _ = writeln!(frame_stl, "solid {frame_solid}");
 
-    let rail_w = 0.85_f32;
+    let rail_w = 1.15_f32;
     let zb = z_bot + z_shift;
     let zt = z_top + z_shift;
-    // Bottom open-window perimeter frame with 45° elephant-foot bottom chamfer (side rails tucked
-    // cleanly inside front/rear rails so zero corner edges duplicate).
-    let inner_fh = (fh - 2.0 * rail_w).max(0.2);
+    let base_top_z_mm = plate_t * s;
+    // Solid flat bottom carrier slab seated cleanly on `z = 0` with 45° elephant-foot bottom
+    // chamfer so every internal guide channel fuses directly into the base with zero floating
+    // geometry, zero bridges, and rock-solid FDM bed adhesion.
     write_chamfered_box_stl(
         &mut frame_stl,
-        scale3([fcx, fy0 + 0.5 * rail_w, zb], s),
-        scale3([fw, rail_w, plate_t], s),
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        scale3([fcx, fy1 - 0.5 * rail_w, zb], s),
-        scale3([fw, rail_w, plate_t], s),
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        scale3([fx0 + 0.5 * rail_w, fcy, zb], s),
-        scale3([rail_w, inner_fh + 0.08, plate_t], s),
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        scale3([fx1 - 0.5 * rail_w, fcy, zb], s),
-        scale3([rail_w, inner_fh + 0.08, plate_t], s),
+        scale3([fcx, fcy, zb], s),
+        scale3([fw, fh, plate_t], s),
         chamfer,
     );
 
-    // Side camshaft bearing journal cradles on the `-X` perimeter rail (front & rear ends).
+    // Side camshaft bearing journal cradles on the `-X` perimeter edge (front & rear ends).
     let cradle_w = 0.85 * s;
     let cradle_t = 0.55 * s;
     let cradle_h = (zt - zb + plate_t) * s;
@@ -1334,8 +1340,8 @@ pub fn export_split_plates_stl(
         );
     }
 
-    // Matching top snap-fit retaining cap frame laid flat beside the bottom frame on `z = 0`,
-    // offset along the shorter frame axis so long circuits stay within standard 220x220 mm beds.
+    // Matching solid top snap-fit retaining cap deck laid flat beside the bottom base on `z = 0`,
+    // carrying upper-axis guide walls cleanly upright on `z = cap_t` (zero floating overhangs!).
     let (cap_offset_x, cap_offset_y) = if fw > fh {
         (0.0_f32, (fh + 2.5) * s)
     } else {
@@ -1344,42 +1350,8 @@ pub fn export_split_plates_stl(
     let cap_t = plate_t * s;
     write_chamfered_box_stl(
         &mut frame_stl,
-        [
-            cap_offset_x + fcx * s,
-            cap_offset_y + (fy0 + 0.5 * rail_w) * s,
-            0.5 * cap_t,
-        ],
-        [fw * s, rail_w * s, cap_t],
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        [
-            cap_offset_x + fcx * s,
-            cap_offset_y + (fy1 - 0.5 * rail_w) * s,
-            0.5 * cap_t,
-        ],
-        [fw * s, rail_w * s, cap_t],
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        [
-            cap_offset_x + (fx0 + 0.5 * rail_w) * s,
-            cap_offset_y + fcy * s,
-            0.5 * cap_t,
-        ],
-        [rail_w * s, (inner_fh + 0.08) * s, cap_t],
-        chamfer,
-    );
-    write_chamfered_box_stl(
-        &mut frame_stl,
-        [
-            cap_offset_x + (fx1 - 0.5 * rail_w) * s,
-            cap_offset_y + fcy * s,
-            0.5 * cap_t,
-        ],
-        [rail_w * s, (inner_fh + 0.08) * s, cap_t],
+        [cap_offset_x + fcx * s, cap_offset_y + fcy * s, 0.5 * cap_t],
+        [fw * s, fh * s, cap_t],
         chamfer,
     );
     // Corner snap-fit locating collars on the top cap frame (mate cleanly around the 4 dowels).
@@ -1399,21 +1371,21 @@ pub fn export_split_plates_stl(
         );
     }
 
-    // Emboss raised orientation labels (`BASE` / `CAP`) onto front frame rails.
+    // Emboss raised orientation labels (`BASE` / `CAP`) onto front carrier margins (`>= 0.45 mm`
+    // stroke width so standard 0.4 mm FDM nozzles resolve every character cleanly).
     if opts.emboss_pin_labels {
-        let rail_top_z = (zb + 0.5 * plate_t) * s;
         let rail_y = (fy0 + 0.5 * rail_w) * s;
-        let max_rail_txt_w = (fw * s * 0.45).clamp(4.0, 14.0);
-        let max_rail_txt_h = (rail_w * s * 0.58).clamp(1.2, 2.4);
+        let max_rail_txt_w = (fw * s * 0.55).clamp(8.0, 18.0);
+        let max_rail_txt_h = (rail_w * s * 0.80).clamp(2.5, 3.2);
         write_embossed_text_stl(
             &mut frame_stl,
             "BASE",
             fcx * s,
             rail_y,
-            rail_top_z,
+            base_top_z_mm,
             max_rail_txt_w,
             max_rail_txt_h,
-            0.45,
+            0.50,
         );
         write_embossed_text_stl(
             &mut frame_stl,
@@ -1423,82 +1395,111 @@ pub fn export_split_plates_stl(
             cap_t,
             max_rail_txt_w,
             max_rail_txt_h,
-            0.45,
+            0.50,
         );
     }
 
-    // Slotted guide floors + side guide rails / anchor pads seated onto the bottom frame.
+    // Grounded guide walls / anchor pads seated directly onto the solid BASE (X-axis rods) and
+    // inverted-on-assembly CAP deck (Y-axis rods) so 100% of frame geometry prints flat on z = 0
+    // with zero floating parts, zero unsupported bridges, and >= 0.6 mm printable wall thickness.
     if has_rotary {
         for g in &spec.guides {
-            let gz = (g.center[2] + z_shift).max(0.5 * g.size[2]);
-            write_chamfered_box_stl(
+            let pad_h = (g.size[2] * s).max(1.0);
+            let embed = 0.15_f32;
+            write_box_stl(
                 &mut frame_stl,
-                scale3([g.center[0], g.center[1], gz], s),
-                scale3(g.size, s),
-                if (gz - 0.5 * g.size[2]).abs() < 0.05 {
-                    chamfer
-                } else {
-                    0.0
-                },
+                [
+                    g.center[0] * s,
+                    g.center[1] * s,
+                    base_top_z_mm - embed + 0.5 * (pad_h + embed),
+                ],
+                [
+                    (g.size[0] * s).max(0.8),
+                    (g.size[1] * s).max(0.8),
+                    pad_h + embed,
+                ],
             );
         }
     } else {
+        let wall_embed_mm = 0.15_f32;
+        // Group and merge overlapping or touching XY guide-wall spans per rail coordinate so
+        // 2-Tier Mirror stacks and collinear rods emit continuous, 100% watertight walls with
+        // zero duplicate or coincident end faces.
+        let mut x_rails: BTreeMap<i32, Vec<(f32, f32, f32, f32)>> = BTreeMap::new();
+        let mut y_rails: BTreeMap<i32, Vec<(f32, f32, f32, f32)>> = BTreeMap::new();
         for r in &spec.rods {
-            let wall_t = 0.16_f32;
-            let floor_t = 0.14_f32;
-            let half_gap = 0.5 * r.cross_section[0] + clearance_stroke;
-            let total_w = 2.0 * (half_gap + wall_t);
-            let wall_h = r.cross_section[1];
-            let fz = (r.origin[2] + z_shift - 0.5 * r.cross_section[1] - clearance_stroke)
-                .max(0.5 * floor_t);
-            let wall_embed = 0.04_f32;
-            let wz = fz + 0.5 * floor_t - wall_embed + 0.5 * (wall_h + wall_embed);
+            let wall_t_mm = (0.24 * s).max(0.80);
+            let half_gap_mm = 0.5 * r.cross_section[0] * s + opts.clearance_mm;
+            let wall_h_mm = (r.cross_section[1] * s).max(0.80);
+            let span_mm = (r.length + 1.0) * s;
             match r.axis {
                 Axis::X => {
-                    let cx = r.origin[0] + 0.5 * (r.length + 1.0);
-                    let span = r.length + 1.0;
-                    write_chamfered_box_stl(
-                        &mut frame_stl,
-                        scale3([cx, r.origin[1], fz], s),
-                        scale3([span, total_w, floor_t], s),
-                        if (fz - 0.5 * floor_t).abs() < 0.05 {
-                            chamfer
-                        } else {
-                            0.0
-                        },
-                    );
+                    let cx_mm = (r.origin[0] + 0.5 * (r.length + 1.0)) * s;
+                    let cy_mm = r.origin[1] * s;
+                    let lo = cx_mm - 0.5 * span_mm;
+                    let hi = cx_mm + 0.5 * span_mm;
                     for side in [-1.0_f32, 1.0] {
-                        let wy = r.origin[1] + side * (half_gap + 0.5 * wall_t);
-                        write_box_stl(
-                            &mut frame_stl,
-                            scale3([cx, wy, wz], s),
-                            scale3([span, wall_t, wall_h + wall_embed], s),
-                        );
+                        let wy = cy_mm + side * (half_gap_mm + 0.5 * wall_t_mm);
+                        x_rails
+                            .entry((wy * 100.0).round() as i32)
+                            .or_default()
+                            .push((lo, hi, wall_t_mm, wall_h_mm));
                     }
                 }
                 Axis::Y => {
-                    let cy = r.origin[1] + 0.5 * (r.length + 1.0);
-                    let span = r.length + 1.0;
-                    write_chamfered_box_stl(
-                        &mut frame_stl,
-                        scale3([r.origin[0], cy, fz], s),
-                        scale3([total_w, span, floor_t], s),
-                        if (fz - 0.5 * floor_t).abs() < 0.05 {
-                            chamfer
-                        } else {
-                            0.0
-                        },
-                    );
+                    // Seat Y-axis guide channels onto the flat CAP deck (mirrors cleanly onto
+                    // BASE when the cap is flipped onto the 4 alignment dowels).
+                    let cx_mm = cap_offset_x + r.origin[0] * s;
+                    let cy_mm = cap_offset_y + (r.origin[1] + 0.5 * (r.length + 1.0)) * s;
+                    let lo = cy_mm - 0.5 * span_mm;
+                    let hi = cy_mm + 0.5 * span_mm;
                     for side in [-1.0_f32, 1.0] {
-                        let wx = r.origin[0] + side * (half_gap + 0.5 * wall_t);
-                        write_box_stl(
-                            &mut frame_stl,
-                            scale3([wx, cy, wz], s),
-                            scale3([wall_t, span, wall_h + wall_embed], s),
-                        );
+                        let wx = cx_mm + side * (half_gap_mm + 0.5 * wall_t_mm);
+                        y_rails
+                            .entry((wx * 100.0).round() as i32)
+                            .or_default()
+                            .push((lo, hi, wall_t_mm, wall_h_mm));
                     }
                 }
                 Axis::Z => {}
+            }
+        }
+        let merge_spans = |mut spans: Vec<(f32, f32, f32, f32)>| -> Vec<(f32, f32, f32, f32)> {
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged: Vec<(f32, f32, f32, f32)> = Vec::new();
+            for (lo, hi, wt, wh) in spans {
+                if let Some(last) = merged.last_mut()
+                    && lo <= last.1 + 0.05
+                {
+                    last.1 = last.1.max(hi);
+                    last.2 = last.2.max(wt);
+                    last.3 = last.3.max(wh);
+                    continue;
+                }
+                merged.push((lo, hi, wt, wh));
+            }
+            merged
+        };
+        for (wy_q, spans) in x_rails {
+            let wy = wy_q as f32 / 100.0;
+            for (lo, hi, wall_t_mm, wall_h_mm) in merge_spans(spans) {
+                let wall_z_base = base_top_z_mm - wall_embed_mm + 0.5 * (wall_h_mm + wall_embed_mm);
+                write_box_stl(
+                    &mut frame_stl,
+                    [0.5 * (lo + hi), wy, wall_z_base],
+                    [hi - lo, wall_t_mm, wall_h_mm + wall_embed_mm],
+                );
+            }
+        }
+        for (wx_q, spans) in y_rails {
+            let wx = wx_q as f32 / 100.0;
+            for (lo, hi, wall_t_mm, wall_h_mm) in merge_spans(spans) {
+                let wall_z_cap = cap_t - wall_embed_mm + 0.5 * (wall_h_mm + wall_embed_mm);
+                write_box_stl(
+                    &mut frame_stl,
+                    [wx, 0.5 * (lo + hi), wall_z_cap],
+                    [wall_t_mm, hi - lo, wall_h_mm + wall_embed_mm],
+                );
             }
         }
     }
@@ -1513,10 +1514,12 @@ pub fn export_split_plates_stl(
     let num_phases = spec.clock.num_phases().clamp(1, 8);
     let shaft_r = (0.28 * s).max(1.2);
     let shaft_len = ((fh + 2.2) * s).max(24.0);
-    // Octagonal keyed drive shaft laid flat along Y on `z = 0` (flat bottom prevents rolling!).
-    write_cylinder_y_stl(
+    // Octagonal keyed drive shaft laid flat on a horizontal facet along Y on `z = 0`
+    // (half-step phase rotation ensures a true flat bottom facet rather than a knife edge).
+    let oct_flat_z = shaft_r * (std::f32::consts::PI / 8.0).cos() + 1.0e-4;
+    write_flat_cylinder_y_stl(
         &mut cam_stl,
-        [shaft_r, 0.5 * shaft_len, shaft_r],
+        [shaft_r, 0.5 * shaft_len, oct_flat_z],
         shaft_r,
         shaft_len,
         8,
@@ -1676,38 +1679,6 @@ fn short_pin_tag(name: &str) -> String {
     }
 }
 
-fn longest_clear_span(lo: f32, hi: f32, blocked: &[(f32, f32)]) -> Option<(f32, f32)> {
-    if hi <= lo {
-        return None;
-    }
-    let mut intervals: Vec<(f32, f32)> = blocked
-        .iter()
-        .copied()
-        .filter(|&(a, b)| b > lo && a < hi)
-        .map(|(a, b)| (a.max(lo), b.min(hi)))
-        .collect();
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
-
-    let mut best: Option<(f32, f32)> = None;
-    let mut cursor = lo;
-    for (a, b) in intervals {
-        if a > cursor {
-            let cand = (cursor, a);
-            if best.is_none_or(|prev| (cand.1 - cand.0) > (prev.1 - prev.0)) {
-                best = Some(cand);
-            }
-        }
-        cursor = cursor.max(b);
-    }
-    if hi > cursor {
-        let cand = (cursor, hi);
-        if best.is_none_or(|prev| (cand.1 - cand.0) > (prev.1 - prev.0)) {
-            best = Some(cand);
-        }
-    }
-    best
-}
-
 /// Compact 3×5 bitmap font (row 0 = top, bit 2 = left column, bit 0 = right column).
 fn glyph_3x5(ch: char) -> [u8; 5] {
     match ch.to_ascii_uppercase() {
@@ -1751,9 +1722,8 @@ fn glyph_3x5(ch: char) -> [u8; 5] {
 }
 
 /// Emits watertight 2-manifold raised 3D relief text onto a horizontal `+Z` surface at `base_z_mm`.
-/// Each pixel prism is shrunk slightly (`0.88×`) inside its cell pitch so adjacent pixels never
-/// create non-manifold coincident edges in STL audits, while embedding `0.10 mm` into `base_z_mm`
-/// for clean slicer fusion.
+/// Enforces a `0.45 mm` minimum printable pixel width for standard `0.4 mm` FDM nozzles while
+/// keeping a `6%` cell inset so adjacent pixels never share non-manifold coincident edges.
 #[allow(clippy::too_many_arguments)]
 fn write_embossed_text_stl(
     out: &mut String,
@@ -1766,16 +1736,16 @@ fn write_embossed_text_stl(
     relief_h_mm: f32,
 ) {
     let chars: Vec<char> = text.chars().filter(|c| !c.is_whitespace()).collect();
-    if chars.is_empty() || max_len_mm <= 0.4 || max_h_mm <= 0.4 || relief_h_mm <= 0.05 {
+    if chars.is_empty() || max_len_mm <= 0.8 || max_h_mm <= 0.8 || relief_h_mm <= 0.05 {
         return;
     }
     let total_cols = chars.len() * 4 - 1;
     let pitch = (max_len_mm / total_cols as f32).min(max_h_mm / 5.0);
-    if pitch < 0.08 {
+    if pitch < 0.46 {
         return;
     }
-    let pix = pitch * 0.88;
-    let embed = 0.10_f32.min(base_z_mm * 0.4);
+    let pix = (pitch * 0.94).max(0.45);
+    let embed = 0.12_f32.min(base_z_mm * 0.4);
     let total_z = relief_h_mm + embed;
     let z_center = base_z_mm - embed + 0.5 * total_z;
     let total_w = total_cols as f32 * pitch;
@@ -1826,7 +1796,7 @@ fn write_chamfered_box_stl(
 ) {
     let c = bottom_chamfer_mm.clamp(
         0.0,
-        (0.35 * size[0]).min(0.35 * size[1]).min(0.45 * size[2]),
+        (0.15 * size[0]).min(0.15 * size[1]).min(0.25 * size[2]),
     );
     if c < 0.02 {
         write_box_stl(out, center, size);
@@ -2119,6 +2089,41 @@ fn write_cylinder_z_stl(
         write_tri(out, side_n, b0, t1, t0);
         write_tri(out, [0.0, 0.0, 1.0], top_c, t0, t1);
         write_tri(out, [0.0, 0.0, -1.0], bot_c, b1, b0);
+    }
+}
+
+fn write_flat_cylinder_y_stl(
+    out: &mut String,
+    center: [f32; 3],
+    radius: f32,
+    length: f32,
+    sides: usize,
+) {
+    let hy = 0.5 * length;
+    let y0 = center[1] - hy;
+    let y1 = center[1] + hy;
+    let end_p = [center[0], y1, center[2]];
+    let end_m = [center[0], y0, center[2]];
+    let half_step = 0.5 * TAU / (sides as f32);
+
+    for i in 0..sides {
+        let a0 = (i as f32) * TAU / (sides as f32) + half_step;
+        let a1 = ((i + 1) as f32) * TAU / (sides as f32) + half_step;
+        let am = 0.5 * (a0 + a1);
+        let (s0, c0) = a0.sin_cos();
+        let (s1, c1) = a1.sin_cos();
+        let (sm, cm) = am.sin_cos();
+
+        let b0 = [center[0] + radius * c0, y0, center[2] + radius * s0];
+        let b1 = [center[0] + radius * c1, y0, center[2] + radius * s1];
+        let t0 = [center[0] + radius * c0, y1, center[2] + radius * s0];
+        let t1 = [center[0] + radius * c1, y1, center[2] + radius * s1];
+
+        let side_n = [cm, 0.0, sm];
+        write_tri(out, side_n, b0, t1, b1);
+        write_tri(out, side_n, b0, t0, t1);
+        write_tri(out, [0.0, 1.0, 0.0], end_p, t1, t0);
+        write_tri(out, [0.0, -1.0, 0.0], end_m, b0, b1);
     }
 }
 

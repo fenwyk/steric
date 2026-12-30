@@ -8,13 +8,14 @@ use std::path::PathBuf;
 use steric_eda::{
     AutonomousComputerOptions, DrcSeverity, EngineeringPackageOptions, GdsiiExportOptions,
     JANUS_TEMPLATES, MirrorPnrOptions, PENDULUM_TEMPLATES, Pdk0Rules, Pdk2MemsRules,
-    PebbleSchedule, RevSramOptions, SequentialPdk, StericProjectBundle, StlExportOptions,
-    StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum, audit_all_builtin_presets,
-    audit_ascii_stl_mesh, bennett_compile_netlist, build_accumulator_4bit_netlist,
-    build_alu_cpu_4bit_netlist, build_counter_2bit_netlist, build_cuccaro_adder_rev,
-    build_fredkin_rev, build_full_adder_netlist, build_mini_risc_4bit_netlist,
-    build_pendulum_risc4_rev, build_rev_alu4_rev, build_rev_alu16_rev, build_rev_risc16_rev,
-    compile_janus, compute_layout_stats, export_pdk2_gdsii, export_pdk2_svg_masks,
+    Pdk2ProcessStack, PebbleSchedule, RevSramOptions, SequentialPdk, StericProjectBundle,
+    StlExportOptions, StreamingComputerOptions, StreamingCpuOptions, assemble_pendulum,
+    audit_all_builtin_presets, audit_ascii_stl_mesh, bennett_compile_netlist,
+    build_accumulator_4bit_netlist, build_alu_cpu_4bit_netlist, build_counter_2bit_netlist,
+    build_cuccaro_adder_rev, build_fredkin_rev, build_full_adder_netlist,
+    build_mini_risc_4bit_netlist, build_pendulum_risc4_rev, build_rev_alu4_rev,
+    build_rev_alu16_rev, build_rev_risc16_rev, compile_janus, compute_layout_stats,
+    export_klayout_drc, export_klayout_lyp, export_pdk2_gdsii, export_pdk2_svg_masks,
     export_printable_assembly_stl, export_split_plates_stl, generate_engineering_report,
     lower_and_balance, lower_and_balance_sequential, lower_rev_netlist, parse_and_validate_gdsii,
     parse_real_revlib, parse_yosys_json, place_and_route, place_and_route_mirror,
@@ -46,6 +47,9 @@ fn main() {
     let mut out_json: Option<PathBuf> = None;
     let mut out_gds: Option<PathBuf> = None;
     let mut out_svg: Option<PathBuf> = None;
+    let mut out_lyp: Option<PathBuf> = None;
+    let mut out_drc: Option<PathBuf> = None;
+    let mut pdk2_stack = Pdk2ProcessStack::MultiPolySurface;
     let mut out_report_dir: Option<PathBuf> = None;
     let mut out_project: Option<PathBuf> = None;
     let mut in_project: Option<PathBuf> = None;
@@ -197,6 +201,28 @@ fn main() {
                     out_svg = Some(PathBuf::from(p));
                 }
             }
+            "--export-lyp" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_lyp = Some(PathBuf::from(p));
+                }
+            }
+            "--export-drc" => {
+                i += 1;
+                if let Some(p) = args.get(i) {
+                    out_drc = Some(PathBuf::from(p));
+                }
+            }
+            "--pdk2-stack" => {
+                i += 1;
+                if let Some(s) = args.get(i) {
+                    pdk2_stack = match s.as_str() {
+                        "polymumps" | "mumps" | "memscap" => Pdk2ProcessStack::PolyMumps,
+                        "soi" | "planar" | "planar-soi" => Pdk2ProcessStack::PlanarSoi,
+                        _ => Pdk2ProcessStack::MultiPolySurface,
+                    };
+                }
+            }
             "--report-dir" => {
                 i += 1;
                 if let Some(p) = args.get(i) {
@@ -268,6 +294,7 @@ fn main() {
                      \x20                 [--clock-train ideal|cam|elastic] [--cam-radius R0] [--cam-backlash DELTA] [--bus-segments N] [--axial-scale K]\n\
                      \x20                 [--circuit OUT.json] [--save-project OUT.steric] [--report-dir DIR] [--audit-presets]\n\
                      \x20                 [--stl OUT.stl] [--split-plates DIR] [--export-gds OUT.gds] [--export-svg OUT.svg]\n\
+                     \x20                 [--pdk2-stack multipoly|polymumps|soi] [--export-lyp OUT.lyp] [--export-drc OUT.drc]\n\
                      \x20                 [--stl-mm-per-stroke MM] [--stl-clearance MM] [--stl-chamfer MM] [--no-frame] [--no-coupon]\n\
                      Automatically dispatches sequential Yosys JSON ($_DFF_P_) to 4-phase feedback P&R,\n\
                      and reversible targets (--real, --janus, --bennett, rev_alu*, rev_risc*, rev_sram*, streaming_*, autonomous_computer, cuccaro*) to 2-Tier 3D Mirror P&R."
@@ -1039,7 +1066,7 @@ fn main() {
     }
 
     if let Some(path) = out_gds {
-        let gds_opts = GdsiiExportOptions::for_spec(&spec);
+        let gds_opts = GdsiiExportOptions::for_stack(&spec, pdk2_stack);
         let gds_bytes = export_pdk2_gdsii(&spec, gds_opts.clone());
         match parse_and_validate_gdsii(&gds_bytes, gds_opts.rules) {
             Ok(audit) => {
@@ -1048,7 +1075,8 @@ fn main() {
                     std::process::exit(1);
                 }
                 println!(
-                    "Wrote PDK-2 binary GDSII v6.0: {} ({} bytes, {} polygons, {} layers, {:.2} x {:.2} um, min feature {:.3} um, {})",
+                    "Wrote {} binary GDSII v6.0: {} ({} bytes, {} polygons, {} layers, {:.2} x {:.2} um, min feature {:.3} um, {})",
+                    pdk2_stack.label(),
                     path.display(),
                     audit.byte_len,
                     audit.polygon_count,
@@ -1056,7 +1084,7 @@ fn main() {
                     audit.die_width_um(),
                     audit.die_height_um(),
                     audit.min_feature_width_um,
-                    if audit.passes_pdk2_rules(gds_opts.rules) {
+                    if audit.passes_pdk2_rules_for_stack(gds_opts.rules, pdk2_stack) {
                         "PDK-2 PASS"
                     } else {
                         "PDK-2 FAIL"
@@ -1071,16 +1099,44 @@ fn main() {
     }
 
     if let Some(path) = out_svg {
-        let gds_opts = GdsiiExportOptions::for_spec(&spec);
+        let gds_opts = GdsiiExportOptions::for_stack(&spec, pdk2_stack);
         let svg = export_pdk2_svg_masks(&spec, gds_opts);
         if let Err(err) = fs::write(&path, &svg) {
             eprintln!("Failed to write {}: {err}", path.display());
             std::process::exit(1);
         }
         println!(
-            "Wrote PDK-2 multi-layer SVG mask set: {} ({} bytes)",
+            "Wrote {} multi-layer SVG mask set: {} ({} bytes)",
+            pdk2_stack.label(),
             path.display(),
             svg.len()
+        );
+    }
+
+    if let Some(path) = out_lyp {
+        let lyp = export_klayout_lyp(pdk2_stack);
+        if let Err(err) = fs::write(&path, &lyp) {
+            eprintln!("Failed to write {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote KLayout Layer Properties (.lyp): {} ({} bytes)",
+            path.display(),
+            lyp.len()
+        );
+    }
+
+    if let Some(path) = out_drc {
+        let gds_opts = GdsiiExportOptions::for_stack(&spec, pdk2_stack);
+        let drc_deck = export_klayout_drc(pdk2_stack, gds_opts.rules);
+        if let Err(err) = fs::write(&path, &drc_deck) {
+            eprintln!("Failed to write {}: {err}", path.display());
+            std::process::exit(1);
+        }
+        println!(
+            "Wrote KLayout Batch DRC Deck (.drc): {} ({} bytes)",
+            path.display(),
+            drc_deck.len()
         );
     }
 

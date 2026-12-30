@@ -17,8 +17,9 @@ fi
 
 yosys -q -p "
   read_verilog examples/verilog/${DESIGN}.v;
-  synth -flatten -top ${DESIGN};
-  abc -g NOR,NOT,AND,OR,XOR;
+  synth -flatten -auto-top;
+  dfflegalize -cell \$_DFF_P_ 01;
+  abc -g NOR,AND,OR,XOR,NAND,XNOR,ANDNOT;
   opt_clean -purge;
   write_json ${OUT_DIR}/yosys.json
 "

@@ -394,13 +394,16 @@ fn find_yosys_binary() -> Option<String> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn compile_via_yosys(yosys_bin: &str, source: &str) -> Result<Netlist, String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = std::env::temp_dir();
     let stamp = std::process::id();
-    let v_path = tmp.join(format!("steric_live_{stamp}.v"));
-    let json_path = tmp.join(format!("steric_live_{stamp}.json"));
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let v_path = tmp.join(format!("steric_live_{stamp}_{seq}.v"));
+    let json_path = tmp.join(format!("steric_live_{stamp}_{seq}.json"));
     std::fs::write(&v_path, source).map_err(|e| format!("write temp Verilog: {e}"))?;
     let script = format!(
-        "read_verilog {}; synth; abc -g NOR; opt; clean; write_json {}",
+        "read_verilog {}; synth -flatten -auto-top; dfflegalize -cell $_DFF_P_ 01; abc -g NOR,AND,OR,XOR,NAND,XNOR,ANDNOT; opt_clean -purge; write_json {}",
         v_path.display(),
         json_path.display()
     );

@@ -21,15 +21,20 @@ use thiserror::Error;
 
 use crate::pdk::Pdk2MemsRules;
 
-/// Lithographic process stack targeted by `PDK-2` GDSII & SVG mask export.
+/// Lithographic process stack targeted by `PDK-2` GDSII, SVG, and KLayout mask export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pdk2ProcessStack {
-    /// Multi-Poly Surface Micromachining (PolyMUMPs / SUMMiT-V style): separates X shuttles on
+    /// Multi-Poly Surface Micromachining (7-layer compact `PDK-2` stack): separates X shuttles on
     /// `POLY1 (1/0)` from Y shuttles on `POLY2 (6/0)` with sacrificial `OXIDE (4/0)` and routes
     /// electrical clock buses on `METAL (7/0)`.
     #[default]
     MultiPolySurface,
+    /// Public MEMSCAP PolyMUMPs Rev 14 multi-poly foundry stack: maps X shuttles/flexures/combs to
+    /// `POLY1 (45/0)`, Y shuttles/flexures/combs to `POLY2 (49/0)`, anchor cuts to `ANCHOR1 (43/0)`
+    /// and `POLY1_POLY2_VIA (48/0)`, anti-stiction dimples to `DIMPLE (50/0)`, ground shields to
+    /// `POLY0 (13/0)`, and clock buses/wire-bond pads to `METAL (51/0)` at `2.0 um` minimum line/space.
+    PolyMumps,
     /// Single-layer monolithic `<110>` SOI DRIE (`1/0` only): forbids any 2D X/Y rod crossover
     /// (overlapping X and Y shuttles would physically weld together in a single etch layer).
     PlanarSoi,
@@ -41,9 +46,98 @@ impl Pdk2ProcessStack {
     pub const fn label(self) -> &'static str {
         match self {
             Self::MultiPolySurface => "Multi-Poly Surface (POLY1/POLY2/METAL)",
+            Self::PolyMumps => "MEMSCAP PolyMUMPs Foundry (45/49/51)",
             Self::PlanarSoi => "Planar Single-Layer SOI (Zero-Crossover)",
         }
     }
+
+    /// Required GDSII layer numbers expected in a valid tapeout for this process stack.
+    #[must_use]
+    pub const fn required_layers(self) -> &'static [i16] {
+        match self {
+            Self::MultiPolySurface => &PDK2_ALL_LAYERS,
+            Self::PolyMumps => &POLYMUMPS_REQUIRED_LAYERS,
+            Self::PlanarSoi => &PDK2_ALL_LAYERS,
+        }
+    }
+
+    /// Resolved GDSII layer map for this process stack.
+    #[must_use]
+    pub const fn layer_map(self) -> Pdk2LayerMap {
+        match self {
+            Self::MultiPolySurface => Pdk2LayerMap {
+                x_struct: LAYER_DEVICE_SI,
+                y_struct: LAYER_POLY2,
+                x_flexure: LAYER_FLEXURES,
+                y_flexure: LAYER_POLY2,
+                x_comb: LAYER_COMB_DRIVES,
+                y_comb: LAYER_COMB_DRIVES,
+                x_anchor_via: LAYER_RELEASE_VIAS,
+                y_anchor_via: LAYER_RELEASE_VIAS,
+                release_or_dimple: LAYER_RELEASE_VIAS,
+                bond_pads: LAYER_BOND_PADS,
+                metal_bus: LAYER_METAL_BUS,
+                ground_plane: None,
+            },
+            Self::PolyMumps => Pdk2LayerMap {
+                x_struct: LAYER_POLYMUMPS_POLY1,
+                y_struct: LAYER_POLYMUMPS_POLY2,
+                x_flexure: LAYER_POLYMUMPS_POLY1,
+                y_flexure: LAYER_POLYMUMPS_POLY2,
+                x_comb: LAYER_POLYMUMPS_POLY1,
+                y_comb: LAYER_POLYMUMPS_POLY2,
+                x_anchor_via: LAYER_POLYMUMPS_ANCHOR1,
+                y_anchor_via: LAYER_POLYMUMPS_VIA,
+                release_or_dimple: LAYER_POLYMUMPS_DIMPLE,
+                bond_pads: LAYER_POLYMUMPS_METAL,
+                metal_bus: LAYER_POLYMUMPS_METAL,
+                ground_plane: Some(LAYER_POLYMUMPS_POLY0),
+            },
+            Self::PlanarSoi => Pdk2LayerMap {
+                x_struct: LAYER_DEVICE_SI,
+                y_struct: LAYER_DEVICE_SI,
+                x_flexure: LAYER_FLEXURES,
+                y_flexure: LAYER_FLEXURES,
+                x_comb: LAYER_COMB_DRIVES,
+                y_comb: LAYER_COMB_DRIVES,
+                x_anchor_via: LAYER_RELEASE_VIAS,
+                y_anchor_via: LAYER_RELEASE_VIAS,
+                release_or_dimple: LAYER_RELEASE_VIAS,
+                bond_pads: LAYER_BOND_PADS,
+                metal_bus: LAYER_METAL_BUS,
+                ground_plane: None,
+            },
+        }
+    }
+}
+
+/// Resolved GDSII layer numbers for one [`Pdk2ProcessStack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pdk2LayerMap {
+    /// Lower structural layer carrying X-axis shuttles.
+    pub x_struct: i16,
+    /// Upper structural layer carrying Y-axis shuttles (`== x_struct` on Planar SOI).
+    pub y_struct: i16,
+    /// Layer carrying X-axis folded-beam flexures.
+    pub x_flexure: i16,
+    /// Layer carrying Y-axis folded-beam flexures.
+    pub y_flexure: i16,
+    /// Layer carrying X-axis comb-drive fingers and spines.
+    pub x_comb: i16,
+    /// Layer carrying Y-axis comb-drive fingers and spines.
+    pub y_comb: i16,
+    /// Anchor cut / oxide via layer for lower X anchors.
+    pub x_anchor_via: i16,
+    /// Anchor cut / interlayer via layer for upper Y anchors.
+    pub y_anchor_via: i16,
+    /// Sacrificial oxide release window or anti-stiction dimple etch layer.
+    pub release_or_dimple: i16,
+    /// Wire-bond pad and perimeter seal-ring layer.
+    pub bond_pads: i16,
+    /// Electrical clock-phase distribution bus trace layer.
+    pub metal_bus: i16,
+    /// Optional substrate ground-plane polysilicon layer (`POLY0` on PolyMUMPs).
+    pub ground_plane: Option<i16>,
 }
 
 /// GDSII Stream Format v6.0 header version constant (`600` = `0x0258`).
@@ -71,6 +165,21 @@ pub const LAYER_POLY2: i16 = 6;
 /// Layer 7/0: `Au/Cr` Metal Electrical Clock-Phase Distribution Bus Traces.
 pub const LAYER_METAL_BUS: i16 = 7;
 
+/// MEMSCAP PolyMUMPs Layer 13/0: `POLY0` ground plane / underpass shields.
+pub const LAYER_POLYMUMPS_POLY0: i16 = 13;
+/// MEMSCAP PolyMUMPs Layer 43/0: `ANCHOR1` Oxide-1 anchor etch (`>= 4.0 um`).
+pub const LAYER_POLYMUMPS_ANCHOR1: i16 = 43;
+/// MEMSCAP PolyMUMPs Layer 45/0: `POLY1` lower structural polysilicon (`2.0 um` thick, `>= 2.0 um` width/space).
+pub const LAYER_POLYMUMPS_POLY1: i16 = 45;
+/// MEMSCAP PolyMUMPs Layer 48/0: `POLY1_POLY2_VIA` Oxide-2 via etch (`>= 4.0 um`).
+pub const LAYER_POLYMUMPS_VIA: i16 = 48;
+/// MEMSCAP PolyMUMPs Layer 49/0: `POLY2` upper structural polysilicon (`1.5 um` thick, `>= 2.0 um` width/space).
+pub const LAYER_POLYMUMPS_POLY2: i16 = 49;
+/// MEMSCAP PolyMUMPs Layer 50/0: `DIMPLE` anti-stiction dimple etch (`>= 2.0 um`).
+pub const LAYER_POLYMUMPS_DIMPLE: i16 = 50;
+/// MEMSCAP PolyMUMPs Layer 51/0: `METAL` `Au/Cr` bond pads & clock bus routing (`>= 3.0 um`).
+pub const LAYER_POLYMUMPS_METAL: i16 = 51;
+
 /// All five baseline `PDK-2` mask layer IDs in lithographic stack order.
 pub const PDK2_ALL_LAYERS: [i16; 5] = [
     LAYER_DEVICE_SI,
@@ -90,6 +199,26 @@ pub const PDK2_MULTIPOLY_LAYERS: [i16; 7] = [
     LAYER_RELEASE_VIAS,
     LAYER_METAL_BUS,
     LAYER_BOND_PADS,
+];
+
+/// Core MEMSCAP PolyMUMPs Rev 14 mask layer IDs (`POLY0`, `ANCHOR1`, `POLY1`, `VIA`, `POLY2`, `DIMPLE`, `METAL`).
+pub const POLYMUMPS_ALL_LAYERS: [i16; 7] = [
+    LAYER_POLYMUMPS_POLY0,
+    LAYER_POLYMUMPS_ANCHOR1,
+    LAYER_POLYMUMPS_POLY1,
+    LAYER_POLYMUMPS_VIA,
+    LAYER_POLYMUMPS_POLY2,
+    LAYER_POLYMUMPS_DIMPLE,
+    LAYER_POLYMUMPS_METAL,
+];
+
+/// Minimum required PolyMUMPs layers for structural + anchor + metal verification.
+pub const POLYMUMPS_REQUIRED_LAYERS: [i16; 5] = [
+    LAYER_POLYMUMPS_POLY0,
+    LAYER_POLYMUMPS_ANCHOR1,
+    LAYER_POLYMUMPS_POLY1,
+    LAYER_POLYMUMPS_DIMPLE,
+    LAYER_POLYMUMPS_METAL,
 ];
 
 // GDSII Stream Format v6.0 record opcodes (`(record_type << 8) | data_type`).
@@ -160,6 +289,32 @@ impl Default for GdsiiExportOptions {
 }
 
 impl GdsiiExportOptions {
+    /// Derives `PDK-2` GDSII export options from a [`CircuitSpec`] for a specific foundry
+    /// [`Pdk2ProcessStack`], automatically applying real MEMSCAP PolyMUMPs `2.0 um` line/space
+    /// scaling when `stack == Pdk2ProcessStack::PolyMumps`.
+    #[must_use]
+    pub fn for_stack(spec: &CircuitSpec, stack: Pdk2ProcessStack) -> Self {
+        if stack == Pdk2ProcessStack::PolyMumps {
+            return Self {
+                rules: Pdk2MemsRules::polymumps_2um(),
+                stack,
+                um_per_stroke: 16.0,
+                flexure_beam_width_um: 2.0,
+                flexure_arm_span_um: 14.0,
+                comb_finger_width_um: 2.0,
+                comb_finger_gap_um: 2.2,
+                comb_finger_length_um: 8.0,
+                comb_finger_pairs: 3,
+                include_die_frame: true,
+                library_name: None,
+                cell_name: None,
+            };
+        }
+        let mut opts = Self::for_spec(spec);
+        opts.stack = stack;
+        opts
+    }
+
     /// Derives `PDK-2` GDSII export options from a [`CircuitSpec`], preserving its MEMS scale
     /// and flexure beam width when in the micrometer regime and falling back to `PDK-2` SOI
     /// `2.0 um/stroke` defaults for nanometer or millimeter specs.
@@ -285,21 +440,38 @@ impl GdsiiAudit {
     /// Returns `true` when all five `PDK-2` layers (`1..=5`) contain at least one polygon.
     #[must_use]
     pub fn has_all_pdk2_layers(&self) -> bool {
-        PDK2_ALL_LAYERS
+        self.has_all_layers_for_stack(Pdk2ProcessStack::MultiPolySurface)
+    }
+
+    /// Returns `true` when every required layer for `stack` contains at least one polygon.
+    #[must_use]
+    pub fn has_all_layers_for_stack(&self, stack: Pdk2ProcessStack) -> bool {
+        stack
+            .required_layers()
             .iter()
             .all(|layer| self.layers.get(layer).is_some_and(|s| s.polygon_count > 0))
     }
 
     /// Returns `true` when the parsed binary GDSII passes structural framing, closed-polygon,
-    /// positive-area, 5-layer coverage, and [`Pdk2MemsRules`] minimum feature width checks.
+    /// positive-area, layer coverage, and [`Pdk2MemsRules`] minimum feature width checks.
     #[must_use]
     pub fn passes_pdk2_rules(&self, rules: Pdk2MemsRules) -> bool {
+        self.passes_pdk2_rules_for_stack(rules, Pdk2ProcessStack::MultiPolySurface)
+    }
+
+    /// Returns `true` when the parsed binary GDSII passes all checks for a specific `stack`.
+    #[must_use]
+    pub fn passes_pdk2_rules_for_stack(
+        &self,
+        rules: Pdk2MemsRules,
+        stack: Pdk2ProcessStack,
+    ) -> bool {
         self.gds_version == GDSII_VERSION_6
             && self.polygon_count > 0
             && self.unclosed_polygons == 0
             && self.zero_area_polygons == 0
             && self.min_width_violations == 0
-            && self.has_all_pdk2_layers()
+            && self.has_all_layers_for_stack(stack)
             && self.min_feature_width_um.is_finite()
             && self.min_feature_width_um + 1.0e-6 >= f64::from(rules.min_flexure_beam_width_um)
             && (self.db_unit_m - GDSII_DB_UNIT_M).abs() <= 1.0e-15
@@ -337,6 +509,7 @@ impl Pdk2OverlapAudit {
 #[must_use]
 pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> Pdk2OverlapAudit {
     let plan = Pdk2MaskPlan::build(spec, opts);
+    let lmap = opts.stack.layer_map();
     let mut planar_xy_crossovers = 0usize;
     let mut same_layer_shuttle_overlaps = 0usize;
     let mut flexure_comb_overlaps = 0usize;
@@ -344,7 +517,7 @@ pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> 
     let metal_bus_traces = plan
         .rects
         .iter()
-        .filter(|r| r.layer == LAYER_METAL_BUS)
+        .filter(|r| r.layer == lmap.metal_bus)
         .count();
 
     let owned: Vec<&MaskRect> = plan
@@ -352,10 +525,12 @@ pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> 
         .iter()
         .filter(|r| {
             r.owner_rod.is_some()
-                && matches!(
-                    r.layer,
-                    LAYER_DEVICE_SI | LAYER_POLY2 | LAYER_FLEXURES | LAYER_COMB_DRIVES
-                )
+                && (r.layer == lmap.x_struct
+                    || r.layer == lmap.y_struct
+                    || r.layer == lmap.x_flexure
+                    || r.layer == lmap.y_flexure
+                    || r.layer == lmap.x_comb
+                    || r.layer == lmap.y_comb)
         })
         .take(2_500)
         .collect();
@@ -375,8 +550,8 @@ pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> 
                 continue;
             }
             let pair = (ra.min(rb), ra.max(rb));
-            let a_struct = matches!(a.layer, LAYER_DEVICE_SI | LAYER_POLY2);
-            let b_struct = matches!(b.layer, LAYER_DEVICE_SI | LAYER_POLY2);
+            let a_struct = a.layer == lmap.x_struct || a.layer == lmap.y_struct;
+            let b_struct = b.layer == lmap.x_struct || b.layer == lmap.y_struct;
 
             if a_struct && b_struct && a.layer == b.layer {
                 if seen_shuttle_pairs.insert(pair) {
@@ -404,8 +579,14 @@ pub fn audit_pdk2_2d_overlaps(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> 
                         }
                     }
                 }
-            } else if (matches!(a.layer, LAYER_FLEXURES | LAYER_COMB_DRIVES)
-                || matches!(b.layer, LAYER_FLEXURES | LAYER_COMB_DRIVES))
+            } else if ((a.layer == lmap.x_flexure
+                || a.layer == lmap.y_flexure
+                || a.layer == lmap.x_comb
+                || a.layer == lmap.y_comb)
+                || (b.layer == lmap.x_flexure
+                    || b.layer == lmap.y_flexure
+                    || b.layer == lmap.x_comb
+                    || b.layer == lmap.y_comb))
                 && seen_act_pairs.insert(pair)
             {
                 flexure_comb_overlaps += 1;
@@ -457,18 +638,53 @@ struct Pdk2MaskPlan {
 }
 
 impl Pdk2MaskPlan {
+    #[allow(clippy::too_many_lines)]
     fn build(spec: &CircuitSpec, opts: &GdsiiExportOptions) -> Self {
         let um = opts.um_per_stroke.max(0.1);
+        let lmap = opts.stack.layer_map();
+        let is_polymumps = opts.stack == Pdk2ProcessStack::PolyMumps;
         let min_w = f64::from(opts.rules.min_flexure_beam_width_um).max(0.25);
         let min_gap = f64::from(opts.rules.min_etch_release_clearance_um).max(0.35);
 
         let flex_w = opts.flexure_beam_width_um.max(min_w);
-        let flex_gap = min_gap.max(0.40);
-        let flex_arm_span = opts.flexure_arm_span_um.max(2.0);
+        let flex_gap = min_gap.max(if is_polymumps { 2.2 } else { 0.40 });
+        let flex_arm_span_req = opts
+            .flexure_arm_span_um
+            .max(if is_polymumps { 10.0 } else { 1.6 });
         let comb_w = opts.comb_finger_width_um.max(min_w);
         let comb_gap = opts.comb_finger_gap_um.max(min_gap);
-        let comb_len = opts.comb_finger_length_um.max(0.8);
-        let comb_pairs = opts.comb_finger_pairs.clamp(2, 8);
+        let comb_len = opts
+            .comb_finger_length_um
+            .max(if is_polymumps { 6.0 } else { 0.8 });
+        let comb_pairs_req = opts.comb_finger_pairs.clamp(1, 8);
+
+        // Compute minimum distinct parallel track pitch along X and Y so flexures and comb drives
+        // stay strictly inside their own track lane without colliding with neighboring tracks.
+        let axis_min_pitch = |axis: Axis| -> f64 {
+            let mut coords: Vec<f64> = spec
+                .rods
+                .iter()
+                .filter(|r| r.axis == axis)
+                .map(|r| {
+                    f64::from(match axis {
+                        Axis::X => r.origin[1],
+                        Axis::Y => r.origin[0],
+                        Axis::Z => r.origin[0],
+                    }) * um
+                })
+                .collect();
+            coords.sort_by(f64::total_cmp);
+            let mut min_d = f64::INFINITY;
+            for w in coords.windows(2) {
+                let d = w[1] - w[0];
+                if d > 0.5 * um {
+                    min_d = min_d.min(d);
+                }
+            }
+            if min_d.is_finite() { min_d } else { 2.4 * um }
+        };
+        let min_x_pitch = axis_min_pitch(Axis::X);
+        let min_y_pitch = axis_min_pitch(Axis::Y);
 
         let mut rects: Vec<MaskRect> = Vec::with_capacity(spec.rods.len() * 24 + 64);
 
@@ -499,12 +715,9 @@ impl Pdk2MaskPlan {
             |rects: &mut Vec<MaskRect>, layer: i16, x0: f64, y0: f64, x1: f64, y1: f64| {
                 push_rect_owned(rects, layer, None, x0, y0, x1, y1);
             };
-        let y_struct_layer = match opts.stack {
-            Pdk2ProcessStack::MultiPolySurface => LAYER_POLY2,
-            Pdk2ProcessStack::PlanarSoi => LAYER_DEVICE_SI,
-        };
+        let y_struct_layer = lmap.y_struct;
 
-        // Track driven rods for Layer 3/0 electrostatic comb-drive placement.
+        // Track driven rods for electrostatic comb-drive placement.
         let mut driven_rods: BTreeSet<usize> = BTreeSet::new();
         for d in &spec.drives {
             if d.kind != DriveKind::ConstantTarget {
@@ -519,7 +732,43 @@ impl Pdk2MaskPlan {
             }
         }
 
-        // Layer 1/0: Device Silicon rods + steric interlock knobs.
+        let truss_w = (flex_w * 1.35).max(min_w);
+        let anchor_sz = if is_polymumps {
+            6.0_f64
+        } else {
+            (flex_w * 2.4).max(0.68)
+        };
+        let anchor_via_sz = if is_polymumps {
+            4.0_f64
+        } else {
+            (0.65 * anchor_sz).max(min_w)
+        };
+        let comb_pitch = 2.0 * (comb_w + comb_gap);
+        let spine_t = (comb_w * 1.4).max(min_w);
+        let stator_spine_w = if is_polymumps {
+            6.0_f64
+        } else {
+            (spine_t * 1.25).max(min_w + 0.16)
+        };
+
+        let clamp_flex_span = |pitch: f64, w0: f64| -> f64 {
+            let max_span = 0.5 * pitch - 0.5 * w0 - 0.5 * truss_w - 0.65 * min_gap;
+            let min_span = flex_gap + anchor_sz + 0.5 * truss_w;
+            if max_span >= min_span {
+                flex_arm_span_req.min(max_span)
+            } else {
+                min_span
+            }
+        };
+        let clamp_comb_pairs = |pitch: f64| -> usize {
+            let avail = pitch - 2.0 * comb_w - 1.3 * min_gap;
+            let max_p = (avail / comb_pitch).floor().max(1.0) as usize;
+            comb_pairs_req.min(max_p).max(1)
+        };
+        let comb_pairs_x = clamp_comb_pairs(min_x_pitch);
+        let comb_pairs_y = clamp_comb_pairs(min_y_pitch);
+
+        // Structural rods, flexures, comb drives, and anchor/dimple cuts.
         for (idx, rod) in spec.rods.iter().enumerate() {
             let ox = f64::from(rod.origin[0]) * um;
             let oy = f64::from(rod.origin[1]) * um;
@@ -533,45 +782,56 @@ impl Pdk2MaskPlan {
                     let x1 = ox + len;
                     let y0 = oy - 0.5 * w0;
                     let y1 = oy + 0.5 * w0;
-                    push_rect_owned(&mut rects, LAYER_DEVICE_SI, Some(idx), x0, y0, x1, y1);
+                    // Extend shuttle ends cleanly past any steric interlock knobs by `end_ext`
+                    // so folded-beam flexure legs maintain >= flex_gap clearance from every knob.
+                    let end_ext = flex_gap + 0.5 * flex_w;
+                    let fx0 = x0 - end_ext;
+                    let fx1 = x1 + end_ext;
+                    push_rect_owned(&mut rects, lmap.x_struct, Some(idx), fx0, y0, fx1, y1);
 
-                    // Layer 4/0: Sacrificial oxide release window framing suspended X shuttle.
-                    let rel_pad = min_gap.max(0.45);
-                    push_rect(
-                        &mut rects,
-                        LAYER_RELEASE_VIAS,
-                        x0 - rel_pad,
-                        y0 - rel_pad,
-                        x1 + rel_pad,
-                        y1 + rel_pad,
-                    );
+                    // On PolyMUMPs, emit periodic anti-stiction DIMPLE (50/0) etches along shuttle.
+                    if is_polymumps {
+                        let dimple_sz = 2.0_f64;
+                        let dimple_step = 24.0_f64;
+                        let mut dx = x0 + 4.0;
+                        while dx + dimple_sz <= x1 - 4.0 {
+                            push_rect(
+                                &mut rects,
+                                lmap.release_or_dimple,
+                                dx,
+                                oy - 0.5 * dimple_sz,
+                                dx + dimple_sz,
+                                oy + 0.5 * dimple_sz,
+                            );
+                            dx += dimple_step;
+                        }
+                    }
 
-                    // Layer 2/0: Folded-beam compliant flexures anchored at both ends of X shuttle.
-                    let truss_w = (flex_w * 1.35).max(0.38);
-                    let anchor_sz = (flex_w * 2.4).max(0.68);
-                    let end_inset = (0.5 * flex_w).min(0.25 * len);
-                    for &(end_x, dir_x) in &[(x0 + end_inset, -1.0_f64), (x1 - end_inset, 1.0_f64)]
-                    {
+                    // Folded-beam compliant flexures anchored at both ends of X shuttle, with
+                    // exact >= flex_gap clearance between inner leg and anchor stub.
+                    let flex_arm_span = clamp_flex_span(min_x_pitch, w0);
+                    let outer_dx = 0.5 * flex_w + flex_gap + 0.5 * anchor_sz;
+                    for &(end_x, dir_x) in &[
+                        (fx0 + 0.5 * flex_w, -1.0_f64),
+                        (fx1 - 0.5 * flex_w, 1.0_f64),
+                    ] {
                         for side in [-1.0_f64, 1.0_f64] {
                             let y_start = oy + side * 0.5 * w0;
                             let y_far = y_start + side * flex_arm_span;
-                            // Inner flexure leg connected to shuttle body.
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.x_flexure,
                                 end_x - 0.5 * flex_w,
                                 y_start,
                                 end_x + 0.5 * flex_w,
                                 y_far,
                             );
-                            // Outer return flexure leg spaced by >= min_etch_release_clearance_um.
-                            let outer_x = end_x + dir_x * (flex_w + flex_gap);
-                            // Folded-beam end truss joining inner and outer legs.
+                            let outer_x = end_x + dir_x * outer_dx;
                             let truss_x0 = (end_x - 0.5 * flex_w).min(outer_x - 0.5 * flex_w);
                             let truss_x1 = (end_x + 0.5 * flex_w).max(outer_x + 0.5 * flex_w);
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.x_flexure,
                                 truss_x0,
                                 y_far - 0.5 * truss_w,
                                 truss_x1,
@@ -580,16 +840,15 @@ impl Pdk2MaskPlan {
                             let y_anchor = y_start + side * (flex_gap + 0.5 * anchor_sz);
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.x_flexure,
                                 outer_x - 0.5 * flex_w,
                                 y_anchor,
                                 outer_x + 0.5 * flex_w,
                                 y_far,
                             );
-                            // Grounded silicon flexure anchor stub + oxide anchor via.
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.x_flexure,
                                 outer_x - 0.5 * anchor_sz,
                                 y_anchor - 0.5 * anchor_sz,
                                 outer_x + 0.5 * anchor_sz,
@@ -597,63 +856,57 @@ impl Pdk2MaskPlan {
                             );
                             push_rect(
                                 &mut rects,
-                                LAYER_RELEASE_VIAS,
-                                outer_x - 0.35 * anchor_sz,
-                                y_anchor - 0.35 * anchor_sz,
-                                outer_x + 0.35 * anchor_sz,
-                                y_anchor + 0.35 * anchor_sz,
+                                lmap.x_anchor_via,
+                                outer_x - 0.5 * anchor_via_sz,
+                                y_anchor - 0.5 * anchor_via_sz,
+                                outer_x + 0.5 * anchor_via_sz,
+                                y_anchor + 0.5 * anchor_via_sz,
                             );
                         }
                     }
 
-                    // Layer 3/0: Electrostatic comb-drive actuator on driven X rods.
+                    // Electrostatic comb-drive actuator on driven X rods (spaced outside anchor stub).
                     if driven_rods.contains(&idx) {
-                        let pitch = 2.0 * (comb_w + comb_gap);
-                        let spine_t = (comb_w * 1.4).max(0.42);
-                        let half_span = 0.5 * (comb_pairs as f64) * pitch;
-                        let rotor_spine_x = x0 - (flex_w + flex_gap + spine_t);
-                        // Drive stem connecting shuttle -X end to rotor comb spine.
+                        let half_span = 0.5 * (comb_pairs_x as f64) * comb_pitch;
+                        let rotor_spine_x = fx0 - (outer_dx + 0.5 * anchor_sz + flex_gap + spine_t);
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.x_comb,
                             rotor_spine_x,
                             oy - 0.5 * comb_w,
-                            x0,
+                            fx0,
                             oy + 0.5 * comb_w,
                         );
-                        // Rotor comb spine.
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.x_comb,
                             rotor_spine_x - spine_t,
                             oy - half_span - comb_w,
                             rotor_spine_x,
                             oy + half_span + comb_w,
                         );
-                        // Interdigitated rotor fingers extending -X.
                         let finger_x1 = rotor_spine_x - spine_t;
                         let finger_x0 = finger_x1 - comb_len;
-                        for f in 0..comb_pairs {
-                            let fy = oy - half_span + (f as f64 + 0.5) * pitch;
+                        for f in 0..comb_pairs_x {
+                            let fy = oy - half_span + (f as f64 + 0.5) * comb_pitch;
                             push_rect(
                                 &mut rects,
-                                LAYER_COMB_DRIVES,
+                                lmap.x_comb,
                                 finger_x0,
                                 fy - 0.5 * comb_w,
                                 finger_x1,
                                 fy + 0.5 * comb_w,
                             );
                         }
-                        // Interdigitated stator fingers offset by `comb_w + comb_gap` + stator spine.
                         let stator_finger_x1 = finger_x1 - comb_gap;
                         let stator_finger_x0 = stator_finger_x1 - comb_len;
                         let stator_spine_x1 = stator_finger_x0;
-                        let stator_spine_x0 = stator_spine_x1 - spine_t * 1.25;
-                        for f in 0..=comb_pairs {
-                            let fy = oy - half_span + (f as f64) * pitch;
+                        let stator_spine_x0 = stator_spine_x1 - stator_spine_w;
+                        for f in 0..=comb_pairs_x {
+                            let fy = oy - half_span + (f as f64) * comb_pitch;
                             push_rect(
                                 &mut rects,
-                                LAYER_COMB_DRIVES,
+                                lmap.x_comb,
                                 stator_finger_x0,
                                 fy - 0.5 * comb_w,
                                 stator_finger_x1,
@@ -662,20 +915,23 @@ impl Pdk2MaskPlan {
                         }
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.x_comb,
                             stator_spine_x0,
                             oy - half_span - comb_w,
                             stator_spine_x1,
                             oy + half_span + comb_w,
                         );
-                        // Stator oxide anchor via.
+                        let via_margin = if is_polymumps { 1.0 } else { 0.08 };
+                        let via_x0 = stator_spine_x0 + via_margin;
+                        let via_x1 = (stator_spine_x1 - via_margin).max(via_x0 + anchor_via_sz);
+                        let via_half_y = (0.6 * half_span).max(0.5 * anchor_via_sz);
                         push_rect(
                             &mut rects,
-                            LAYER_RELEASE_VIAS,
-                            stator_spine_x0 + 0.08,
-                            oy - 0.6 * half_span,
-                            stator_spine_x1 - 0.08,
-                            oy + 0.6 * half_span,
+                            lmap.x_anchor_via,
+                            via_x0,
+                            oy - via_half_y,
+                            via_x1,
+                            oy + via_half_y,
                         );
                     }
                 }
@@ -684,42 +940,35 @@ impl Pdk2MaskPlan {
                     let x1 = ox + 0.5 * w0;
                     let y0 = oy;
                     let y1 = oy + len;
-                    push_rect_owned(&mut rects, y_struct_layer, Some(idx), x0, y0, x1, y1);
+                    let end_ext = flex_gap + 0.5 * flex_w;
+                    let fy0 = y0 - end_ext;
+                    let fy1 = y1 + end_ext;
+                    push_rect_owned(&mut rects, y_struct_layer, Some(idx), x0, fy0, x1, fy1);
 
-                    // Layer 4/0: Sacrificial oxide release window framing suspended Y shuttle.
-                    let rel_pad = min_gap.max(0.45);
-                    push_rect(
-                        &mut rects,
-                        LAYER_RELEASE_VIAS,
-                        x0 - rel_pad,
-                        y0 - rel_pad,
-                        x1 + rel_pad,
-                        y1 + rel_pad,
-                    );
-
-                    // Layer 2/0: Folded-beam compliant flexures anchored at both ends of Y shuttle.
-                    let truss_w = (flex_w * 1.35).max(0.38);
-                    let anchor_sz = (flex_w * 2.4).max(0.68);
-                    let end_inset = (0.5 * flex_w).min(0.25 * len);
-                    for &(end_y, dir_y) in &[(y0 + end_inset, -1.0_f64), (y1 - end_inset, 1.0_f64)]
-                    {
+                    // Folded-beam compliant flexures anchored at both ends of Y shuttle.
+                    let flex_arm_span = clamp_flex_span(min_y_pitch, w0);
+                    let outer_dy = 0.5 * flex_w + flex_gap + 0.5 * anchor_sz;
+                    for &(end_y, dir_y) in &[
+                        (fy0 + 0.5 * flex_w, -1.0_f64),
+                        (fy1 - 0.5 * flex_w, 1.0_f64),
+                    ] {
                         for side in [-1.0_f64, 1.0_f64] {
                             let x_start = ox + side * 0.5 * w0;
                             let x_far = x_start + side * flex_arm_span;
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.y_flexure,
                                 x_start,
                                 end_y - 0.5 * flex_w,
                                 x_far,
                                 end_y + 0.5 * flex_w,
                             );
-                            let outer_y = end_y + dir_y * (flex_w + flex_gap);
+                            let outer_y = end_y + dir_y * outer_dy;
                             let truss_y0 = (end_y - 0.5 * flex_w).min(outer_y - 0.5 * flex_w);
                             let truss_y1 = (end_y + 0.5 * flex_w).max(outer_y + 0.5 * flex_w);
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.y_flexure,
                                 x_far - 0.5 * truss_w,
                                 truss_y0,
                                 x_far + 0.5 * truss_w,
@@ -728,7 +977,7 @@ impl Pdk2MaskPlan {
                             let x_anchor = x_start + side * (flex_gap + 0.5 * anchor_sz);
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.y_flexure,
                                 x_anchor,
                                 outer_y - 0.5 * flex_w,
                                 x_far,
@@ -736,7 +985,7 @@ impl Pdk2MaskPlan {
                             );
                             push_rect(
                                 &mut rects,
-                                LAYER_FLEXURES,
+                                lmap.y_flexure,
                                 x_anchor - 0.5 * anchor_sz,
                                 outer_y - 0.5 * anchor_sz,
                                 x_anchor + 0.5 * anchor_sz,
@@ -744,32 +993,30 @@ impl Pdk2MaskPlan {
                             );
                             push_rect(
                                 &mut rects,
-                                LAYER_RELEASE_VIAS,
-                                x_anchor - 0.35 * anchor_sz,
-                                outer_y - 0.35 * anchor_sz,
-                                x_anchor + 0.35 * anchor_sz,
-                                outer_y + 0.35 * anchor_sz,
+                                lmap.y_anchor_via,
+                                x_anchor - 0.5 * anchor_via_sz,
+                                outer_y - 0.5 * anchor_via_sz,
+                                x_anchor + 0.5 * anchor_via_sz,
+                                outer_y + 0.5 * anchor_via_sz,
                             );
                         }
                     }
 
-                    // Layer 3/0: Electrostatic comb-drive actuator on driven Y rods.
+                    // Electrostatic comb-drive actuator on driven Y rods (spaced outside anchor stub).
                     if driven_rods.contains(&idx) {
-                        let pitch = 2.0 * (comb_w + comb_gap);
-                        let spine_t = (comb_w * 1.4).max(0.42);
-                        let half_span = 0.5 * (comb_pairs as f64) * pitch;
-                        let rotor_spine_y = y0 - (flex_w + flex_gap + spine_t);
+                        let half_span = 0.5 * (comb_pairs_y as f64) * comb_pitch;
+                        let rotor_spine_y = fy0 - (outer_dy + 0.5 * anchor_sz + flex_gap + spine_t);
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.y_comb,
                             ox - 0.5 * comb_w,
                             rotor_spine_y,
                             ox + 0.5 * comb_w,
-                            y0,
+                            fy0,
                         );
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.y_comb,
                             ox - half_span - comb_w,
                             rotor_spine_y - spine_t,
                             ox + half_span + comb_w,
@@ -777,11 +1024,11 @@ impl Pdk2MaskPlan {
                         );
                         let finger_y1 = rotor_spine_y - spine_t;
                         let finger_y0 = finger_y1 - comb_len;
-                        for f in 0..comb_pairs {
-                            let fx = ox - half_span + (f as f64 + 0.5) * pitch;
+                        for f in 0..comb_pairs_y {
+                            let fx = ox - half_span + (f as f64 + 0.5) * comb_pitch;
                             push_rect(
                                 &mut rects,
-                                LAYER_COMB_DRIVES,
+                                lmap.y_comb,
                                 fx - 0.5 * comb_w,
                                 finger_y0,
                                 fx + 0.5 * comb_w,
@@ -791,12 +1038,12 @@ impl Pdk2MaskPlan {
                         let stator_finger_y1 = finger_y1 - comb_gap;
                         let stator_finger_y0 = stator_finger_y1 - comb_len;
                         let stator_spine_y1 = stator_finger_y0;
-                        let stator_spine_y0 = stator_spine_y1 - spine_t * 1.25;
-                        for f in 0..=comb_pairs {
-                            let fx = ox - half_span + (f as f64) * pitch;
+                        let stator_spine_y0 = stator_spine_y1 - stator_spine_w;
+                        for f in 0..=comb_pairs_y {
+                            let fx = ox - half_span + (f as f64) * comb_pitch;
                             push_rect(
                                 &mut rects,
-                                LAYER_COMB_DRIVES,
+                                lmap.y_comb,
                                 fx - 0.5 * comb_w,
                                 stator_finger_y0,
                                 fx + 0.5 * comb_w,
@@ -805,19 +1052,23 @@ impl Pdk2MaskPlan {
                         }
                         push_rect(
                             &mut rects,
-                            LAYER_COMB_DRIVES,
+                            lmap.y_comb,
                             ox - half_span - comb_w,
                             stator_spine_y0,
                             ox + half_span + comb_w,
                             stator_spine_y1,
                         );
+                        let via_margin = if is_polymumps { 1.0 } else { 0.08 };
+                        let via_y0 = stator_spine_y0 + via_margin;
+                        let via_y1 = (stator_spine_y1 - via_margin).max(via_y0 + anchor_via_sz);
+                        let via_half_x = (0.6 * half_span).max(0.5 * anchor_via_sz);
                         push_rect(
                             &mut rects,
-                            LAYER_RELEASE_VIAS,
-                            ox - 0.6 * half_span,
-                            stator_spine_y0 + 0.08,
-                            ox + 0.6 * half_span,
-                            stator_spine_y1 - 0.08,
+                            lmap.y_anchor_via,
+                            ox - via_half_x,
+                            via_y0,
+                            ox + via_half_x,
+                            via_y1,
                         );
                     }
                 }
@@ -825,16 +1076,16 @@ impl Pdk2MaskPlan {
                     // Vertical 2-tier Z-coupler post: silicon pillar + interlayer oxide via.
                     push_rect(
                         &mut rects,
-                        LAYER_DEVICE_SI,
+                        lmap.x_struct,
                         ox - 0.5 * w0,
                         oy - 0.5 * w1,
                         ox + 0.5 * w0,
                         oy + 0.5 * w1,
                     );
-                    let via_h = (0.4 * w0).max(0.5 * min_w);
+                    let via_h = (0.4 * w0).max(0.5 * anchor_via_sz);
                     push_rect(
                         &mut rects,
-                        LAYER_RELEASE_VIAS,
+                        lmap.y_anchor_via,
                         ox - via_h,
                         oy - via_h,
                         ox + via_h,
@@ -844,7 +1095,7 @@ impl Pdk2MaskPlan {
             }
         }
 
-        // Layer 1/0 (POLY1) / Layer 6/0 (POLY2): Steric interlock knobs attached to each rod.
+        // Steric interlock knobs attached to each rod on its structural silicon layer.
         for knob in &spec.knobs {
             let Some(rod) = spec.rods.get(knob.rod) else {
                 continue;
@@ -856,7 +1107,7 @@ impl Pdk2MaskPlan {
             let k_layer = if rod.axis == Axis::Y {
                 y_struct_layer
             } else {
-                LAYER_DEVICE_SI
+                lmap.x_struct
             };
             push_rect_owned(
                 &mut rects,
@@ -869,7 +1120,7 @@ impl Pdk2MaskPlan {
             );
         }
 
-        // Compute active core bounds before emitting Layer 5/0 bond pads & perimeter die frame.
+        // Compute active core bounds before emitting bond pads, clock buses, & perimeter seal ring.
         let mut min_x = f64::INFINITY;
         let mut min_y = f64::INFINITY;
         let mut max_x = f64::NEG_INFINITY;
@@ -887,24 +1138,54 @@ impl Pdk2MaskPlan {
             max_y = 10.0;
         }
 
-        // Layer 5/0: Anchor Bond Pads & Perimeter Die Seal-Ring Frame.
+        // Bond pads, non-crossing clock-phase metal distribution buses, and perimeter seal ring.
         if opts.include_die_frame {
+            let num_phases = spec.clock.num_phases().clamp(1, 8);
             let span = (max_x - min_x).max(max_y - min_y).max(20.0);
-            let pad_sz = (span * 0.08).clamp(5.0, 24.0);
-            let ring_w = (pad_sz * 0.28).clamp(1.6, 5.0);
-            let margin = pad_sz + ring_w + 4.0;
+            let pad_sz = if is_polymumps {
+                (span * 0.08).clamp(36.0, 100.0)
+            } else {
+                (span * 0.08).clamp(5.0, 24.0)
+            };
+            let ring_w = if is_polymumps {
+                (pad_sz * 0.25).clamp(8.0, 20.0)
+            } else {
+                (pad_sz * 0.28).clamp(1.6, 5.0)
+            };
+            let pad_clear = (min_gap * 2.0).max(if is_polymumps { 6.0 } else { 1.5 });
+            let bus_w = if is_polymumps {
+                4.0_f64
+            } else {
+                (min_w * 2.4).max(0.75)
+            };
+            let bus_gap = if is_polymumps {
+                4.0_f64
+            } else {
+                min_gap.max(0.60)
+            };
+            let bus_lanes_h = if opts.stack != Pdk2ProcessStack::PlanarSoi {
+                (num_phases as f64) * (bus_w + bus_gap) + 2.0 * bus_gap
+            } else {
+                0.0
+            };
+            let margin = pad_sz + ring_w + pad_clear + (if is_polymumps { 12.0 } else { 4.0 });
 
             let dx0 = min_x - margin;
-            let dy0 = min_y - margin;
+            let dy0 = min_y - margin - bus_lanes_h;
             let dx1 = max_x + margin;
             let dy1 = max_y + margin;
 
+            // Optional POLY0 substrate shield pads under the core on PolyMUMPs.
+            if let Some(poly0) = lmap.ground_plane {
+                push_rect(&mut rects, poly0, min_x, min_y, max_x, max_y);
+            }
+
             // 4-sided perimeter die seal ring.
-            push_rect(&mut rects, LAYER_BOND_PADS, dx0, dy0, dx1, dy0 + ring_w);
-            push_rect(&mut rects, LAYER_BOND_PADS, dx0, dy1 - ring_w, dx1, dy1);
+            push_rect(&mut rects, lmap.bond_pads, dx0, dy0, dx1, dy0 + ring_w);
+            push_rect(&mut rects, lmap.bond_pads, dx0, dy1 - ring_w, dx1, dy1);
             push_rect(
                 &mut rects,
-                LAYER_BOND_PADS,
+                lmap.bond_pads,
                 dx0,
                 dy0 + ring_w,
                 dx0 + ring_w,
@@ -912,7 +1193,7 @@ impl Pdk2MaskPlan {
             );
             push_rect(
                 &mut rects,
-                LAYER_BOND_PADS,
+                lmap.bond_pads,
                 dx1 - ring_w,
                 dy0 + ring_w,
                 dx1,
@@ -920,7 +1201,7 @@ impl Pdk2MaskPlan {
             );
 
             // 4 corner substrate / ground bond pads inside the seal ring.
-            let p_in = ring_w + 1.5;
+            let p_in = ring_w + pad_clear;
             let corners = [
                 (dx0 + p_in, dy0 + p_in),
                 (dx1 - p_in - pad_sz, dy0 + p_in),
@@ -928,58 +1209,51 @@ impl Pdk2MaskPlan {
                 (dx1 - p_in - pad_sz, dy1 - p_in - pad_sz),
             ];
             for (px, py) in corners {
-                push_rect(
-                    &mut rects,
-                    LAYER_BOND_PADS,
-                    px,
-                    py,
-                    px + pad_sz,
-                    py + pad_sz,
-                );
+                push_rect(&mut rects, lmap.bond_pads, px, py, px + pad_sz, py + pad_sz);
             }
 
-            // Clock-phase drive bond pads evenly spaced along the bottom (-Y) perimeter edge.
-            let num_phases = spec.clock.num_phases().clamp(1, 8);
-            let avail_x0 = dx0 + p_in + pad_sz + 2.0;
-            let avail_x1 = dx1 - p_in - pad_sz - 2.0;
+            // Clock-phase drive bond pads evenly spaced along the bottom (-Y) perimeter edge,
+            // with non-crossing nested L-routed metal buses (pad 0 = lowest lane, pad p = lane p,
+            // each turning left strictly above pads 0..p-1 so all phases stay electrically isolated).
+            let avail_x0 = dx0 + p_in + pad_sz + pad_clear;
+            let avail_x1 = dx1 - p_in - pad_sz - pad_clear;
             if avail_x1 - avail_x0 >= pad_sz {
                 let count =
-                    num_phases.min(((avail_x1 - avail_x0) / (pad_sz + 1.5)).floor() as usize);
+                    num_phases.min(((avail_x1 - avail_x0) / (pad_sz + pad_clear)).floor() as usize);
                 if count > 0 {
                     let step = (avail_x1 - avail_x0) / (count as f64);
+                    let bus_y0 = dy0 + p_in + pad_sz;
+                    let bus_left_x = dx0 + p_in;
                     for p in 0..count {
                         let cx = avail_x0 + (p as f64 + 0.5) * step;
                         push_rect(
                             &mut rects,
-                            LAYER_BOND_PADS,
+                            lmap.bond_pads,
                             cx - 0.5 * pad_sz,
                             dy0 + p_in,
                             cx + 0.5 * pad_sz,
-                            dy0 + p_in + pad_sz,
+                            bus_y0,
                         );
-                        // Layer 7/0: Metal clock-phase distribution bus trace from pad into core margin.
-                        if opts.stack == Pdk2ProcessStack::MultiPolySurface {
-                            let bus_w = (min_w * 2.4).max(0.75);
-                            let bus_y0 = dy0 + p_in + pad_sz;
-                            let bus_y1 =
-                                (min_y - 1.2 - (p as f64) * (bus_w + 0.5)).max(bus_y0 + bus_w);
+                        if opts.stack != Pdk2ProcessStack::PlanarSoi {
+                            let lane_y0 = bus_y0 + bus_gap + (p as f64) * (bus_w + bus_gap);
+                            let lane_y1 = lane_y0 + bus_w;
+                            // Vertical stub from top edge of pad `p` up into its dedicated lane.
                             push_rect(
                                 &mut rects,
-                                LAYER_METAL_BUS,
+                                lmap.metal_bus,
                                 cx - 0.5 * bus_w,
                                 bus_y0,
                                 cx + 0.5 * bus_w,
-                                bus_y1,
+                                lane_y1,
                             );
-                            let man_x0 = (min_x - 1.0).min(cx - 0.5 * bus_w);
-                            let man_x1 = (max_x + 1.0).max(cx + 0.5 * bus_w);
+                            // Horizontal clock-phase lane running left cleanly above pads `0..p-1`.
                             push_rect(
                                 &mut rects,
-                                LAYER_METAL_BUS,
-                                man_x0,
-                                bus_y1 - bus_w,
-                                man_x1,
-                                bus_y1,
+                                lmap.metal_bus,
+                                bus_left_x,
+                                lane_y0,
+                                cx + 0.5 * bus_w,
+                                lane_y1,
                             );
                         }
                     }
@@ -1518,68 +1792,130 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
     let map_y = |y_um: f64| oy + (max_y - y_um) * scale;
 
     // Layer styling metadata: (layer_id, group_id, label, fill, stroke, opacity).
-    let layer_styles: [(i16, &str, &str, &str, &str, f64); 7] = [
-        (
-            LAYER_RELEASE_VIAS,
-            "layer-4-release-vias",
-            "4/0 Sacrificial Oxide / Vias",
-            "#5B6B82",
-            "#8CA0BC",
-            0.22,
-        ),
-        (
-            LAYER_BOND_PADS,
-            "layer-5-bond-pads",
-            "5/0 Bond Pads & Die Frame",
-            "#D99B38",
-            "#F5C062",
-            0.42,
-        ),
-        (
-            LAYER_COMB_DRIVES,
-            "layer-3-comb-drives",
-            "3/0 Comb-Drive Fingers",
-            "#D95E54",
-            "#F68B82",
-            0.78,
-        ),
-        (
-            LAYER_FLEXURES,
-            "layer-2-flexures",
-            "2/0 Folded-Beam Flexures",
-            "#4A9EF5",
-            "#82BEFF",
-            0.84,
-        ),
-        (
-            LAYER_DEVICE_SI,
-            "layer-1-device-silicon",
-            if opts.stack == Pdk2ProcessStack::MultiPolySurface {
-                "1/0 POLY1 Lower Shuttles"
-            } else {
-                "1/0 SOI Device Silicon"
-            },
-            "#38C6D4",
-            "#8BE8F2",
-            0.86,
-        ),
-        (
-            LAYER_POLY2,
-            "layer-6-poly2-upper",
-            "6/0 POLY2 Upper Shuttles",
-            "#9A72F2",
-            "#C5ADFF",
-            0.82,
-        ),
-        (
-            LAYER_METAL_BUS,
-            "layer-7-metal-clock-bus",
-            "7/0 Metal Clock Bus",
-            "#F2C94C",
-            "#FFE58F",
-            0.72,
-        ),
-    ];
+    let layer_styles: Vec<(i16, &str, &str, &str, &str, f64)> =
+        if opts.stack == Pdk2ProcessStack::PolyMumps {
+            vec![
+                (
+                    LAYER_POLYMUMPS_POLY0,
+                    "layer-13-poly0-ground",
+                    "13/0 POLY0 Ground Shield",
+                    "#4A5568",
+                    "#718096",
+                    0.22,
+                ),
+                (
+                    LAYER_POLYMUMPS_DIMPLE,
+                    "layer-50-dimple",
+                    "50/0 Anti-Stiction Dimples",
+                    "#63B3ED",
+                    "#90CDF4",
+                    0.55,
+                ),
+                (
+                    LAYER_POLYMUMPS_ANCHOR1,
+                    "layer-43-anchor1",
+                    "43/0 ANCHOR1 Oxide Cut",
+                    "#ED8936",
+                    "#FBD38D",
+                    0.68,
+                ),
+                (
+                    LAYER_POLYMUMPS_VIA,
+                    "layer-48-poly1-poly2-via",
+                    "48/0 POLY1-POLY2 Via",
+                    "#F56565",
+                    "#FEB2B2",
+                    0.72,
+                ),
+                (
+                    LAYER_POLYMUMPS_POLY1,
+                    "layer-45-poly1",
+                    "45/0 POLY1 X-Shuttles/Combs",
+                    "#38C6D4",
+                    "#8BE8F2",
+                    0.84,
+                ),
+                (
+                    LAYER_POLYMUMPS_POLY2,
+                    "layer-49-poly2",
+                    "49/0 POLY2 Y-Shuttles/Combs",
+                    "#9A72F2",
+                    "#C5ADFF",
+                    0.80,
+                ),
+                (
+                    LAYER_POLYMUMPS_METAL,
+                    "layer-51-metal",
+                    "51/0 Au/Cr Metal & Pads",
+                    "#F2C94C",
+                    "#FFE58F",
+                    0.74,
+                ),
+            ]
+        } else {
+            vec![
+                (
+                    LAYER_RELEASE_VIAS,
+                    "layer-4-release-vias",
+                    "4/0 Sacrificial Oxide / Vias",
+                    "#5B6B82",
+                    "#8CA0BC",
+                    0.22,
+                ),
+                (
+                    LAYER_BOND_PADS,
+                    "layer-5-bond-pads",
+                    "5/0 Bond Pads & Die Frame",
+                    "#D99B38",
+                    "#F5C062",
+                    0.42,
+                ),
+                (
+                    LAYER_COMB_DRIVES,
+                    "layer-3-comb-drives",
+                    "3/0 Comb-Drive Fingers",
+                    "#D95E54",
+                    "#F68B82",
+                    0.78,
+                ),
+                (
+                    LAYER_FLEXURES,
+                    "layer-2-flexures",
+                    "2/0 Folded-Beam Flexures",
+                    "#4A9EF5",
+                    "#82BEFF",
+                    0.84,
+                ),
+                (
+                    LAYER_DEVICE_SI,
+                    "layer-1-device-silicon",
+                    if opts.stack == Pdk2ProcessStack::MultiPolySurface {
+                        "1/0 POLY1 Lower Shuttles"
+                    } else {
+                        "1/0 SOI Device Silicon"
+                    },
+                    "#38C6D4",
+                    "#8BE8F2",
+                    0.86,
+                ),
+                (
+                    LAYER_POLY2,
+                    "layer-6-poly2-upper",
+                    "6/0 POLY2 Upper Shuttles",
+                    "#9A72F2",
+                    "#C5ADFF",
+                    0.82,
+                ),
+                (
+                    LAYER_METAL_BUS,
+                    "layer-7-metal-clock-bus",
+                    "7/0 Metal Clock Bus",
+                    "#F2C94C",
+                    "#FFE58F",
+                    0.72,
+                ),
+            ]
+        };
 
     let mut counts: BTreeMap<i16, usize> = BTreeMap::new();
     for r in &plan.rects {
@@ -1656,10 +1992,10 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
     // Right-hand foundry mask legend panel.
     let leg_x = svg_w - legend_w - pad;
     let leg_y = header_h + 10.0;
-    let leg_h = if opts.stack == Pdk2ProcessStack::MultiPolySurface {
-        316.0_f64
-    } else {
+    let leg_h = if opts.stack == Pdk2ProcessStack::PlanarSoi {
         248.0_f64
+    } else {
+        316.0_f64
     };
     let _ = writeln!(
         svg,
@@ -1670,10 +2006,10 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
         ty = leg_y + 26.0,
     );
 
-    let legend_order: &[i16] = if opts.stack == Pdk2ProcessStack::MultiPolySurface {
-        &PDK2_MULTIPOLY_LAYERS
-    } else {
-        &PDK2_ALL_LAYERS
+    let legend_order: &[i16] = match opts.stack {
+        Pdk2ProcessStack::MultiPolySurface => &PDK2_MULTIPOLY_LAYERS,
+        Pdk2ProcessStack::PolyMumps => &POLYMUMPS_ALL_LAYERS,
+        Pdk2ProcessStack::PlanarSoi => &PDK2_ALL_LAYERS,
     };
     for (idx, &layer_id) in legend_order.iter().enumerate() {
         if let Some(&(_, _, lbl, fill, stroke, opacity)) =
@@ -1704,6 +2040,189 @@ pub fn export_pdk2_svg_masks(spec: &CircuitSpec, opts: GdsiiExportOptions) -> St
     );
 
     svg
+}
+
+/// Exports a standards-compliant KLayout Layer Properties (`.lyp`) XML file matching `stack`
+/// so exported `.gds` masks open with labeled, color-coded foundry layers in KLayout.
+#[must_use]
+pub fn export_klayout_lyp(stack: Pdk2ProcessStack) -> String {
+    let entries: Vec<(i16, &str, &str, &str)> = match stack {
+        Pdk2ProcessStack::PolyMumps => vec![
+            (
+                LAYER_POLYMUMPS_POLY0,
+                "POLY0 Ground Shield",
+                "#718096",
+                "#4A5568",
+            ),
+            (
+                LAYER_POLYMUMPS_ANCHOR1,
+                "ANCHOR1 Oxide Cut",
+                "#FBD38D",
+                "#ED8936",
+            ),
+            (
+                LAYER_POLYMUMPS_POLY1,
+                "POLY1 X-Shuttles/Combs",
+                "#8BE8F2",
+                "#38C6D4",
+            ),
+            (LAYER_POLYMUMPS_VIA, "POLY1_POLY2_VIA", "#FEB2B2", "#F56565"),
+            (
+                LAYER_POLYMUMPS_POLY2,
+                "POLY2 Y-Shuttles/Combs",
+                "#C5ADFF",
+                "#9A72F2",
+            ),
+            (
+                LAYER_POLYMUMPS_DIMPLE,
+                "DIMPLE Anti-Stiction",
+                "#90CDF4",
+                "#63B3ED",
+            ),
+            (
+                LAYER_POLYMUMPS_METAL,
+                "METAL Au/Cr Bus & Pads",
+                "#FFE58F",
+                "#F2C94C",
+            ),
+        ],
+        Pdk2ProcessStack::MultiPolySurface => vec![
+            (
+                LAYER_DEVICE_SI,
+                "POLY1 Lower Shuttles",
+                "#8BE8F2",
+                "#38C6D4",
+            ),
+            (LAYER_POLY2, "POLY2 Upper Shuttles", "#C5ADFF", "#9A72F2"),
+            (LAYER_FLEXURES, "Folded-Beam Flexures", "#82BEFF", "#4A9EF5"),
+            (
+                LAYER_COMB_DRIVES,
+                "Comb-Drive Fingers",
+                "#F68B82",
+                "#D95E54",
+            ),
+            (
+                LAYER_RELEASE_VIAS,
+                "Sacrificial Oxide Vias",
+                "#8CA0BC",
+                "#5B6B82",
+            ),
+            (LAYER_METAL_BUS, "Metal Clock Bus", "#FFE58F", "#F2C94C"),
+            (
+                LAYER_BOND_PADS,
+                "Bond Pads & Seal Ring",
+                "#F5C062",
+                "#D99B38",
+            ),
+        ],
+        Pdk2ProcessStack::PlanarSoi => vec![
+            (LAYER_DEVICE_SI, "SOI Device Silicon", "#8BE8F2", "#38C6D4"),
+            (LAYER_FLEXURES, "Folded-Beam Flexures", "#82BEFF", "#4A9EF5"),
+            (
+                LAYER_COMB_DRIVES,
+                "Comb-Drive Fingers",
+                "#F68B82",
+                "#D95E54",
+            ),
+            (
+                LAYER_RELEASE_VIAS,
+                "Sacrificial Oxide Vias",
+                "#8CA0BC",
+                "#5B6B82",
+            ),
+            (
+                LAYER_BOND_PADS,
+                "Bond Pads & Seal Ring",
+                "#F5C062",
+                "#D99B38",
+            ),
+        ],
+    };
+
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<layer-properties>\n");
+    for (layer, name, frame, fill) in entries {
+        let _ = writeln!(
+            xml,
+            "  <properties>\n    <frame-color>{frame}</frame-color>\n    <fill-color>{fill}</fill-color>\n    <frame-brightness>0</frame-brightness>\n    <fill-brightness>0</fill-brightness>\n    <dither-pattern>I9</dither-pattern>\n    <valid>true</valid>\n    <visible>true</visible>\n    <transparent>false</transparent>\n    <width>1</width>\n    <marked>false</marked>\n    <animation>0</animation>\n    <name>{name} ({layer}/0)</name>\n    <source>{layer}/0@1</source>\n  </properties>"
+        );
+    }
+    xml.push_str("</layer-properties>\n");
+    xml
+}
+
+/// Exports a runnable KLayout batch DRC script (`.drc`) enforcing minimum width and spacing
+/// rules for `stack` (`klayout -b -r deck.drc -rd input=chip.gds -rd report=drc.lyrdb`).
+#[must_use]
+pub fn export_klayout_drc(stack: Pdk2ProcessStack, rules: Pdk2MemsRules) -> String {
+    let min_w = rules.min_flexure_beam_width_um;
+    let min_s = rules.min_etch_release_clearance_um;
+    let mut drc = format!(
+        "# steric KLayout Batch DRC Deck — {label}\n\
+         # Run: klayout -b -r deck.drc -rd input=chip.gds -rd report=drc.lyrdb\n\
+         source($input)\n\
+         report(\"steric {label} DRC\", $report || \"steric_drc.lyrdb\")\n\n",
+        label = stack.label()
+    );
+    match stack {
+        Pdk2ProcessStack::PolyMumps => {
+            let _ = write!(
+                drc,
+                "poly0   = input({LAYER_POLYMUMPS_POLY0}, 0)\n\
+                 anchor1 = input({LAYER_POLYMUMPS_ANCHOR1}, 0)\n\
+                 poly1   = input({LAYER_POLYMUMPS_POLY1}, 0)\n\
+                 via12   = input({LAYER_POLYMUMPS_VIA}, 0)\n\
+                 poly2   = input({LAYER_POLYMUMPS_POLY2}, 0)\n\
+                 dimple  = input({LAYER_POLYMUMPS_DIMPLE}, 0)\n\
+                 metal   = input({LAYER_POLYMUMPS_METAL}, 0)\n\n\
+                 poly0.width(2.0.um).output(\"POLY0.W.1\", \"POLY0 min width >= 2.0 um\")\n\
+                 poly0.space(2.0.um).output(\"POLY0.S.1\", \"POLY0 min space >= 2.0 um\")\n\
+                 poly1.width({min_w:.2}.um).output(\"POLY1.W.1\", \"POLY1 min width >= {min_w:.2} um\")\n\
+                 poly1.space({min_s:.2}.um).output(\"POLY1.S.1\", \"POLY1 min space >= {min_s:.2} um\")\n\
+                 poly2.width({min_w:.2}.um).output(\"POLY2.W.1\", \"POLY2 min width >= {min_w:.2} um\")\n\
+                 poly2.space({min_s:.2}.um).output(\"POLY2.S.1\", \"POLY2 min space >= {min_s:.2} um\")\n\
+                 anchor1.width(4.0.um).output(\"ANCHOR1.W.1\", \"ANCHOR1 min width >= 4.0 um\")\n\
+                 anchor1.space(4.0.um).output(\"ANCHOR1.S.1\", \"ANCHOR1 min space >= 4.0 um\")\n\
+                 via12.width(4.0.um).output(\"VIA.W.1\", \"POLY1_POLY2_VIA min width >= 4.0 um\")\n\
+                 via12.space(4.0.um).output(\"VIA.S.1\", \"POLY1_POLY2_VIA min space >= 4.0 um\")\n\
+                 dimple.width(2.0.um).output(\"DIMPLE.W.1\", \"DIMPLE min width >= 2.0 um\")\n\
+                 dimple.space(2.0.um).output(\"DIMPLE.S.1\", \"DIMPLE min space >= 2.0 um\")\n\
+                 metal.width(3.0.um).output(\"METAL.W.1\", \"METAL min width >= 3.0 um\")\n\
+                 metal.space(3.0.um).output(\"METAL.S.1\", \"METAL min space >= 3.0 um\")\n"
+            );
+        }
+        Pdk2ProcessStack::MultiPolySurface | Pdk2ProcessStack::PlanarSoi => {
+            let _ = write!(
+                drc,
+                "poly1 = input({LAYER_DEVICE_SI}, 0)\n\
+                 flex  = input({LAYER_FLEXURES}, 0)\n\
+                 combs = input({LAYER_COMB_DRIVES}, 0)\n\
+                 vias  = input({LAYER_RELEASE_VIAS}, 0)\n\
+                 pads  = input({LAYER_BOND_PADS}, 0)\n\
+                 poly1.width({min_w:.3}.um).output(\"POLY1.W.1\", \"POLY1 min width >= {min_w:.3} um\")\n\
+                 poly1.space({min_s:.3}.um).output(\"POLY1.S.1\", \"POLY1 min space >= {min_s:.3} um\")\n\
+                 flex.width({min_w:.3}.um).output(\"FLEX.W.1\", \"Flexure min width >= {min_w:.3} um\")\n\
+                 flex.space({min_s:.3}.um).output(\"FLEX.S.1\", \"Flexure min space >= {min_s:.3} um\")\n\
+                 combs.width({min_w:.3}.um).output(\"COMB.W.1\", \"Comb finger min width >= {min_w:.3} um\")\n\
+                 combs.space({min_s:.3}.um).output(\"COMB.S.1\", \"Comb finger min space >= {min_s:.3} um\")\n\
+                 vias.width({min_w:.3}.um).output(\"VIA.W.1\", \"Via min width >= {min_w:.3} um\")\n\
+                 vias.space({min_s:.3}.um).output(\"VIA.S.1\", \"Via min space >= {min_s:.3} um\")\n\
+                 pads.width({min_w:.3}.um).output(\"PAD.W.1\", \"Pad min width >= {min_w:.3} um\")\n\
+                 pads.space({min_s:.3}.um).output(\"PAD.S.1\", \"Pad min space >= {min_s:.3} um\")\n"
+            );
+            if stack == Pdk2ProcessStack::MultiPolySurface {
+                let _ = write!(
+                    drc,
+                    "poly2 = input({LAYER_POLY2}, 0)\n\
+                     metal = input({LAYER_METAL_BUS}, 0)\n\
+                     poly2.width({min_w:.3}.um).output(\"POLY2.W.1\", \"POLY2 min width >= {min_w:.3} um\")\n\
+                     poly2.space({min_s:.3}.um).output(\"POLY2.S.1\", \"POLY2 min space >= {min_s:.3} um\")\n\
+                     metal.width({min_w:.3}.um).output(\"METAL.W.1\", \"Metal bus min width >= {min_w:.3} um\")\n\
+                     metal.space({min_s:.3}.um).output(\"METAL.S.1\", \"Metal bus min space >= {min_s:.3} um\")\n"
+                );
+            }
+        }
+    }
+    drc
 }
 
 fn choose_scale_bar_um(target: f64) -> f64 {
@@ -1986,5 +2505,54 @@ mod tests {
                 .any(|i| i.rule == "mems-planar-soi-crossover"),
             "Expected mems-planar-soi-crossover DRC finding on PlanarSoi stack"
         );
+    }
+
+    #[test]
+    fn pdk2_polymumps_foundry_stack_and_klayout_decks_pass_all_rules() {
+        let rules = Pdk2MemsRules::polymumps_2um();
+        let sr = build_shift_register_4bit(
+            MaterialPreset::SiliconMemsUm,
+            [true, false, true, false],
+            200.0,
+            0.0,
+        );
+        let opts = GdsiiExportOptions::for_stack(&sr, Pdk2ProcessStack::PolyMumps);
+        let gds = export_pdk2_gdsii(&sr, opts.clone());
+        let audit = parse_and_validate_gdsii(&gds, rules).expect("valid PolyMUMPs GDSII");
+        assert!(
+            audit.passes_pdk2_rules_for_stack(rules, Pdk2ProcessStack::PolyMumps),
+            "PolyMUMPs GDSII failed audit: {audit:#?}"
+        );
+        assert!(audit.min_feature_width_um >= 2.0 - 1.0e-6);
+        for layer in POLYMUMPS_ALL_LAYERS {
+            assert!(
+                audit
+                    .layers
+                    .get(&layer)
+                    .is_some_and(|s| s.polygon_count > 0),
+                "Expected PolyMUMPs layer {layer}/0 to contain polygons"
+            );
+        }
+
+        let ov = audit_pdk2_2d_overlaps(&sr, &opts);
+        assert_eq!(ov.planar_xy_crossovers, 0);
+        assert!(ov.metal_bus_traces > 0);
+
+        let svg = export_pdk2_svg_masks(&sr, opts);
+        assert!(svg.contains("id=\"layer-45-poly1\""));
+        assert!(svg.contains("id=\"layer-49-poly2\""));
+        assert!(svg.contains("id=\"layer-51-metal\""));
+
+        let lyp = export_klayout_lyp(Pdk2ProcessStack::PolyMumps);
+        assert!(lyp.contains("<layer-properties>"));
+        assert!(lyp.contains("<source>45/0@1</source>"));
+        assert!(lyp.contains("<source>49/0@1</source>"));
+        assert!(lyp.contains("<source>51/0@1</source>"));
+
+        let drc_deck = export_klayout_drc(Pdk2ProcessStack::PolyMumps, rules);
+        assert!(drc_deck.contains("input(45, 0)"));
+        assert!(drc_deck.contains("input(49, 0)"));
+        assert!(drc_deck.contains("POLY1.W.1"));
+        assert!(drc_deck.contains("ANCHOR1.W.1"));
     }
 }

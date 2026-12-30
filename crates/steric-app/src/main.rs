@@ -4277,8 +4277,7 @@ fn export_gdsii_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi) {
         let base = s.name.replace(' ', "_");
         (s, st.pdk2_stack, format!("{base}_pdk2.gds"))
     };
-    let mut opts = GdsiiExportOptions::for_spec(&spec);
-    opts.stack = stack;
+    let opts = GdsiiExportOptions::for_stack(&spec, stack);
     let gds_bytes = export_pdk2_gdsii(&spec, opts.clone());
     let summary = match parse_and_validate_gdsii(&gds_bytes, opts.rules) {
         Ok(audit) => format!(
@@ -4319,8 +4318,7 @@ fn export_svg_mask_dialog(state: &Rc<RefCell<WorkbenchState>>, ui: &WorkbenchUi)
         let base = s.name.replace(' ', "_");
         (s, st.pdk2_stack, format!("{base}_pdk2_masks.svg"))
     };
-    let mut opts = GdsiiExportOptions::for_spec(&spec);
-    opts.stack = stack;
+    let opts = GdsiiExportOptions::for_stack(&spec, stack);
     let svg = export_pdk2_svg_masks(&spec, opts);
     let ui_cb = ui.clone();
     platform_io::save_text_file(
@@ -10311,8 +10309,7 @@ fn build_fab_maker_pane_view(state: &Rc<RefCell<WorkbenchState>>, ui: &Workbench
         };
         let plates = compute_split_plate_bom(st.world.spec(), stl_opts);
         let assembly_steps = build_assembly_guide(st.world.spec(), stl_opts);
-        let mut gds_opts = GdsiiExportOptions::for_spec(st.world.spec());
-        gds_opts.stack = st.pdk2_stack;
+        let gds_opts = GdsiiExportOptions::for_stack(st.world.spec(), st.pdk2_stack);
         let pdk2_overlap = audit_pdk2_2d_overlaps(st.world.spec(), &gds_opts);
         let mems_report = analyze_mems_reliability(st.world.spec(), st.mems_coating);
         FabMakerSnapshot {

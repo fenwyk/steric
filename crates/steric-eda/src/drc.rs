@@ -554,7 +554,7 @@ pub fn run_pdk2_mems_drc(spec: &CircuitSpec, rules: Pdk2MemsRules) -> Vec<DrcIss
 }
 
 /// Runs `PDK-2` MEMS DRC plus real 2D inter-polygon mask overlap checks for a specific foundry
-/// [`Pdk2ProcessStack`] (`MultiPolySurface` vs. `PlanarSoi`).
+/// [`Pdk2ProcessStack`] (`MultiPolySurface`, `PolyMumps`, or `PlanarSoi`).
 #[must_use]
 pub fn run_pdk2_mems_drc_for_stack(
     spec: &CircuitSpec,
@@ -562,11 +562,10 @@ pub fn run_pdk2_mems_drc_for_stack(
     stack: Pdk2ProcessStack,
 ) -> Vec<DrcIssue> {
     let mut issues = run_pdk2_mems_drc(spec, rules);
-    let opts = GdsiiExportOptions {
-        rules,
-        stack,
-        ..GdsiiExportOptions::for_spec(spec)
-    };
+    let mut opts = GdsiiExportOptions::for_stack(spec, stack);
+    if stack != Pdk2ProcessStack::PolyMumps {
+        opts.rules = rules;
+    }
     let overlap = audit_pdk2_2d_overlaps(spec, &opts);
     if overlap.planar_xy_crossovers > 0 {
         issues.push(DrcIssue {

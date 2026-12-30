@@ -40,10 +40,13 @@ pub use export::{
 pub use gdsii::{
     DATATYPE_DEFAULT, GDSII_DB_UNIT_M, GDSII_USER_UNIT_IN_DB, GDSII_VERSION_6, GdsiiAudit,
     GdsiiError, GdsiiExportOptions, GdsiiLayerStats, LAYER_BOND_PADS, LAYER_COMB_DRIVES,
-    LAYER_DEVICE_SI, LAYER_FLEXURES, LAYER_METAL_BUS, LAYER_POLY2, LAYER_RELEASE_VIAS,
-    PDK2_ALL_LAYERS, PDK2_MULTIPOLY_LAYERS, Pdk2OverlapAudit, Pdk2ProcessStack,
-    audit_pdk2_2d_overlaps, decode_gds_real8, encode_gds_real8, export_pdk2_gdsii,
-    export_pdk2_svg_masks, parse_and_validate_gdsii,
+    LAYER_DEVICE_SI, LAYER_FLEXURES, LAYER_METAL_BUS, LAYER_POLY2, LAYER_POLYMUMPS_ANCHOR1,
+    LAYER_POLYMUMPS_DIMPLE, LAYER_POLYMUMPS_METAL, LAYER_POLYMUMPS_POLY0, LAYER_POLYMUMPS_POLY1,
+    LAYER_POLYMUMPS_POLY2, LAYER_POLYMUMPS_VIA, LAYER_RELEASE_VIAS, PDK2_ALL_LAYERS,
+    PDK2_MULTIPOLY_LAYERS, POLYMUMPS_ALL_LAYERS, POLYMUMPS_REQUIRED_LAYERS, Pdk2LayerMap,
+    Pdk2OverlapAudit, Pdk2ProcessStack, audit_pdk2_2d_overlaps, decode_gds_real8, encode_gds_real8,
+    export_klayout_drc, export_klayout_lyp, export_pdk2_gdsii, export_pdk2_svg_masks,
+    parse_and_validate_gdsii,
 };
 pub use janus::{CompiledJanus, JANUS_TEMPLATES, JanusError, JanusTemplate, compile_janus};
 pub use memory::{
