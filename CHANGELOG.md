@@ -45,6 +45,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Added [`docs/PHYSICAL_CLOCK_TRAIN_PLAN.md`](docs/PHYSICAL_CLOCK_TRAIN_PLAN.md) specifying the opt-in Level-2 explicit cam-follower & massive/elastic clock-bar physics toggle (`ClockTrainPhysicsMode::{IdealSpring, PhysicalCamLumped, PhysicalCamElastic}`) for real manufacturability verification (cam pressure-angle wedging, backlash, torque-ripple resonance, and STL/GDSII export).
 
 ### Changed
+- **Upgraded Lumina stack to `0.4.2` (`Cargo.toml`, `crates/steric-app/Cargo.toml`, `Cargo.lock`):**
+  - Updated `lumina-ui` from `0.4.1` to `0.4.2` alongside `lumina-engine 0.4.2`.
 - **Upgraded Lumina stack to `0.4.1` (`Cargo.toml`, `crates/steric-app/Cargo.toml`, `Cargo.lock`)**:
   - Updated `lumina-engine` and `lumina-ui` from `0.4.0` to `0.4.1`, picking up overlay hover re-sync across reactive rebuilds (preventing tooltip flicker), clean TLS teardown on `⌘Q` quit, non-macOS vibrancy opacity guarding, and tabular-numeral (`tnum`) readouts across `CodeEditor`, `ColorPicker`, and developer-tool panels.
 - **Compact 2-Tier Folded 2D-Packed `MirrorGridBuilder` Layout, 4× MSAA Anti-Moiré Rendering & Large-Circuit Navigation (`steric-eda`, `steric-app`)**:
