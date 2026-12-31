@@ -2120,19 +2120,19 @@ pub fn synthesize_autonomous_computer(
             None,
         ));
     }
-    for w in 0..arch_names.len() {
+    for (w, &last) in arch_last.iter().enumerate().take(arch_names.len()) {
         pipe.g.emit_pass(
             &format!("o{e_prev}_w0in{w}"),
             5,
             true,
             pipe.cur_arch[w],
-            arch_last[w],
+            last,
         );
         pipe.g.emit_pass(
             &format!("o{e_last}_wrap{w}"),
             7,
             true,
-            arch_last[w],
+            last,
             pipe.arch_e0[w],
         );
         pipe.stage_ops_total += 2;

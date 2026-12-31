@@ -543,7 +543,7 @@ impl MirrorGridBuilder {
             loop {
                 let seed = (0..n)
                     .filter(|&i| !is_const[i] && is_tier1[i] == tier_flag && !visited[i])
-                    .min_by_key(|&i| (usize::from(self.rods[i].phase % 8 != 0), i));
+                    .min_by_key(|&i| (usize::from(!self.rods[i].phase.is_multiple_of(8)), i));
                 let Some(root) = seed else {
                     break;
                 };
@@ -3116,15 +3116,11 @@ pub fn synthesize_streaming_computer(
     // 6. TMR entropy-scrub checkpoints spanning BOTH CPU registers AND coupled SRAM word ports.
     let mut scrub_groups = Vec::new();
     if replicas >= 3 {
-        for r in 0..4 {
-            for b in 0..w_bits {
+        for (r, r0) in replica_regs[0].iter().enumerate().take(4) {
+            for (b, &bit0) in r0.iter().enumerate().take(w_bits) {
                 scrub_groups.push(ScrubGroup::TmrDualRail {
                     name: format!("cpu_r{r}_b{b}"),
-                    replicas: [
-                        replica_regs[0][r][b],
-                        replica_regs[1][r][b],
-                        replica_regs[2][r][b],
-                    ],
+                    replicas: [bit0, replica_regs[1][r][b], replica_regs[2][r][b]],
                 });
             }
         }
@@ -3132,12 +3128,12 @@ pub fn synthesize_streaming_computer(
             name: "cpu_cin".to_owned(),
             replicas: [replica_cin[0], replica_cin[1], replica_cin[2]],
         });
-        for slot in 0..sram_words {
-            for b in 0..w_bits {
+        for (slot, s0) in replica_sram_words[0].iter().enumerate().take(sram_words) {
+            for (b, &bit0) in s0.iter().enumerate().take(w_bits) {
                 scrub_groups.push(ScrubGroup::TmrDualRail {
                     name: format!("sram_w{slot}_b{b}"),
                     replicas: [
-                        replica_sram_words[0][slot][b],
+                        bit0,
                         replica_sram_words[1][slot][b],
                         replica_sram_words[2][slot][b],
                     ],

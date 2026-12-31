@@ -777,10 +777,10 @@ impl HexapodRuntime {
         // 1. Compliant CNT Stewart hexapod restoring force F_spring = -K_eff * (tip_pos - cmd_pos).
         let mut u_spring = 0.0;
         let mut f_tip = [0.0; 3];
-        for a in 0..3 {
+        for (a, f_out) in f_tip.iter_mut().enumerate() {
             let d = self.tip_pos[a] - self.cmd_pos[a];
             u_spring += 0.5 * self.k_eff[a] * d * d;
-            f_tip[a] = -self.k_eff[a] * d;
+            *f_out = -self.k_eff[a] * d;
         }
 
         // 2. Conservative 3D spherical steric contact against every input rod's actuator lug.
@@ -876,14 +876,15 @@ impl HexapodRuntime {
             stroke_delta: 0.0,
         }; 6];
 
-        for k in 0..6 {
-            let b_world = v3_add(base_center, self.base_anchors_local[k]);
-            let p_world = v3_add(
-                platform_center,
-                rotate_xy(self.platform_anchors_local[k], rx, ry),
-            );
+        for ((strut, &b_local), &p_local) in struts
+            .iter_mut()
+            .zip(&self.base_anchors_local)
+            .zip(&self.platform_anchors_local)
+        {
+            let b_world = v3_add(base_center, b_local);
+            let p_world = v3_add(platform_center, rotate_xy(p_local, rx, ry));
             let len = v3_norm(v3_sub(p_world, b_world));
-            struts[k] = HexapodStrutPose {
+            *strut = HexapodStrutPose {
                 base_anchor: [b_world[0] as f32, b_world[1] as f32, b_world[2] as f32],
                 platform_anchor: [p_world[0] as f32, p_world[1] as f32, p_world[2] as f32],
                 length_stroke: len as f32,

@@ -124,11 +124,11 @@ impl StreamingCpuLayout {
         let regs = self.replica_regs.get(replica)?;
         let mut r0 = 0u8;
         let mut r1 = 0u8;
-        for bit in 0..4 {
-            if Self::decode_pair(world, regs[0][bit].0, regs[0][bit].1)? {
+        for (bit, (&p0, &p1)) in regs[0].iter().zip(&regs[1]).enumerate().take(4) {
+            if Self::decode_pair(world, p0.0, p0.1)? {
                 r0 |= 1 << bit;
             }
-            if Self::decode_pair(world, regs[1][bit].0, regs[1][bit].1)? {
+            if Self::decode_pair(world, p1.0, p1.1)? {
                 r1 |= 1 << bit;
             }
         }
@@ -927,12 +927,12 @@ pub fn synthesize_streaming_rev_risc4(options: StreamingCpuOptions) -> Streaming
 
     let mut scrub_groups = Vec::new();
     if replicas >= 3 {
-        for reg_idx in 0..2 {
-            for bit in 0..4 {
+        for (reg_idx, r0) in replica_regs[0].iter().enumerate().take(2) {
+            for (bit, &bit0) in r0.iter().enumerate().take(4) {
                 scrub_groups.push(ScrubGroup::TmrDualRail {
                     name: format!("r{reg_idx}_b{bit}"),
                     replicas: [
-                        replica_regs[0][reg_idx][bit],
+                        bit0,
                         replica_regs[1][reg_idx][bit],
                         replica_regs[2][reg_idx][bit],
                     ],

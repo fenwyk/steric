@@ -1604,7 +1604,7 @@ pub fn parse_and_validate_gdsii(
                 cur_datatype = Some(i16::from_be_bytes([payload[0], payload[1]]));
             }
             REC_XY => {
-                if !in_boundary || payload.len() < 32 || payload.len() % 8 != 0 {
+                if !in_boundary || payload.len() < 32 || !payload.len().is_multiple_of(8) {
                     return Err(GdsiiError::InvalidPayload {
                         opcode,
                         offset,

@@ -767,8 +767,8 @@ pub fn apply_rod_edit(
         }
         RodEdit::NudgeOrigin(delta) => {
             let rname = spec.rods[rod_idx].name.clone();
-            for a in 0..3 {
-                spec.rods[rod_idx].origin[a] += delta[a];
+            for (dst, &d) in spec.rods[rod_idx].origin.iter_mut().zip(&delta) {
+                *dst += d;
             }
             // Keep rotary/crank pivots synced if applicable.
             match &mut spec.rods[rod_idx].motion {
@@ -832,8 +832,8 @@ pub fn apply_rod_edit(
                 Axis::Y => [2.4, 0.0, 0.0],
                 Axis::Z => [2.4, 0.0, 0.0],
             };
-            for a in 0..3 {
-                copy.origin[a] += offset[a];
+            for (dst, &d) in copy.origin.iter_mut().zip(&offset) {
+                *dst += d;
             }
             match &mut copy.motion {
                 MotionKind::Rotary { pivot, .. } => {
