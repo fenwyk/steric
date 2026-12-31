@@ -1,5 +1,7 @@
 //! `steric-app`: Interactive 3D CAD workbench for nanomechanical & macro rod logic.
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod authoring;
 mod camera;
 mod command_palette;
