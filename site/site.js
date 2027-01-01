@@ -56,13 +56,17 @@
       });
     }
 
-    // Copy buttons on fenced code blocks
+    // Copy buttons on fenced code blocks and data-copy elements
     document.querySelectorAll('.copy-btn').forEach(function (btn) {
       btn.addEventListener('click', function () {
-        var block = btn.closest('.code-block');
-        var code = block && block.querySelector('pre code');
-        if (!code) return;
-        navigator.clipboard.writeText(code.innerText).then(function () {
+        var text = btn.getAttribute('data-copy');
+        if (!text) {
+          var block = btn.closest('.code-block');
+          var code = block && block.querySelector('pre code');
+          if (!code) return;
+          text = code.innerText;
+        }
+        navigator.clipboard.writeText(text).then(function () {
           var prev = btn.textContent;
           btn.textContent = 'Copied';
           setTimeout(function () { btn.textContent = prev; }, 1400);

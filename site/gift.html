@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark" data-base="./">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Gift — steric</title>
+  <meta name="description" content="steric is open-source under MIT / Apache-2.0 with no paid tier. An optional tip address for anyone who wants to say thanks." />
+  <meta property="og:title" content="Gift — steric" />
+  <meta property="og:description" content="steric is open-source under MIT / Apache-2.0 with no paid tier. Optional appreciation address." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="brand" href="./">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="9.5" width="19" height="5" rx="1.2" stroke="#38C6D4" />
+          <rect x="9.5" y="2.5" width="5" height="19" rx="1.2" stroke="#38C6D4" />
+          <rect x="9.8" y="9.8" width="4.4" height="4.4" rx="0.8" fill="#38C6D4" stroke="none" />
+        </svg>
+        <span>steric</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a href="./docs/physics-and-units.html">Physics</a>
+        <a href="./docs/pdk-and-eda.html">PDKs &amp; EDA</a>
+        <a href="./docs/reversible-computing.html">Reversible CPUs</a>
+        <a href="./docs/calibration.html">Calibration</a>
+        <a href="./docs/phase4-roadmap.html">Roadmap</a>
+      </nav>
+      <div class="topbar-spacer"></div>
+      <div class="topbar-actions">
+        <button type="button" class="icon-btn" id="search-open-btn" aria-label="Search documentation">
+          <span>Search</span><kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="icon-btn" id="theme-toggle-btn">Light</button>
+        <a class="icon-btn" href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">GitHub</a>
+        <a class="btn btn-primary btn-sm" href="./app/">Launch WebGPU App →</a>
+      </div>
+    </div>
+  </header>
+
+  <main id="main-content" class="prose-page" tabindex="-1">
+    <h1>Free and open source</h1>
+
+    <p>
+      <code>steric</code> is dual-licensed under MIT and Apache-2.0, with no paid tier and no
+      commercial restrictions. You don't owe anything to use it, fork it, or ship
+      designs with&nbsp;it.
+    </p>
+
+    <p>
+      If <code>steric</code> has been useful to you and you'd like to send a tip, there is an
+      Ethereum address below. It's completely optional and comes with no strings,
+      perks, or obligations — just an easy way to say&nbsp;thanks.
+    </p>
+
+    <div class="gift-address">
+      <div class="gift-address-head">
+        <div class="gift-address-label">ETH &middot; Mainnet / Base / Arbitrum / Optimism</div>
+        <button type="button" class="copy-btn" data-copy="0xbAd25f709066a1A0ea047b57DFEbeDdcA53e7d50" aria-label="Copy Ethereum address">Copy</button>
+      </div>
+      <code>0xbAd25f709066a1A0ea047b57DFEbeDdcA53e7d50</code>
+    </div>
+
+    <p class="prose-close">
+      This is not a purchase, a service contract, or formal project funding — just
+      optional appreciation. The best support is always using <code>steric</code>, filing clear
+      bug reports, and sharing what you&nbsp;build.
+    </p>
+
+    <div class="prose-back">
+      <a href="./">&larr; Back to steric</a>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <div><strong>steric</strong> — Dual-licensed MIT / Apache-2.0 · Pure Rust (<code>unsafe_code = "forbid"</code>)</div>
+      <div class="footer-links">
+        <a href="./docs/physics-and-units.html">Physics &amp; Units</a>
+        <a href="./docs/pdk-and-eda.html">PDKs &amp; EDA</a>
+        <a href="./docs/reversible-computing.html">Reversible CPUs</a>
+        <a href="./app/">WebGPU Workbench</a>
+        <a href="https://github.com/fenwyk/steric" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://fenwyk.github.io/eutactic/" target="_blank" rel="noopener">eutactic Atomic CAD</a>
+        <a href="./gift.html" aria-current="page">Gift</a>
+      </div>
+    </div>
+  </footer>
+
+  <div class="search-backdrop" id="search-backdrop" role="dialog" aria-modal="true" aria-label="Search documentation">
+    <div class="search-modal">
+      <div class="search-input-row">
+        <input type="search" id="search-input" placeholder="Search Mechanical SPICE, Janus, PDK-2 MEMS, STL, Landauer…" autocomplete="off" />
+        <kbd>Esc</kbd>
+      </div>
+      <div class="search-results" id="search-results"></div>
+    </div>
+  </div>
+
+  <script src="./site.js"></script>
+</body>
+</html>
